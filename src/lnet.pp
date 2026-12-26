@@ -613,7 +613,8 @@ begin
   if FConnectionStatus in [scConnected, scConnecting, scDisconnecting] then begin
     FConnectionStatus := scNone;
     if NeedsShutdown then
-      if fpShutDown(FHandle, SHUT_RDWR) <> 0 then
+      // arti-studio: macOS says ENOTCONN when the other end has closed already, which is no error
+      if (fpShutDown(FHandle, SHUT_RDWR) <> 0) and (LSocketError <> EsockENOTCONN) then
         LogError('Shutdown error', LSocketError);
 
     if Assigned(FEventer) then
@@ -763,13 +764,12 @@ begin
 end;
 
 function TLSocket.DoSend(const aData; const aSize: Integer): Integer;
-var
-  AddressLength: Longint = SizeOf(FPeerAddress);
 begin
   if FSocketType = SOCK_STREAM then
     Result := Sockets.fpSend(FHandle, @aData, aSize, LMSG)
   else
-    Result := sockets.fpsendto(FHandle, @aData, aSize, LMSG, @FPeerAddress, AddressLength);
+    // arti-studio: was the length of an IPv6 address, which macOS refuses for IPv4
+    Result := sockets.fpsendto(FHandle, @aData, aSize, LMSG, @FPeerAddress, GetIPAddressLength);
 end;
 
 function TLSocket.DoGet(out aData; const aSize: Integer): Integer;

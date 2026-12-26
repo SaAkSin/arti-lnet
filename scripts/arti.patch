@@ -300,10 +300,10 @@ index f056f31..656c658 100644
    until false;
  end;
 diff --git a/src/lnet.pp b/src/lnet.pp
-index cc6003c..f03d353 100644
+index cc6003c..e2e6bd2 100644
 --- a/src/lnet.pp
 +++ b/src/lnet.pp
-@@ -609,7 +609,8 @@ begin
+@@ -609,10 +609,12 @@ begin
    FDispose := True;
    FSocketState := FSocketState + [ssCanSend, ssCanReceive];
    FIgnoreWrite := True;
@@ -312,7 +312,28 @@ index cc6003c..f03d353 100644
 +  if FConnectionStatus in [scConnected, scConnecting, scDisconnecting] then begin
      FConnectionStatus := scNone;
      if NeedsShutdown then
-       if fpShutDown(FHandle, SHUT_RDWR) <> 0 then
+-      if fpShutDown(FHandle, SHUT_RDWR) <> 0 then
++      // arti-studio: macOS says ENOTCONN when the other end has closed already, which is no error
++      if (fpShutDown(FHandle, SHUT_RDWR) <> 0) and (LSocketError <> EsockENOTCONN) then
+         LogError('Shutdown error', LSocketError);
+ 
+     if Assigned(FEventer) then
+@@ -762,13 +764,12 @@ begin
+ end;
+ 
+ function TLSocket.DoSend(const aData; const aSize: Integer): Integer;
+-var
+-  AddressLength: Longint = SizeOf(FPeerAddress);
+ begin
+   if FSocketType = SOCK_STREAM then
+     Result := Sockets.fpSend(FHandle, @aData, aSize, LMSG)
+   else
+-    Result := sockets.fpsendto(FHandle, @aData, aSize, LMSG, @FPeerAddress, AddressLength);
++    // arti-studio: was the length of an IPv6 address, which macOS refuses for IPv4
++    Result := sockets.fpsendto(FHandle, @aData, aSize, LMSG, @FPeerAddress, GetIPAddressLength);
+ end;
+ 
+ function TLSocket.DoGet(out aData; const aSize: Integer): Integer;
 @@ -1694,6 +1695,8 @@ begin
        else
          ReceiveEvent(aSocket);
