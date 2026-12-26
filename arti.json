@@ -1,0 +1,9 @@
+{
+  "name": "saaksin/arti-lnet",
+  "license": "Modified LGPL-2",
+  "platforms": ["macos", "linux64", "win64"],
+  "compiler": "3.2.4",
+  "external": ["TLS를 쓰면 OpenSSL"],
+  "units": ["src", "vcl"],
+  "packages": ["packages/ArtiLNet.dpk"]
+}

@@ -1,0 +1,36 @@
+package ArtiLNet;
+
+{$DESCRIPTION 'lNet: TCP, UDP, HTTP, FTP, SMTP, Telnet and TLS'}
+
+requires
+  rtl,
+  vcl,
+  designide;
+
+contains
+  lNetReg in '../design/lnetreg.pas',
+  fastcgi_base in '../src/fastcgi_base.pp',
+  lCommon in '../src/lcommon.pp',
+  lControlStack in '../src/lcontrolstack.pp',
+  lEvents in '../src/levents.pp',
+  lfastcgi in '../src/lfastcgi.pp',
+  lFTP in '../src/lftp.pp',
+  lhttp in '../src/lhttp.pp',
+  lHTTPUtil in '../src/lhttputil.pp',
+  lMimeStreams in '../src/lmimestreams.pp',
+  lMimeTypes in '../src/lmimetypes.pp',
+  lMimeWrapper in '../src/lmimewrapper.pp',
+  lNet in '../src/lnet.pp',
+  lNetSSL in '../src/lnetssl.pp',
+  lProcess in '../src/lprocess.pp',
+  lsmtp in '../src/lsmtp.pp',
+  lSpawnFCGI in '../src/lspawnfcgi.pp',
+  lStrBuffer in '../src/lstrbuffer.pp',
+  lTelnet in '../src/ltelnet.pp',
+  lThreadEvents in '../src/lthreadevents.pp',
+  ltimer in '../src/ltimer.pp',
+  lwebserver in '../src/lwebserver.pp',
+  lNetComponents in '../vcl/lnetcomponents.pas',
+  lNetVcl in '../vcl/lnetvcl.pas';
+
+end.

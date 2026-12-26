@@ -1,0 +1,820 @@
+diff --git a/src/lcommon.pp b/src/lcommon.pp
+index 6aff173..86cc296 100644
+--- a/src/lcommon.pp
++++ b/src/lcommon.pp
+@@ -171,7 +171,7 @@ type
+   function GetHostName6(const Address: string): string;
+   function GetHostIP6(const Name: string): string;
+ 
+-  function LStrError(const Ernum: Longint; const UseUTF8: Boolean = False): string;
++  function LStrError(const Ernum: Longint; const UseUTF8: Boolean = True): string;
+   function LSocketError: Longint;
+ 
+   function SetBlocking(const aHandle: Integer; const aValue: Boolean): Boolean;
+@@ -205,7 +205,7 @@ uses
+ 
+ {$IFDEF WINCE}
+ 
+-function LStrError(const Ernum: Longint; const UseUTF8: Boolean = False): string;
++function LStrError(const Ernum: Longint; const UseUTF8: Boolean = True): string;
+ const
+   MAX_ERROR = 1024;
+ var
+@@ -226,7 +226,7 @@ end;
+ 
+ {$ELSE} // any other windows
+ 
+-function LStrError(const Ernum: Longint; const UseUTF8: Boolean = False): string;
++function LStrError(const Ernum: Longint; const UseUTF8: Boolean = True): string;
+ const
+   MAX_ERROR = 1024;
+ var
+@@ -269,7 +269,7 @@ end;
+ {$ELSE}
+   ; // uses
+ 
+-function LStrError(const Ernum: Longint; const UseUTF8: Boolean = False): string;
++function LStrError(const Ernum: Longint; const UseUTF8: Boolean = True): string;
+ begin
+   Result := IntToStr(Ernum); // TODO: fix for non-windows winsock users
+ end;
+@@ -417,7 +417,7 @@ end;
+ 
+   ,Errors, Unix, UnixUtil;
+ 
+-function LStrError(const Ernum: Longint; const UseUTF8: Boolean = False): string;
++function LStrError(const Ernum: Longint; const UseUTF8: Boolean = True): string;
+ begin
+   Result := ' [' + IntToStr(Ernum) + ']: ' + Errors.StrError(Ernum);
+ end;
+@@ -513,7 +513,7 @@ end;
+ 
+ function TZSeconds: Integer; inline;
+ begin
+-{$IF FPC_FULLVERSION >= 30301}
++{$IF FPC_FULLVERSION >= 30204} // arti-studio: was 30301, but 3.2.4 has it as well
+   Result := TZInfo.Seconds;
+ {$ELSE}
+   Result := unixutil.TZSeconds;
+diff --git a/src/levents.pp b/src/levents.pp
+index d721616..e151e9c 100644
+--- a/src/levents.pp
++++ b/src/levents.pp
+@@ -85,6 +85,7 @@ type
+     property OnWrite: TLHandleEvent read FOnWrite write FOnWrite;
+     property OnError: TLHandleErrorEvent read FOnError write FOnError;
+     property Dispose: Boolean read FDispose write FDispose;
++    property Freeing: Boolean read FFreeing; // arti-studio: waits to be freed
+     property Handle: THandle read FHandle write FHandle;
+     property Eventer: TLEventer read FEventer;
+   end;
+@@ -154,6 +155,7 @@ type
+     procedure SetInternalData(aHandle: TLHandle; const aData: Pointer);
+     procedure SetHandleEventer(aHandle: TLHandle);
+     procedure InternalUnplugHandle(aHandle: TLHandle); virtual;
++    function OwnsDescriptor(aHandle: TLHandle): Boolean;
+    public
+     constructor Create; virtual;
+     destructor Destroy; override;
+@@ -415,6 +417,19 @@ begin
+   end;
+ end;
+ 
++// arti-studio: False when its socket is closed, also when a newer handle has got the number
++function TLEventer.OwnsDescriptor(aHandle: TLHandle): Boolean;
++var
++  Temp: TLHandle;
++begin
++  Result := aHandle.FHandle <> THandle(INVALID_SOCKET);
++  Temp := FRoot;
++  while Result and Assigned(Temp) do begin
++    Result := (Temp = aHandle) or (Temp.FHandle <> aHandle.FHandle);
++    Temp := Temp.FNext;
++  end;
++end;
++
+ function TLEventer.AddHandle(aHandle: TLHandle): Boolean;
+ begin
+   Result := False;
+@@ -508,14 +523,14 @@ begin
+   if FTimeout.tv_sec < 0 then
+     Result := -1
+   else
+-    Result := (FTimeout.tv_sec * 1000) + FTimeout.tv_usec;
++    Result := (FTimeout.tv_sec * 1000) + FTimeout.tv_usec div 1000; // arti-studio: was without div
+ end;
+ 
+ procedure TLSelectEventer.SetTimeout(const Value: Integer);
+ begin
+   if Value >= 0 then begin
+     FTimeout.tv_sec := Value div 1000;
+-    FTimeout.tv_usec := Value mod 1000;
++    FTimeout.tv_usec := (Value mod 1000) * 1000; // arti-studio: was without * 1000
+   end else begin
+     FTimeout.tv_sec := -1;
+     FTimeout.tv_usec := 0;
+@@ -536,6 +551,7 @@ var
+   MaxHandle: THandle;
+   TempTime: TTimeVal;
+ begin
++  Result := False;
+   if FInLoop then
+     Exit;
+ 
+diff --git a/src/lhttp.pp b/src/lhttp.pp
+index 56cb307..f5e534b 100644
+--- a/src/lhttp.pp
++++ b/src/lhttp.pp
+@@ -423,6 +423,7 @@ type
+     FResponse: PClientResponse;
+     FHeaderOut: PHeaderOutInfo;
+     FError: TLHTTPClientError;
++    FStatusDone: boolean; // arti-studio: the status line of this response is read
+ 
+     procedure AddContentLength(ALength: integer); override;
+     function  GetResponseReason: string;
+@@ -602,13 +603,15 @@ end;
+ 
+ destructor TOutputItem.Destroy;
+ begin
+-  if FSocket.FCurrentInput = Self then begin
+-    FreeAndNil(FSocket.FCurrentInput);
+-  end;
++  // arti-studio: FreeAndNil destroyed this object a second time
++  if FSocket.FCurrentInput = Self then
++    FSocket.FCurrentInput := nil;
+ 
+-  if FPrevDelayFree = nil then
+-    FSocket.FDelayFreeItems := FNextDelayFree
+-  else
++  // arti-studio: an item outside of the list emptied the whole list
++  if FPrevDelayFree = nil then begin
++    if FSocket.FDelayFreeItems = Self then
++      FSocket.FDelayFreeItems := FNextDelayFree;
++  end else
+     FPrevDelayFree.FNextDelayFree := FNextDelayFree;
+   if FNextDelayFree <> nil then
+     FNextDelayFree.FPrevDelayFree := FPrevDelayFree;
+@@ -990,6 +993,7 @@ begin
+   FreeDelayFreeItems;
+   inherited;
+   FreeMem(FBuffer);
++  FreeMem(FRequestBuffer); // arti-studio: was lost when the socket closed amid a big request
+ end;
+ 
+ procedure TLHTTPSocket.Disconnect(const Forced: Boolean = True);
+@@ -1229,7 +1233,8 @@ begin
+       begin
+         lLineEnd^ := #0;
+         HexToInt(FBufferPos, dword(FInputRemaining), lCode);
+-        if lCode = 1 then
++        // arti-studio: a negative length moved the buffer back
++        if (lCode = 1) or (FInputRemaining < 0) then
+         begin
+           FChunkState := csFinished;
+           Disconnect;
+@@ -1353,8 +1358,12 @@ begin
+   begin
+     FParseBuffer := @ParseEntityPlain;
+     Val(lParam, FInputRemaining, lCode);
+-    if lCode <> 0 then
++    // arti-studio: a negative length moved the buffer back
++    if (lCode <> 0) or (FInputRemaining < 0) then
++    begin
++      FInputRemaining := 0;
+       WriteError(hsBadRequest);
++    end;
+     exit;
+   end;
+ 
+@@ -1706,7 +1715,8 @@ begin
+       FKeepAlive := false;
+   end;
+ 
+-  HTTPDecode(FRequestInfo.Argument);
++  // arti-studio: the result was not used, so names with spaces or Korean were never found
++  StrPCopy(FRequestInfo.Argument, URLDecode(FRequestInfo.Argument));
+   if not CheckPermission(FRequestInfo.Argument) then
+   begin
+     WriteError(hsForbidden);
+@@ -2149,8 +2159,10 @@ begin
+   if FError <> ceNone then
+     exit;
+ 
+-  if FResponse^.Status = hsUnknown then
++  // arti-studio: asked for hsUnknown, so all later responses kept the status of the first one
++  if not FStatusDone then
+   begin
++    FStatusDone := true;
+     ParseStatusLine(pLineEnd);
+     exit;
+   end;
+@@ -2217,6 +2229,7 @@ procedure TLHTTPClientSocket.ResetDefaults;
+ begin
+   inherited;
+ 
++  FStatusDone := false;
+   FError := ceNone;
+ end;
+ 
+diff --git a/src/lhttputil.pp b/src/lhttputil.pp
+index f056f31..656c658 100644
+--- a/src/lhttputil.pp
++++ b/src/lhttputil.pp
+@@ -111,37 +111,32 @@ begin
+   SetLength(Result, dest - pchar(Result));
+ end;
+ 
++// arti-studio: written anew. The rest of the text was lost after a % at the end.
+ function DecodeWithSpaceChar(const AStr: string; const SpaceChar: Char = #0): string;
++const
++  Hex = ['0'..'9', 'A'..'F', 'a'..'f'];
+ var
+-  lStr, lPos, lNext, lDest: pchar;
++  I, Count: Integer;
+ begin
+-  if Length(aStr) = 0 then
+-    Exit(aStr);
+-
+-  Result := aStr; // this is just a re-assign of pointer, should be fast
+-  lDest := @Result[1]; // let's do it pointer-wise
+-  lStr := lDest;
+-  repeat
+-    lPos := lStr;
+-    while not (lPos^ in ['%', SpaceChar, #0]) do
+-      Inc(lPos);
+-    if (lPos[0]='%') and (lPos[1] <> #0) and (lPos[2] <> #0) then
+-    begin
+-      lPos^ := char((HexToNum(lPos[1]) shl 4) + HexToNum(lPos[2]));
+-      lNext := lPos+3;
+-    end else if ((SpaceChar <> #0) and (lPos[0] = SpaceChar)) then
++  SetLength(Result, Length(AStr));
++  Count := 0;
++  I := 1;
++  while I <= Length(AStr) do
++  begin
++    Inc(Count);
++    if (AStr[I] = '%') and (I + 2 <= Length(AStr)) and (AStr[I + 1] in Hex) and
++      (AStr[I + 2] in Hex) then
+     begin
+-      lPos^ := ' ';
+-      lNext := lPos+1;
+-    end else
+-      lNext := nil;
+-    Inc(lPos);
+-    if lDest <> lStr then
+-      Move(lStr^, lDest^, lPos-lStr);
+-    Inc(lDest, lPos-lStr);
+-    lStr := lNext;
+-  until lNext = nil;
+-  SetLength(Result, lDest - pchar(Result) - 1);
++      Result[Count] := Char((HexToNum(AStr[I + 1]) shl 4) + HexToNum(AStr[I + 2]));
++      Inc(I, 2);
++    end
++    else if (SpaceChar <> #0) and (AStr[I] = SpaceChar) then
++      Result[Count] := ' '
++    else
++      Result[Count] := AStr[I];
++    Inc(I);
++  end;
++  SetLength(Result, Count);
+ end;
+ 
+ function GMTToLocalTime(ADateTime: TDateTime): TDateTime;
+@@ -271,12 +266,14 @@ function CheckPermission(const ADocument: pchar): boolean;
+ var
+   lPos: pchar;
+ begin
++  // arti-studio: '..' at the start was allowed, which opened the parent of the document root
+   lPos := ADocument;
+   repeat
+-    lPos := StrScan(lPos, '/');
+-    if lPos = nil then exit(true);
+-    if (lPos[1] = '.') and (lPos[2] = '.') and ((lPos[3] = '/') or (lPos[3] = #0)) then
++    if (lPos[0] = '.') and (lPos[1] = '.') and (lPos[2] in ['/', '\', #0]) then
+       exit(false);
++    while not (lPos^ in ['/', '\', #0]) do
++      inc(lPos);
++    if lPos^ = #0 then exit(true);
+     inc(lPos);
+   until false;
+ end;
+diff --git a/src/lnet.pp b/src/lnet.pp
+index cc6003c..f03d353 100644
+--- a/src/lnet.pp
++++ b/src/lnet.pp
+@@ -609,7 +609,8 @@ begin
+   FDispose := True;
+   FSocketState := FSocketState + [ssCanSend, ssCanReceive];
+   FIgnoreWrite := True;
+-  if FConnectionStatus in [scConnected, scConnecting] then begin
++  // arti-studio: scDisconnecting was missing, so Disconnect(False) never closed the socket
++  if FConnectionStatus in [scConnected, scConnecting, scDisconnecting] then begin
+     FConnectionStatus := scNone;
+     if NeedsShutdown then
+       if fpShutDown(FHandle, SHUT_RDWR) <> 0 then
+@@ -1694,6 +1695,8 @@ begin
+       else
+         ReceiveEvent(aSocket);
+ 
++      // arti-studio: the handler may have freed this connection with all its sockets
++      if Freeing then Exit;
+       if not (FConnectionStatus = scConnected) then begin
+         DisconnectEvent(aSocket);
+         aSocket.Free;
+diff --git a/src/lnetssl.pp b/src/lnetssl.pp
+index b664abb..1e9dda6 100644
+--- a/src/lnetssl.pp
++++ b/src/lnetssl.pp
+@@ -555,7 +555,8 @@ begin
+   else case TLSSLSocket(aHandle).SSLStatus of
+     slConnect:
+       if HandleSSLConnection(TLSSLSocket(aHandle)) then
+-      case ssServerSocket in TLSSLSocket(aHandle).SocketState of
++      // arti-studio: was ssServerSocket, which only the listening socket has. OnAccept never came.
++      case TLSSLSocket(aHandle).FIsAcceptor of
+         True  : CallAcceptEvent(aHandle);
+         False : CallConnectEvent(aHandle);
+       end;
+diff --git a/src/lsmtp.pp b/src/lsmtp.pp
+index 9a8c32e..380745c 100644
+--- a/src/lsmtp.pp
++++ b/src/lsmtp.pp
+@@ -143,6 +143,7 @@ type
+     FDataBuffer: string; // intermediate wait buffer on DATA command
+     FTempBuffer: string; // used independently from FBuffer for feature list
+     FCharCount: Integer; // count of chars from last CRLF
++    FLineStart: Boolean; // arti-studio: for StuffDots
+     FStream: TStream;
+    protected
+     procedure OnEr(const msg: string; aSocket: TLSocket);
+@@ -160,6 +161,7 @@ type
+     procedure EvaluateAnswer(const Ans: string);
+     procedure ExecuteFrontCommand;
+     
++    function StuffDots(const s: string): string;
+     procedure AddToBuffer(s: string);
+     procedure SendData(const FromStream: Boolean = False);
+     function EncodeBase64(const s: string): string;
+@@ -619,6 +621,25 @@ begin
+   FCommandFront.Remove;
+ end;
+ 
++// arti-studio: a line with only a dot ended the mail, and what came after it was read as commands
++function TLSMTPClient.StuffDots(const s: string): string;
++var
++  i, n: Integer;
++begin
++  SetLength(Result, Length(s) * 2);
++  n := 0;
++  for i := 1 to Length(s) do begin
++    if FLineStart and (s[i] = '.') then begin
++      Inc(n);
++      Result[n] := '.';
++    end;
++    Inc(n);
++    Result[n] := s[i];
++    FLineStart := s[i] in [#13, #10];
++  end;
++  SetLength(Result, n);
++end;
++
+ procedure TLSMTPClient.AddToBuffer(s: string);
+ var
+   i: Integer;
+@@ -668,7 +689,7 @@ const
+     SetLength(s, SBUF_SIZE - Length(FBuffer));
+     SetLength(s, FStream.Read(s[1], Length(s)));
+     
+-    AddToBuffer(s);
++    AddToBuffer(StuffDots(s));
+     
+     if FStream.Position = FStream.Size then begin // we finished the stream
+       AddToBuffer(CRLF + '.' + CRLF);
+@@ -883,12 +904,13 @@ begin
+   if CanContinue(ssData, Msg, '') then begin
+     AddToBuffer('DATA ' + CRLF);
+     FDataBuffer := '';
++    FLineStart := True;
+ 
+     if Assigned(FStream) then begin
+       if Length(Msg) > 0 then
+-        FDataBuffer := Msg;
++        FDataBuffer := StuffDots(Msg);
+     end else
+-      FDataBuffer := Msg + CRLF + '.' + CRLF;
++      FDataBuffer := StuffDots(Msg) + CRLF + '.' + CRLF;
+ 
+     FStatus.Insert(MakeStatusRec(ssData, '', ''));
+     SendData(False);
+diff --git a/src/lspawnfcgi.pp b/src/lspawnfcgi.pp
+index cf99525..c4f841a 100644
+--- a/src/lspawnfcgi.pp
++++ b/src/lspawnfcgi.pp
+@@ -35,9 +35,9 @@ uses
+ implementation
+ 
+ {$ifdef UNIX}
+-  {$i lspawnfcgiunix.inc}
++  {$i sys/lspawnfcgiunix.inc}
+ {$else}
+-  {$i lspawnfcgiwin.inc}
++  {$i sys/lspawnfcgiwin.inc}
+ {$endif}
+ 
+ end.
+diff --git a/src/lwebserver.pp b/src/lwebserver.pp
+index d53de27..9cb750e 100644
+--- a/src/lwebserver.pp
++++ b/src/lwebserver.pp
+@@ -394,7 +394,9 @@ begin
+         lRespInfo^.Status := hsOK;
+         lHeaderOut^.ContentLength := ARequest.Info.Size;
+         lRespInfo^.LastModified := LocalTimeToGMT(FileDateToDateTime(ARequest.Info.Time));
+-        lIndex := MimeList.IndexOf(ExtractFileExt(ARequest.Document));
++        lIndex := -1;
++        if Assigned(MimeList) then // arti-studio: there is none without MimeTypeFile
++          lIndex := MimeList.IndexOf(ExtractFileExt(ARequest.Document));
+         if lIndex >= 0 then
+           lRespInfo^.ContentType := TStringObject(MimeList.Objects[lIndex]).Str;
+         Result := lFileOutput;
+diff --git a/src/lws2tcpip.pp b/src/lws2tcpip.pp
+index ebe7f94..d520d4e 100644
+--- a/src/lws2tcpip.pp
++++ b/src/lws2tcpip.pp
+@@ -1,6 +1,8 @@
++{ The declarations that lcommon.pp needs on Windows. The unit of this name that belongs to
++  lNet never returns what getaddrinfo has found, so this one takes its place. }
+ unit lws2tcpip;
+ 
+-{$mode delphi}
++{$mode objfpc}{$H+}
+ 
+ interface
+ 
+@@ -8,63 +10,27 @@ uses
+   WinSock2;
+ 
+ const
+-  ws2tcpip = 'ws2_32.dll';
+-
+-  AI_PASSIVE     = $1;
+-  AI_CANONNAME   = $2;
++  AI_PASSIVE = $1;
++  AI_CANONNAME = $2;
+   AI_NUMERICHOST = $4;
+ 
+ type
+-  LPADDRINFO = ^addrinfo;
+-  addrinfo = record
+-    ai_flags: Integer;
+-    ai_family: Integer;
+-    ai_socktype: Integer;
+-    ai_protocol: Integer;
+-    ai_addrlen: size_t;
+-    ai_canonname: PChar;
++  PAddrInfo = ^TAddrInfo;
++  TAddrInfo = record
++    ai_flags: LongInt;
++    ai_family: LongInt;
++    ai_socktype: LongInt;
++    ai_protocol: LongInt;
++    ai_addrlen: PtrUInt;
++    ai_canonname: PAnsiChar;
+     ai_addr: PSockAddr;
+-    ai_next: LPADDRINFO;
++    ai_next: PAddrInfo;
+   end;
+-  TAddrInfo = addrinfo;
+-  PAddrInfo = LPADDRINFO;
+ 
+-function getaddrinfo(nodename, servname: PChar; hints: PAddrInfo; var res: PAddrInfo): Integer; stdcall;
+-procedure freeaddrinfo(ai: PAddrInfo); stdcall;
++function getaddrinfo(Name, Service: PAnsiChar; Hints: PAddrInfo; out Found: PAddrInfo): LongInt;
++  stdcall; external 'ws2_32.dll';
++procedure freeaddrinfo(Found: PAddrInfo); stdcall; external 'ws2_32.dll';
+ 
+ implementation
+ 
+-uses
+-  dynlibs;
+-
+-type
+-  TGetAddrInfoFunc = function (nodename, servname: PChar; hints: PAddrInfo; var res: PAddrInfo): Integer; stdcall;
+-  TFreeAddrInfoProc = procedure (ai: PAddrInfo); stdcall;
+-
+-var
+-  _lib: TLibHandle;
+-  _getaddrinfo: TGetAddrInfoFunc;
+-  _freeaddrinfo: TFreeAddrInfoProc;
+-
+-function getaddrinfo(nodename, servname: PChar; hints: PAddrInfo;
+-  var res: PAddrInfo): Integer; stdcall;
+-begin
+-  _getaddrinfo(nodename, servname, hints, res);
+-end;
+-
+-procedure freeaddrinfo(ai: PAddrInfo); stdcall;
+-begin
+-
+-end;
+-
+-initialization
+-  _lib := LoadLibrary(ws2tcpip);
+-  _getaddrinfo := GetProcedureAddress(_lib, 'getaddrinfo');
+-  _freeaddrinfo := GetProcedureAddress(_lib, 'freeaddrinfo');
+-
+-finalization
+-  UnloadLibrary(_lib);
+-
+-
+ end.
+-
+diff --git a/src/sys/lepolleventer.inc b/src/sys/lepolleventer.inc
+index 03db05c..aede348 100644
+--- a/src/sys/lepolleventer.inc
++++ b/src/sys/lepolleventer.inc
+@@ -33,7 +33,9 @@ begin
+   FEpollMasterFD := epoll_create(2);
+   if (FEPollFD < 0) or (FEpollReadFD < 0) or (FEpollMasterFD < 0) then
+     raise Exception.Create('Unable to create epoll: ' + StrError(fpgeterrno));
+-  lEvent.events := EPOLLIN or EPOLLOUT or EPOLLPRI or EPOLLERR or EPOLLHUP or EPOLLET;
++  // arti-studio: was with EPOLLET. Then what one CallAction leaves behind, like a second
++  // connection to accept, was not told again.
++  lEvent.events := EPOLLIN;
+   lEvent.data.fd := FEpollFD;
+   if epoll_ctl(FEpollMasterFD, EPOLL_CTL_ADD, FEpollFD, @lEvent) < 0 then
+     raise Exception.Create('Unable to add FDs to master epoll FD: ' + StrError(fpGetErrno));
+@@ -44,11 +46,11 @@ end;
+ 
+ destructor TLEpollEventer.Destroy;
+ begin
++  inherited Destroy; // arti-studio: first, because the handles unregister here
+   fpClose(FEpollReadFD);
+   FpClose(FEpollMasterFD);
+   fpClose(FEpollFD);
+   FFreeList.Free;
+-  inherited Destroy;
+ end;
+ 
+ function TLEpollEventer.GetTimeout: Integer;
+@@ -85,7 +87,7 @@ var
+ begin
+   OldLength := Length(FEvents);
+   if OldLength > 1 then
+-    SetLength(FEvents, Sqr(OldLength))
++    SetLength(FEvents, OldLength * 2) // arti-studio: was Sqr, 100 million after 10000
+   else
+     SetLength(FEvents, BASE_SIZE);
+   SetLength(FEventsRead, Length(FEvents));
+@@ -98,21 +100,38 @@ var
+ begin
+   Result := inherited AddHandle(aHandle);
+   if Result then begin
+-    Result := False;
+     lEvent.events := EPOLLET or EPOLLOUT or EPOLLERR;
+     lEvent.data.ptr := aHandle;
+     if epoll_ctl(FEpollFD, EPOLL_CTL_ADD, aHandle.FHandle, @lEvent) < 0 then
+-      Bail('Error adding handle to epoll', LSocketError);
++      Result := Bail('Error adding handle to epoll', LSocketError);
+     lEvent.events := EPOLLIN or EPOLLPRI or EPOLLHUP;
+     if not aHandle.IgnoreRead then begin
+       if epoll_ctl(FEpollReadFD, EPOLL_CTL_ADD, aHandle.FHandle, @lEvent) < 0 then
+-        Bail('Error adding handle to epoll', LSocketError);
++        Result := Bail('Error adding handle to epoll', LSocketError);
+     end;
+     if FCount > High(FEvents) then
+       Inflate;
+   end;
+ end;
+ 
++// arti-studio: a closed socket stays in epoll while another process or descriptor has it
++procedure TLEpollEventer.UnregisterHandle(aHandle: TLHandle);
++var
++  lEvent: TEpollEvent;
++begin
++  epoll_ctl(FEpollFD, EPOLL_CTL_DEL, aHandle.FHandle, @lEvent);
++  if not aHandle.IgnoreRead then
++    epoll_ctl(FEpollReadFD, EPOLL_CTL_DEL, aHandle.FHandle, @lEvent);
++end;
++
++// arti-studio: epoll would go on to tell of a handle that is not there anymore
++procedure TLEpollEventer.InternalUnplugHandle(aHandle: TLHandle);
++begin
++  if (aHandle.FEventer = Self) and not FInLoop and OwnsDescriptor(aHandle) then
++    UnregisterHandle(aHandle);
++  inherited InternalUnplugHandle(aHandle);
++end;
++
+ function Max(const a, b: Integer): Integer; inline;
+ begin
+   if a > b then
+@@ -139,9 +158,9 @@ begin
+   if MasterChanges > 0 then begin
+     for i := 0 to MasterChanges - 1 do
+       if MasterEvents[i].Data.fd = FEpollFD then
+-        Changes := epoll_wait(FEpollFD, @FEvents[0], FCount, 0)
++        Changes := epoll_wait(FEpollFD, @FEvents[0], Length(FEvents), 0)
+       else
+-        ReadChanges := epoll_wait(FEpollReadFD, @FEventsRead[0], FCount, 0);
++        ReadChanges := epoll_wait(FEpollReadFD, @FEventsRead[0], Length(FEventsRead), 0);
+     if (Changes < 0) or (ReadChanges < 0) then
+       Bail('Error on epoll', LSocketError)
+     else
+@@ -168,6 +187,7 @@ begin
+ 
+           if  (not TempRead.FDispose)
+           and ((FEventsRead[i].events and EPOLLIN = EPOLLIN)
++          or  (FEventsRead[i].events and EPOLLERR = EPOLLERR) // arti-studio: reading clears it
+           or  (FEventsRead[i].events and EPOLLHUP = EPOLLHUP)
+           or  (FEventsRead[i].events and EPOLLPRI = EPOLLPRI)) then
+             if Assigned(TempRead.FOnRead) and not TempRead.IgnoreRead then
+diff --git a/src/sys/lepolleventerh.inc b/src/sys/lepolleventerh.inc
+index 284d520..5fac8c0 100644
+--- a/src/sys/lepolleventerh.inc
++++ b/src/sys/lepolleventerh.inc
+@@ -21,11 +21,13 @@
+     function GetTimeout: Integer; override;
+     procedure SetTimeout(const Value: Integer); override;
+     procedure HandleIgnoreRead(aHandle: TLHandle); override;
++    procedure InternalUnplugHandle(aHandle: TLHandle); override;
+     procedure Inflate;
+    public
+     constructor Create; override;
+     destructor Destroy; override;
+     function AddHandle(aHandle: TLHandle): Boolean; override;
++    procedure UnregisterHandle(aHandle: TLHandle); override;
+     function CallAction: Boolean; override;
+   end;
+ 
+diff --git a/src/sys/lkqueueeventer.inc b/src/sys/lkqueueeventer.inc
+index 6c75a1d..6841d0a 100644
+--- a/src/sys/lkqueueeventer.inc
++++ b/src/sys/lkqueueeventer.inc
+@@ -18,36 +18,44 @@ end;
+ 
+ destructor TLKQueueEventer.Destroy;
+ begin
++  inherited Destroy; // arti-studio: first, because the handles unregister here
+   fpClose(FQueue);
+-  inherited Destroy;
+ end;
+ 
+ function TLKQueueEventer.GetTimeout: Integer;
+ begin
+-  Result := FTimeout.tv_sec + FTimeout.tv_nsec * 1000 * 1000;
++  if FTimeout.tv_sec < 0 then // arti-studio: the units were wrong here and in SetTimeout
++    Result := -1
++  else
++    Result := FTimeout.tv_sec * 1000 + FTimeout.tv_nsec div (1000 * 1000);
+ end;
+ 
+ procedure TLKQueueEventer.SetTimeout(const Value: Integer);
+ begin
+   if Value >= 0 then begin
+     FTimeout.tv_sec := Value div 1000;
+-    FTimeout.tv_nsec := (Value mod 1000) * 1000;
++    FTimeout.tv_nsec := (Value mod 1000) * 1000 * 1000;
+   end else begin
+     FTimeout.tv_sec := -1;
+     FTimeout.tv_nsec := 0;
+   end;
+ end;
+ 
+-procedure TLKQueueEventer.HandleIgnoreRead(aHandle: TLHandle);
+-const
+-  INBOOL: array[Boolean] of Integer = (EV_ENABLE, EV_DISABLE);
++// arti-studio: makes room before it writes. It was the other way round, and one too late.
++procedure TLKQueueEventer.AddChange(aHandle: TLHandle; const aFilter, aFlags: Integer);
+ begin
+-  EV_SET(@FChanges[FFreeSlot], aHandle.FHandle, EVFILT_READ,
+-         INBOOL[aHandle.IgnoreRead], 0, 0, Pointer(aHandle));
+-
+-  Inc(FFreeSlot);
+-  if FFreeSlot > Length(FChanges) then
++  if FFreeSlot >= Length(FChanges) then
+     Inflate;
++  EV_SET(@FChanges[FFreeSlot], aHandle.FHandle, aFilter, aFlags, 0, 0, Pointer(aHandle));
++  Inc(FFreeSlot);
++end;
++
++procedure TLKQueueEventer.HandleIgnoreRead(aHandle: TLHandle);
++begin
++  if aHandle.IgnoreRead then
++    AddChange(aHandle, EVFILT_READ, EV_DISABLE)
++  else // arti-studio: AddHandle leaves it out when nobody wants to read yet
++    AddChange(aHandle, EVFILT_READ, EV_ADD or EV_ENABLE);
+ end;
+ 
+ procedure TLKQueueEventer.Inflate;
+@@ -58,8 +66,8 @@ var
+ begin
+   OldLength := Length(FChanges);
+   if OldLength > 1 then begin
+-    SetLength(FChanges, Sqr(OldLength));
+-    SetLength(FEvents, Sqr(OldLength));
++    SetLength(FChanges, OldLength * 2); // arti-studio: was Sqr, 100 million after 10000
++    SetLength(FEvents, OldLength * 2);
+   end else begin
+     SetLength(FChanges, BASE_SIZE);
+     SetLength(FEvents, BASE_SIZE);
+@@ -69,20 +77,36 @@ end;
+ function TLKQueueEventer.AddHandle(aHandle: TLHandle): Boolean;
+ begin
+   Result := inherited AddHandle(aHandle);
++  if not Result then
++    Exit;
+ 
+-  if FFreeSlot > Length(FChanges) then
+-    Inflate;
+-  EV_SET(@FChanges[FFreeSlot], aHandle.FHandle, EVFILT_WRITE,
+-         EV_ADD or EV_CLEAR, 0, 0, Pointer(aHandle));
+-  Inc(FFreeSlot);
++  AddChange(aHandle, EVFILT_WRITE, EV_ADD or EV_CLEAR);
++  if not aHandle.FIgnoreRead then
++    AddChange(aHandle, EVFILT_READ, EV_ADD or EV_ENABLE);
++end;
+ 
+-  if FFreeSlot > Length(FChanges) then
+-    Inflate;
+-  if not aHandle.FIgnoreRead then begin
+-    EV_SET(@FChanges[FFreeSlot], aHandle.FHandle, EVFILT_READ,
+-           EV_ADD, 0, 0, Pointer(aHandle));
+-    Inc(FFreeSlot);
++// arti-studio: kqueue would go on to tell of a handle that is not there anymore
++procedure TLKQueueEventer.InternalUnplugHandle(aHandle: TLHandle);
++var
++  i, Kept: Integer;
++  Change: TKEvent;
++begin
++  if (aHandle.FEventer = Self) and not FInLoop then begin
++    Kept := 0;
++    for i := 0 to FFreeSlot - 1 do
++      if FChanges[i].uData <> Pointer(aHandle) then begin
++        FChanges[Kept] := FChanges[i];
++        Inc(Kept);
++      end;
++    FFreeSlot := Kept;
++    if OwnsDescriptor(aHandle) then begin
++      EV_SET(@Change, aHandle.FHandle, EVFILT_WRITE, EV_DELETE, 0, 0, nil);
++      KEvent(FQueue, @Change, 1, nil, 0, nil);
++      EV_SET(@Change, aHandle.FHandle, EVFILT_READ, EV_DELETE, 0, 0, nil);
++      KEvent(FQueue, @Change, 1, nil, 0, nil);
++    end;
+   end;
++  inherited InternalUnplugHandle(aHandle);
+ end;
+ 
+ function TLKQueueEventer.CallAction: Boolean;
+@@ -110,20 +134,23 @@ begin
+     for i := 0 to n-1 do begin
+       Temp := TLHandle(FEvents[i].uData);
+       
+-      if  (not Temp.FDispose)
+-      and (FEvents[i].Filter = EVFILT_WRITE) then
+-        if Assigned(Temp.FOnWrite) and not Temp.IgnoreWrite then
+-          Temp.FOnWrite(Temp);
+-
+-      if  (not Temp.FDispose)
+-      and (FEvents[i].Filter = EVFILT_READ) then
+-        if Assigned(Temp.FOnRead) and not Temp.IgnoreRead then
+-          Temp.FOnRead(Temp);
+-      
+-      if  (not Temp.FDispose)
+-      and ((FEvents[i].Flags and EV_ERROR) > 0) then
+-        if Assigned(Temp.FOnError) and not Temp.IgnoreError then
+-          Temp.FOnError(Temp, 'Handle error' + LStrError(LSocketError));
++      // arti-studio: this is a change that failed, and nothing to read or to write. Data has
++      // the error. The filter is the one of the change.
++      if (FEvents[i].Flags and EV_ERROR) > 0 then begin
++        if  (not Temp.FDispose)
++        and Assigned(Temp.FOnError) and not Temp.IgnoreError then
++          Temp.FOnError(Temp, 'Handle error' + LStrError(FEvents[i].Data));
++      end else begin
++        if  (not Temp.FDispose)
++        and (FEvents[i].Filter = EVFILT_WRITE) then
++          if Assigned(Temp.FOnWrite) and not Temp.IgnoreWrite then
++            Temp.FOnWrite(Temp);
++
++        if  (not Temp.FDispose)
++        and (FEvents[i].Filter = EVFILT_READ) then
++          if Assigned(Temp.FOnRead) and not Temp.IgnoreRead then
++            Temp.FOnRead(Temp);
++      end;
+ 
+       if Temp.FDispose then
+         AddForFree(Temp);
+diff --git a/src/sys/lkqueueeventerh.inc b/src/sys/lkqueueeventerh.inc
+index 44b2d3e..beb6982 100644
+--- a/src/sys/lkqueueeventerh.inc
++++ b/src/sys/lkqueueeventerh.inc
+@@ -14,7 +14,9 @@
+     function GetTimeout: Integer; override;
+     procedure SetTimeout(const Value: Integer); override;
+     procedure HandleIgnoreRead(aHandle: TLHandle); override;
++    procedure InternalUnplugHandle(aHandle: TLHandle); override;
+     procedure Inflate;
++    procedure AddChange(aHandle: TLHandle; const aFilter, aFlags: Integer);
+    public
+     constructor Create; override;
+     destructor Destroy; override;
