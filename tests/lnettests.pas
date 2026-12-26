@@ -414,7 +414,7 @@ var
   Client: THandle;
   Port: Word;
   Text: string;
-  Sent, Read, Count, Before: Integer;
+  Sent, Read, Count, Before, Tries: Integer;
 begin
   Listener := TListener.Create(0);
   Server := NewServer(Listener, Port);
@@ -423,13 +423,18 @@ begin
     Turn(Server.Eventer);
     Text := StringOfChar('a', 64 * 1024);
     Sent := 0;
+    { macOS makes more space by itself for a while, so this goes on until it is quiet. }
+    Tries := 0;
     repeat
-      Count := Server.Socks[1].Send(Text[1], Length(Text));
-      Inc(Sent, Count);
-    until (Count <= 0) or (Sent > 256 * 1024 * 1024);
-    CheckEquals(0, Count, 'no more space');
-    Before := Listener.Spaces;
-    Turn(Server.Eventer);
+      repeat
+        Count := Server.Socks[1].Send(Text[1], Length(Text));
+        Inc(Sent, Count);
+      until (Count <= 0) or (Sent > 256 * 1024 * 1024);
+      CheckEquals(0, Count, 'no more space');
+      Before := Listener.Spaces;
+      Turn(Server.Eventer);
+      Inc(Tries);
+    until (Listener.Spaces = Before) or (Tries = 50);
     CheckEquals(Before, Listener.Spaces, 'nobody has read yet');
     Read := 0;
     while Read < Sent do
