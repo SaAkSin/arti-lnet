@@ -38,6 +38,10 @@ uses
     {$undef nochoice}
     BSD, Errors,
   {$endif}
+  {$if defined(WINDOWS) and not defined(WINCE)} // arti-studio
+    {$undef nochoice}
+    {$define LAFD}
+  {$endif}
   {$i sys/osunits.inc}
 
 type
@@ -192,6 +196,7 @@ type
   
 {$i sys/lkqueueeventerh.inc}
 {$i sys/lepolleventerh.inc}
+{$i sys/lafdeventerh.inc}
 
   function BestEventerClass: TLEventerClass;
   
@@ -620,6 +625,7 @@ end;
 
 {$i sys/lkqueueeventer.inc}
 {$i sys/lepolleventer.inc}
+{$i sys/lafdeventer.inc}
 
 {$ifdef nochoice}
 

@@ -15,7 +15,7 @@
 arti add saaksin/arti-lnet
 ```
 
-> **Paravel을 쓰는 프로젝트에는 설치하지 마세요.** Paravel에 lNet이 들어 있어, `arti`가 이름이 같은 유닛이 있다고 알리고 멈춥니다. 그런 프로젝트에서는 Paravel에 든 유닛을 그대로 쓰면 됩니다.
+[Paravel](https://github.com/SaAkSin/Paravel)도 0.6.0부터 이 패키지를 씁니다. 0.5.0까지는 lNet이 Paravel 안에 들어 있어, 함께 설치하면 `arti`가 이름이 같은 유닛이 있다고 알리고 멈춥니다. Paravel을 먼저 올리세요.
 
 ## 사용 예
 
@@ -53,7 +53,7 @@ end;
 | `TLTelnetClientComponent` | 텔넷 |
 | `TLSSLSessionComponent` | TLS. 다른 컴포넌트의 `Session`에 이것을 넣습니다. OpenSSL 라이브러리가 있어야 합니다 |
 
-폼이 없는 프로그램은 `lNet` 유닛의 `TLTcp`, `TLUdp` 등을 만들고 `CallAction`을 되풀이해 부릅니다. 이때는 리눅스에서 epoll, macOS에서 kqueue를 씁니다. `src`의 유닛은 VCL 없이 Free Pascal만으로도 컴파일됩니다.
+폼이 없는 프로그램은 `lNet` 유닛의 `TLTcp`, `TLUdp` 등을 만들고 `CallAction`을 되풀이해 부릅니다. 이때는 리눅스에서 epoll, macOS에서 kqueue, 윈도우즈에서 소켓 드라이버(AFD)와 IOCP를 씁니다. 그래서 연결이 많아도 기다리는 데 드는 시간이 늘지 않습니다. `src`의 유닛은 VCL 없이 Free Pascal만으로도 컴파일됩니다.
 
 ## 알아 둘 것
 
@@ -73,6 +73,7 @@ VCL에 맞게 바꾼 것:
 - 팔레트 아이콘을 아띠 스튜디오의 모양으로 새로 그렸습니다.
 - 디자이너에서는 `TLSSLSessionComponent`가 OpenSSL을 부르지 않습니다. 인증서 파일이 없어도 폼이 열립니다.
 - 오류 문장은 언제나 UTF-8입니다.
+- 윈도우즈에서 연결이 많아도 느려지지 않는 `TLAfdEventer`를 새로 만들었습니다. 원본에는 `select`만 있습니다.
 
 고친 버그:
 
@@ -92,7 +93,14 @@ VCL에 맞게 바꾼 것:
 
 ## 버전
 
-원본의 버전을 따릅니다. 원본의 새 소스를 가져올 때는 lNet의 태그나 커밋을 적습니다.
+0.6.6은 원본 0.6.6에서 만든 첫 버전입니다. 그 뒤로는 이 패키지의 버전을 매깁니다.
+
+| 버전 | 달라진 것 |
+| --- | --- |
+| 0.6.7 | 윈도우즈의 `TLAfdEventer` |
+| 0.6.6 | 첫 버전 |
+
+원본의 새 소스를 가져올 때는 lNet의 태그나 커밋을 적습니다.
 
 ```sh
 scripts/update.sh b66c1c6ad6d8887e280d56d1d234d7987a96d70b
