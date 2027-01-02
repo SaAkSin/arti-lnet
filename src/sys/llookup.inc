@@ -33,6 +33,7 @@ type
    protected
     FData: PLLookupData;
    public
+    OnGone: TLHandleEvent; // somebody else frees it, as the eventer does when it goes away
     destructor Destroy; override;
     function Answer: TLLookupAnswer;
   end;
@@ -199,6 +200,8 @@ end;
 
 destructor TLLookup.Destroy;
 begin
+  if Assigned(OnGone) then
+    OnGone(Self);
   inherited Destroy; // the eventer has to let go of the socket before it is closed
   ReleaseLookup(FData);
 end;

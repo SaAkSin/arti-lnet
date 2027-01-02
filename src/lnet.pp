@@ -406,6 +406,7 @@ type
                          const AIntf: string): Boolean;
     procedure StopLookup;
     procedure LookupAction(aHandle: TLHandle);
+    procedure LookupGone(aHandle: TLHandle);
    public
     constructor Create(aOwner: TComponent); override;
 
@@ -1880,8 +1881,10 @@ function TLTcp.StartLookup(aSocket: TLSocket; const Address: string; const APort
 begin
   FLookup := NewLookup(aSocket.SocketNet, Address, APort, AIntf);
   Result := Assigned(FLookup);
-  if Result then
+  if Result then begin
     FLookup.OnRead := @LookupAction;
+    TLLookup(FLookup).OnGone := @LookupGone;
+  end;
   aSocket.FAddressLater := Result;
 end;
 
@@ -1894,17 +1897,28 @@ begin
   FLookup := nil;
   if Assigned(Temp) then begin
     Temp.OnRead := nil;
+    TLLookup(Temp).OnGone := nil;
+    Temp.IgnoreRead := True; // in an event it is freed later, and there may be something to read
     Temp.Free;
   end;
 end;
 
+// arti-studio: the eventer has been freed. Its sockets go with it, and so does the one that waits.
+procedure TLTcp.LookupGone(aHandle: TLHandle);
+begin
+  FLookup := nil;
+  FreeSocks(True);
+end;
+
 procedure TLTcp.LookupAction(aHandle: TLHandle);
 var
+  Home: TLEventer;
   Sock: TLSocket;
   Answer: TLLookupAnswer;
   Local: psockaddr;
 begin
   Answer := TLLookup(aHandle).Answer;
+  Home := aHandle.Eventer; // FEventer may be another one by now
   StopLookup;
   Sock := FRootSock;
   Sock.FAddressLater := False;
@@ -1926,7 +1940,7 @@ begin
     HoldErrors(Sock);
     if Sock.ConnectFrom(Local) then begin
       Sock.OnError := @ErrorAction;
-      FEventer.AddHandle(Sock);
+      Home.AddHandle(Sock);
       Exit;
     end;
   end;
