@@ -25,6 +25,9 @@ compile -v0e -gl "-FU$OUT/core" "-FE$OUT" tests/CoreTests.dpr
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost \
   -keyout "$OUT/key.pem" -out "$OUT/cert.pem" 2> /dev/null
 cat "$OUT/key.pem" "$OUT/cert.pem" > "$OUT/both.pem"
+# SMTP, FTP, Telnet, TLS and MIME
+compile -v0e -gl "-FU$OUT/core" "-FE$OUT" tests/MailTests.dpr
+"$OUT/MailTests" "$OUT/both.pem"
 PACKAGE_PATHS="-dVCL_HEADLESS -Fusrc -Fisrc -Fuvcl -Fudesign -Fu$ARTI_STUDIO/src/vcl"
 compile -v0e -gl "-FU$OUT" "-FE$OUT" tests/ComponentTests.dpr
 "$OUT/ComponentTests" "$OUT/both.pem"

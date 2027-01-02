@@ -710,6 +710,39 @@ begin
   Check(Pos('disconnect', A.Log) > 0, 'closed: ' + A.Log + A.Rest);
 end;
 
+{ STARTTLS with a session that is not active: the client begins with TLS when the server says so. }
+procedure LaterTls(Session: TLSSLSessionComponent);
+var
+  Server: TLTCPComponent;
+  Client: TLSMTPClientComponent;
+  I: Integer;
+begin
+  if ParamStr(1) = '' then Exit; // as in TestTls
+  A.Answers.Text := 'STARTTLS=220 go on';
+  Server := NewServer(A);
+  Server.OnAccept := A.Greet;
+  Server.OnReceive := A.Answer;
+  Client := TLSMTPClientComponent.Create(Form);
+  Client.OnReceive := B.SmtpReceive;
+  Client.OnSuccess := B.SmtpSuccess;
+  Client.OnError := B.Error;
+  B.Victim := Client;
+  Client.Session := Session;
+  Client.Connect('127.0.0.1', PortOf(Server));
+  WaitFor('ssCon', B);
+  Client.StartTLS;
+  WaitFor('ssStartTLS', B);
+  for I := 1 to 200 do
+    if Pos(#22#3, A.Got + A.Rest) = 0 then
+      WaitFor('', A, 10);
+  CheckText(B.Log, 'ssCon ssStartTLS ', 'the steps');
+  Check(Pos('STARTTLS|', A.Got) = 1, 'the command');
+  Check(Pos(#22#3, A.Got + A.Rest) > 0, 'the start of TLS');
+  B.Victim := nil;
+  Client.Free;
+  Server.Free;
+end;
+
 { What is set in the Object Inspector comes back from the form file. }
 procedure TestStreaming;
 var
@@ -742,6 +775,8 @@ begin
     Check(Copy_.Eventer = VclEventer, 'the event loop');
     CheckText((Copy_.Session as TLSSLSessionComponent).Password, 'secret', 'the password');
     Check(not (Copy_.Session as TLSSLSessionComponent).SSLActive, 'not active');
+    Check((Copy_.Session as TLSSLSessionComponent).SSLContext = nil, 'no pointer to what was freed');
+    LaterTls(Copy_.Session as TLSSLSessionComponent);
   finally
     Stream.Free;
     Other.Free;
