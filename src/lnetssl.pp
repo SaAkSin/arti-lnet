@@ -33,6 +33,8 @@ type
     FGotSome: Boolean;    // arti-studio: Get had something for the handler
     FSendWaits: Boolean;  // arti-studio: Send can go on when something has been read
     FGetWaits: Boolean;   // arti-studio: Get can go on when something has been written
+    FHalfSent: Boolean;   // arti-studio: a part of a record has gone out, and only the next Send can go on with it
+    FEndWaits: Boolean;   // arti-studio: there was no room yet to say that nothing more comes
     function GetConnected: Boolean; override; deprecated;
     function GetConnectionStatus: TLSocketConnectionStatus; override;
 
@@ -56,6 +58,7 @@ type
     procedure ConnectSSL;
     procedure AcceptSSL;
     procedure ShutdownSSL;
+    procedure EndSending;
    public
     destructor Destroy; override;
     
@@ -127,9 +130,8 @@ implementation
 
 uses
   {$ifdef LINUX}BaseUnix,{$endif}
-  {$ifdef DARWIN}Sockets,{$endif}
   {$ifdef UNIX}initc,{$endif}
-  lCommon;
+  Sockets, lCommon;
 
 function PasswordCB(buf: pChar; num, rwflag: cInt; userdata: Pointer): cInt; cdecl;
 var
@@ -373,9 +375,10 @@ function TLSSLSocket.DoSend(const aData; const aSize: Integer): Integer;
 begin
   if InHandshake then
     Result := -1 // arti-studio: HandleResult knows why
-  else if ssSSLActive in FSocketState then
-    Result := CallSSL(slcWrite, @aData, aSize)
-  else
+  else if ssSSLActive in FSocketState then begin
+    Result := CallSSL(slcWrite, @aData, aSize);
+    FHalfSent := (Result <= 0) and (SslGetError(FSSL, Result) = SSL_ERROR_WANT_WRITE);
+  end else
     Result := inherited DoSend(aData, aSize);
 end;
 
@@ -418,7 +421,10 @@ begin
         FSendWaits := True
       else
         IgnoreRead := False;
-    end else
+    end else if (FSSLStatus = slShutdown) and (LastError = SSL_ERROR_SYSCALL) then
+      // arti-studio: after Disconnect(False). Many close without reading that TLS ends, and the system tells of a reset.
+      HardDisconnect(True)
+    else
       Bail(GSStr[aOp] + ' error' + ErrorText(LastError), -1);
     Result := 0;
   end;
@@ -516,24 +522,52 @@ begin
 end;
 
 procedure TLSSLSocket.ShutdownSSL;
+var
+  c: cInt;
 begin
   if Assigned(FSSL) then begin
     FSSLStatus := slNone; // for now
+    // arti-studio: OpenSSL does not put the end into the middle of a record, and could not read any more afterwards
+    if FHalfSent then
+      Exit;
     // arti-studio: the connection ends anyway. An error here, as after a handshake that has failed, is no news.
-    CallSSL(slcShutdown);
+    c := CallSSL(slcShutdown);
+    FEndWaits := (c < 0) and (SslGetError(FSSL, c) = SSL_ERROR_WANT_WRITE);
     ErrClearError;
   end;
 end;
 
+{ arti-studio: the end of TLS comes after everything that was sent, so it may have to wait for room, and the end of
+  the connection comes after that. The other side may have closed it already, which is no error. }
+procedure TLSSLSocket.EndSending;
+begin
+  if FEndWaits then
+    ShutdownSSL;
+  FSSLStatus := slShutdown;
+  if FEndWaits then begin
+    FSocketState := FSocketState - [ssCanSend];
+    IgnoreWrite := False;
+  end else
+    fpShutDown(FHandle, SHUT_WR);
+end;
+
 procedure TLSSLSocket.Disconnect(const Forced: Boolean = True);
+var
+  Soft: Boolean;
 begin
   if ssSSLActive in FSocketState then begin
+    // arti-studio: before the end of the handshake nothing was sent, and nothing can be read
+    Soft := not Forced and (ConnectionStatus = scConnected);
     FSSLStatus := slShutdown;
     SetActiveSSL(False);
     FSSLStatus := slShutdown; // arti-studio: see UsesSSL, and a handshake that has failed has not ended well
-  end;
-  
-  inherited Disconnect(Forced);
+    if Soft then begin
+      FConnectionStatus := scDisconnecting;
+      EndSending;
+    end else
+      inherited Disconnect(True);
+  end else
+    inherited Disconnect(Forced);
 end;
 
 { TLSSLSession }
@@ -709,12 +743,14 @@ procedure TLSSLSession.Handshake(aSocket: TLSSLSocket);
 begin
   case aSocket.SSLStatus of
     slConnect:
-      if HandleSSLConnection(aSocket) then
-      // arti-studio: was ssServerSocket, which only the listening socket has. OnAccept never came.
-      case aSocket.FIsAcceptor of
-        True  : CallAcceptEvent(aSocket);
-        False : CallConnectEvent(aSocket);
-      end;
+      if HandleSSLConnection(aSocket) then begin
+        // arti-studio: was ssServerSocket, which only the listening socket has. OnAccept never came.
+        case aSocket.FIsAcceptor of
+          True  : CallAcceptEvent(aSocket);
+          False : CallConnectEvent(aSocket);
+        end;
+      end else if aSocket.ConnectionStatus = scNone then
+        aSocket.Free; // arti-studio: nobody has heard of this connection, so there is no OnDisconnect for it either
     slActivateTLS:
       HandleSSLConnection(aSocket);
   end;
@@ -727,8 +763,8 @@ procedure TLSSLSession.GoOn(aSocket: TLSSLSocket);
 
   function Usable: Boolean;
   begin
-    Result := not aSocket.Freeing and not aSocket.Dispose and (aSocket.ConnectionStatus = scConnected)
-          and (ssSSLActive in aSocket.SocketState);
+    Result := not aSocket.Freeing and not aSocket.Dispose and aSocket.UsesSSL
+          and (aSocket.ConnectionStatus in [scConnected, scDisconnecting]);
   end;
 
 begin
@@ -738,7 +774,7 @@ begin
     CallReceiveEvent(aSocket);
   end;
 
-  if Usable and aSocket.FSendWaits then begin
+  if Usable and aSocket.FSendWaits and (aSocket.ConnectionStatus = scConnected) then begin
     aSocket.FSendWaits := False;
     aSocket.SetState(ssCanSend);
     CallSendEvent(aSocket);
@@ -749,7 +785,7 @@ procedure TLSSLSession.ReceiveEvent(aHandle: TLHandle);
 var
   aSocket: TLSSLSocket absolute aHandle;
 begin
-  if not (ssSSLActive in aSocket.SocketState) then
+  if not aSocket.UsesSSL then
     inherited ReceiveEvent(aHandle)
   else begin
     aSocket.FGotSome := False;
@@ -765,8 +801,10 @@ procedure TLSSLSession.SendEvent(aHandle: TLHandle);
 var
   aSocket: TLSSLSocket absolute aHandle;
 begin
-  if not (ssSSLActive in aSocket.SocketState) then
+  if not aSocket.UsesSSL then
     inherited SendEvent(aHandle)
+  else if aSocket.FEndWaits then
+    aSocket.EndSending
   else begin
     aSocket.FGotSome := False;
     if aSocket.InHandshake then

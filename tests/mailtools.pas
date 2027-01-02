@@ -61,6 +61,8 @@ type
     Connected, Closed, Errors, CanSends, Reads: Integer;
     Piece: Integer;       // reads only so much in an event, 0 is everything
     PauseAt: Integer;     // IgnoreRead after so many events
+    Ends: Boolean;        // Disconnect(False) after the greeting
+    Sent: Integer;        // of the greeting
     FreeAt: Integer;      // frees itself after so many events
     CloseAt: Integer;
     constructor Create(Session: TLSession = nil);
@@ -307,10 +309,19 @@ begin
 end;
 
 procedure TCaller.Connect_(Socket: TLSocket);
+var
+  n: Integer;
 begin
   Inc(Connected);
   if Greeting <> '' then
-    Socket.SendMessage(Greeting);
+  begin
+    repeat
+      n := Socket.SendMessage(Copy(Greeting, Sent + 1, 16000));
+      Inc(Sent, n);
+    until (n = 0) or (Sent = Length(Greeting));
+    if Ends then
+      Socket.Disconnect(False);
+  end;
 end;
 
 procedure TCaller.Receive(Socket: TLSocket);

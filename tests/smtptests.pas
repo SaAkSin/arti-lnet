@@ -6,7 +6,7 @@ unit SmtpTests;
 interface
 
 uses
-  SysUtils, Classes, Math, Base64, Testing, MailTools, lEvents, lNet, lNetSSL, lSMTP, lMimeWrapper, lMimeStreams;
+  SysUtils, Classes, Math, Base64, Sockets, Testing, MailTools, lEvents, lNet, lNetSSL, lSMTP, lMimeWrapper, lMimeStreams;
 
 type
   { It can switch a connection to TLS after STARTTLS, which no server of lNet can do }
@@ -14,6 +14,7 @@ type
   public
     procedure GoPlain;
     procedure GoSecure;
+    procedure Vanish;
   end;
 
   TLaterSession = class(TLSSLSession)
@@ -27,6 +28,7 @@ type
     FWait: Integer;
     FGreeted: Boolean;
     procedure GoSecure;
+    procedure Leave(const Answer: string);
     procedure Greet; override;
     procedure Line(const Text: string); override;
   public
@@ -37,6 +39,8 @@ type
     LoginAnswer: string;
     Refuse: Boolean;    // does not want STARTTLS
     SplitEnd: Boolean;  // the last LF of the answer to STARTTLS comes later
+    Leaves: Boolean;    // closes the connection right after its answer to STARTTLS or QUIT
+    Breaks: Boolean;    // the same, and does not end TLS before
     Mails: array of string;
     constructor Create(Session: TLSession = nil; SocketClass: TLSocketClass = nil);
     procedure Step; override;
@@ -95,6 +99,12 @@ begin
   FSession.AcceptEvent(Self);
 end;
 
+{ Closes without a word, to TLS or to the connection }
+procedure TLaterSocket.Vanish;
+begin
+  HardDisconnect(True);
+end;
+
 procedure TLaterSession.InitHandle(aHandle: TLHandle);
 begin
   inherited InitHandle(aHandle);
@@ -138,6 +148,16 @@ begin
   TLaterSocket(Socket).GoSecure;
 end;
 
+procedure TSmtpServer.Leave(const Answer: string);
+begin
+  Socket.SendMessage(Answer);
+  if Breaks then
+    fpShutdown(Socket.Handle, 2)
+  else
+    Socket.Disconnect(True);
+  Socket := nil;
+end;
+
 procedure TSmtpServer.Greet;
 begin
   FData := False;
@@ -168,6 +188,8 @@ begin
   begin
     if Refuse then
       Say('454 not now' + CRLF)
+    else if Leaves then
+      Leave('220 go ahead' + CRLF)
     else if SplitEnd then
     begin
       Socket.SendMessage('220 go ahead'#13);
@@ -190,6 +212,8 @@ begin
     Mails[High(Mails)] := Got; // where it begins
     Say('354 go ahead' + CRLF);
   end
+  else if Is_('QUIT') and (Leaves or Breaks) then
+    Leave('221 bye' + CRLF)
   else if Is_('QUIT') then
     Say('221 bye' + CRLF)
   else if (Lines.Count > 1) and (Pos('AUTH LOGIN', Lines[Lines.Count - 2]) = 1) then

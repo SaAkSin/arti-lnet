@@ -7,7 +7,7 @@ interface
 
 uses
   {$IFDEF LINUX}BaseUnix,{$ENDIF}
-  SysUtils, Classes, OpenSSL, Testing, MailTools, SmtpTests, lNet, lNetSSL, lSMTP;
+  SysUtils, Classes, Math, Sockets, OpenSSL, Testing, MailTools, SmtpTests, lNet, lNetSSL, lSMTP;
 
 procedure TestTls;
 
@@ -128,7 +128,18 @@ begin
   CheckEquals(1, Server.Errors, 'one error at the server: ' + Server.Log);
   CheckHas('SSL accept error: error:', Server.LastError, 'the text');
   CheckHas('SSL routines', Server.LastError, 'the text');
-  CheckEquals(0, Server.Accepted, 'nobody was accepted');
+  CheckEquals(0, Server.Accepted + Server.Closed, 'nobody was accepted, and nobody has left');
+  Client.Free;
+  { The same when the handshake has begun already }
+  Client := TCaller.Create;
+  Client.Call(Server.Port);
+  while Going(Client.Connected = 1) do;
+  Settle(5);
+  Client.Tcp.SendMessage('GET / HTTP/1.0' + CRLF + CRLF);
+  while Going(Client.Closed + Client.Errors > 0) do;
+  Settle(5);
+  CheckEquals(2, Server.Errors, 'one more error at the server: ' + Server.Log);
+  CheckEquals(0, Server.Accepted + Server.Closed, 'nobody was accepted, and nobody has left');
   Server.Free;
   Client.Free;
   Its.Free;
@@ -143,7 +154,7 @@ begin
   Settle(5);
   CheckEquals(1, Client.Errors, 'one error at the client');
   CheckHas('SSL connect error: error:', Client.LastError, 'the text');
-  CheckEquals(0, Client.Connected, 'no connection');
+  CheckEquals(0, Client.Connected + Client.Closed, 'no connection, and no end of it');
   Client.Free;
   { The other side closes in the middle of the handshake. }
   Client := TCaller.Create(Mine);
@@ -156,7 +167,7 @@ begin
   CheckEquals(1, Client.Errors, 'one error when it has closed');
   CheckHas('SSL connect error: ', Client.LastError, 'the text');
   Check(Pos('not permitted', Client.LastError) = 0, 'it is not about permissions: ' + Client.LastError);
-  CheckEquals(0, Client.Connected, 'no connection');
+  CheckEquals(0, Client.Connected + Client.Closed, 'no connection, and no end of it');
   Client.Free;
   Server.Free;
   Mine.Free;
@@ -374,10 +385,113 @@ begin
   Client.Tcp.Iterator.Disconnect(False);
   Server.Socket.SendMessage('a last word');
   while Going(Client.Closed > 0) do;
-  if Client.Got <> '' then
-    CheckEquals('a last word', Client.Got, 'in plain text');
+  CheckEquals('a last word', Client.Got, 'in plain text');
   CheckEquals(0, Client.Errors, 'no error: ' + Client.LastError);
   ClosePair(Server, Client, Its, Mine);
+
+  { The server closes without having read that TLS ends, which resets the connection. }
+  OpenPair(Server, Client, Its, Mine);
+  Settle(5);
+  Server.Socket.IgnoreRead := True;
+  Client.Tcp.Iterator.Disconnect(False);
+  TLaterSocket(Server.Socket).Vanish;
+  Server.Socket := nil;
+  while Going(Client.Closed > 0) do;
+  CheckEquals(0, Client.Errors, 'no error: ' + Client.LastError);
+  ClosePair(Server, Client, Its, Mine);
+end;
+
+{ After Disconnect(False), TLS says that nothing more comes. When there is no room for that, it comes later. }
+procedure TestFull;
+const
+  SIZE = 1000;
+var
+  Count: Integer;
+
+  { Sends so many bytes, and ends. Result: whether there was room for them. }
+  function Fits(Bytes: Integer; Ends: Boolean): Boolean;
+  var
+    Server: TPeer;
+    Client: TCaller;
+    Its, Mine: TLSSLSession;
+    Text: string;
+    n, Left, Space: Integer;
+  begin
+    OpenPair(Server, Client, Its, Mine);
+    Space := 16384;
+    fpSetSockOpt(Client.Tcp.Iterator.Handle, SOL_SOCKET, SO_SNDBUF, @Space, SizeOf(Space));
+    fpSetSockOpt(Server.Socket.Handle, SOL_SOCKET, SO_RCVBUF, @Space, SizeOf(Space));
+    Settle(5);
+    Server.Socket.IgnoreRead := True;
+    Left := Bytes;
+    repeat
+      n := Min(Left, SIZE);
+      Text := Pattern(n);
+      Result := Client.Tcp.SendMessage(Text) = n;
+      if Result then
+        Dec(Left, n);
+    until not Result or (Left = 0);
+    Count := Bytes - Left;
+    if Ends then
+    begin
+      Client.Tcp.Iterator.Disconnect(False);
+      Settle(5);
+      Server.Socket.IgnoreRead := False;
+      while Going(Server.Closed = 1) do;
+      CheckEquals(Bytes, Length(Server.Got), 'everything');
+      CheckEquals(0, Server.Errors, 'and a clean end: ' + Server.LastError);
+    end;
+    ClosePair(Server, Client, Its, Mine);
+  end;
+
+var
+  Low, High, Middle: Integer;
+begin
+  { Exactly as much as there is room for }
+  Fits(MaxInt, False);
+  Low := Count;
+  High := Count + SIZE;
+  while High - Low > 1 do
+  begin
+    Middle := (Low + High) div 2;
+    if Fits(Middle, False) then
+      Low := Middle
+    else
+      High := Middle;
+  end;
+  Check(Fits(Low, True), 'there is room for the text, and nothing more');
+end;
+
+{ The server closes the connection as soon as it has said goodbye. }
+procedure TestQuit;
+
+  procedure Once(Breaks: Boolean);
+  var
+    Server: TSmtpServer;
+    Mailer: TMailer;
+    Its, Mine: TLSSLSession;
+  begin
+    Its := TLSSLSession.Create(nil);
+    Its.KeyFile := KeyFile;
+    Mine := TLSSLSession.Create(nil);
+    Server := TSmtpServer.Create(Its);
+    Server.Leaves := True;
+    Server.Breaks := Breaks;
+    Mailer := NewMailer(Server, Mine);
+    Mailer.Smtp.Quit;
+    while Going(Mailer.Happened('quit')) do;
+    Settle;
+    CheckEquals('connect con quit ', Mailer.Log, 'the events');
+    CheckEquals('', Mailer.LastError, 'no error');
+    Mailer.Free;
+    Server.Free;
+    Its.Free;
+    Mine.Free;
+  end;
+
+begin
+  Once(False);
+  Once(True);
 end;
 
 { STARTTLS }
@@ -493,6 +607,18 @@ begin
   CheckEquals('no-tls no-plain mail rcpt data ', Mailer.Log, 'the events');
   CheckEquals('from the event'#10, Copy(Server.Mails[0], Pos('from the event', Server.Mails[0]), 14) + #10, 'its mail');
   CheckEquals(0, Mailer.Errors, 'no error');
+  { The server says yes and leaves. }
+  Server.Refuse := False;
+  Server.Leaves := True;
+  Server.Lines.Clear;
+  Mailer.Log := '';
+  Mailer.Smtp.StartTLS;
+  Mailer.Smtp.Ehlo('me');
+  Mailer.Smtp.AuthPlain('user', 'secret');
+  while Going(Mailer.Errors > 0) do;
+  Settle(5);
+  CheckEquals('no-tls error ', Mailer.Log, 'one error ends it all');
+  CheckEquals('STARTTLS', Server.AllLines, 'the commands');
   Mailer.Free;
   Server.Free;
   Mine.Free;
@@ -515,6 +641,8 @@ begin
   RunOne('tls: memory', TestMemory);
   RunOne('tls: status', TestStatus);
   RunOne('tls: half closed', TestHalfClosed);
+  RunOne('tls: no room at the end', TestFull);
+  RunOne('tls: quit', TestQuit);
   RunOne('tls: starttls', TestStartTls);
   RunOne('tls: starttls in the queue', TestStartTlsQueue);
   RunOne('tls: starttls in pieces', TestStartTlsPieces);
