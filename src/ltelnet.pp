@@ -150,6 +150,7 @@ type
   TLTelnetClient = class(TLTelnet, ILClient)
    protected
     FLocalEcho: Boolean;
+    function IsOld(aSocket: TLSocket): Boolean;
     procedure OnEr(const msg: string; aSocket: TLSocket);
     procedure OnDs(aSocket: TLSocket);
     procedure OnRe(aSocket: TLSocket);
@@ -450,8 +451,17 @@ begin
   FOrders := [];
 end;
 
+// arti-studio: after Disconnect(False) a connection ends later, and what it still says is nothing of the next one
+function TLTelnetClient.IsOld(aSocket: TLSocket): Boolean;
+begin
+  Result := Assigned(aSocket) and Assigned(FConnection.Iterator) and (aSocket <> FConnection.Iterator);
+end;
+
 procedure TLTelnetClient.OnEr(const msg: string; aSocket: TLSocket);
 begin
+  if IsOld(aSocket) then
+    Exit;
+
   if Assigned(FOnError) then
     FOnError(msg, aSocket)
   else
@@ -460,7 +470,7 @@ end;
 
 procedure TLTelnetClient.OnDs(aSocket: TLSocket);
 begin
-  if Assigned(FOnDisconnect) then
+  if not IsOld(aSocket) and Assigned(FOnDisconnect) then
     FOnDisconnect(aSocket);
 end;
 
@@ -468,7 +478,7 @@ procedure TLTelnetClient.OnRe(aSocket: TLSocket);
 var
   s: string;
 begin
-  if aSocket.GetMessage(s) > 0 then
+  if not IsOld(aSocket) and (aSocket.GetMessage(s) > 0) then // TLTcp drops what is not read
     if (TelnetParse(s) > 0) and Assigned(FOnReceive) then
       FOnReceive(aSocket);
 end;

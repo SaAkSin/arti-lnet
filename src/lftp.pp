@@ -456,6 +456,9 @@ end;
 
 procedure TLFTPClient.OnRe(aSocket: TLSocket);
 begin
+  if Assigned(FData.Iterator) and (aSocket <> FData.Iterator) then
+    Exit; // arti-studio: as in OnDs, or a text of the file before would get into this one
+
   if Assigned(FOnReceive) then
     FOnReceive(aSocket);
 end;

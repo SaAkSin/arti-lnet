@@ -153,6 +153,7 @@ type
     FAlone: Boolean; // arti-studio: nothing goes out behind the last command before its answer, see CanContinue
     FGone: PBoolean; // arti-studio: tells whoever calls an event that it has freed the client
    protected
+    function IsOld(aSocket: TLSocket): Boolean;
     procedure OnEr(const msg: string; aSocket: TLSocket);
     procedure OnRe(aSocket: TLSocket);
     procedure OnCo(aSocket: TLSocket);
@@ -398,9 +399,15 @@ begin
   inherited Destroy;
 end;
 
+// arti-studio: after Disconnect(False) a connection ends later, and what it still says is nothing of the next one
+function TLSMTPClient.IsOld(aSocket: TLSocket): Boolean;
+begin
+  Result := Assigned(aSocket) and Assigned(FConnection.Iterator) and (aSocket <> FConnection.Iterator);
+end;
+
 procedure TLSMTPClient.OnEr(const msg: string; aSocket: TLSocket);
 begin
-  if FailAll(aSocket, False) and Assigned(FOnError) then
+  if not IsOld(aSocket) and FailAll(aSocket, False) and Assigned(FOnError) then
     FOnError(msg, aSocket);
 end;
 
@@ -444,7 +451,7 @@ end;
 
 procedure TLSMTPClient.OnRe(aSocket: TLSocket);
 begin
-  if Assigned(FOnReceive) then
+  if not IsOld(aSocket) and Assigned(FOnReceive) then // TLTcp drops what is not read
     FOnReceive(aSocket);
 end;
 
@@ -456,7 +463,7 @@ end;
 
 procedure TLSMTPClient.OnDs(aSocket: TLSocket);
 begin
-  if Assigned(FOnDisconnect) then
+  if not IsOld(aSocket) and Assigned(FOnDisconnect) then
     FOnDisconnect(aSocket);
 end;
 

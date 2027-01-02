@@ -47,6 +47,7 @@ type
     procedure Happens(const Name: string);
     procedure Control(Socket: TLSocket);
     procedure Receive(Socket: TLSocket);
+    procedure ReceiveThis(Socket: TLSocket);
     procedure Success(Socket: TLSocket; const Status: TLFTPStatus);
     procedure Failure(Socket: TLSocket; const Status: TLFTPStatus);
     procedure Error(const Text: string; Socket: TLSocket);
@@ -304,6 +305,15 @@ end;
 procedure TLoader.Receive(Socket: TLSocket);
 begin
   Got := Got + Ftp.GetDataMessage;
+end;
+
+{ For OnReceive: reads from the socket of the event, whichever it is }
+procedure TLoader.ReceiveThis(Socket: TLSocket);
+var
+  s: string;
+begin
+  Socket.GetMessage(s);
+  Got := Got + s;
 end;
 
 procedure TLoader.Happens(const Name: string);
@@ -1017,17 +1027,105 @@ begin
   Server.Free;
 end;
 
+{ After Disconnect(False), which is what Disconnect does, the old server still speaks. Nobody hears it any more. }
+procedure TestOldConnection;
+var
+  Old, Server: TFtpServer;
+  Loader: TLoader;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  Old := TFtpServer.Create;
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Old);
+  Loader.Ftp.Quit;
+  Loader.Ftp.Disconnect; // and then comes the answer
+  Loader.Log := '';
+  Server.Banner := '';
+  Check(Loader.Ftp.Connect('127.0.0.1', Server.Port), 'connects to the other one');
+  while Going((Old.Closed = 1) and (Server.Accepted = 1)) do;
+  Settle(5);
+  CheckEquals('', Loader.Log, 'no events of the old connection');
+  Server.Say('220 test' + CRLF);
+  while Going(Loader.Happened('con')) do;
+  CheckEquals(0, Loader.Errors, 'no error: ' + Loader.AllErrors);
+  { The old one ends while this one still waits for the answer to PASV. }
+  Loader.Ftp.Disconnect(True);
+  Old.Socket := nil;
+  Loader.Log := '';
+  Loader.Ftp.Connect('127.0.0.1', Old.Port);
+  while Going(Loader.Happened('con')) do;
+  Old.Socket.IgnoreRead := True;
+  Loader.Ftp.Disconnect;
+  Loader.Log := '';
+  Server.Banner := '220 test' + CRLF;
+  Loader.Ftp.Connect('127.0.0.1', Server.Port);
+  while Going(Loader.Happened('con')) do;
+  Server.Slow := True;
+  Loader.Ftp.Put(Dir + 'small.txt');
+  Old.Socket.IgnoreRead := False;
+  while Going(Old.Closed = 2) do;
+  Settle(3);
+  Server.Slow := False;
+  while Going(Loader.Idle) do;
+  CheckEquals('con stor ', Loader.Log, 'the events');
+  CheckEquals('small', Server.Files.CommaText, 'the file');
+  CheckEquals(0, Loader.Errors, 'no error: ' + Loader.AllErrors);
+  Loader.Free;
+  Old.Free;
+  Server.Free;
+end;
+
+{ The rest of a file does not get into the one from the next server. }
+procedure TestOldData;
+var
+  Old, Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Old := TFtpServer.Create;
+  Server := TFtpServer.Create;
+  Old.NoCaller := True; // the files come from here
+  Server.NoCaller := True;
+  Old.After := '';
+  Server.After := '';
+  Loader := NewLoader(Old);
+  Loader.Ftp.OnReceive := Loader.ReceiveThis;
+  Loader.Ftp.Retrieve('old');
+  while Going(Assigned(Old.Data.Socket)) do;
+  Old.Data.Socket.SendMessage('old');
+  while Going(Loader.Got = 'old') do;
+  Old.Data.Socket.IgnoreRead := True; // or it finds out, and closes the connection
+  Loader.Ftp.Disconnect;
+  Loader.Got := '';
+  Loader.Log := '';
+  Loader.Ftp.Connect('127.0.0.1', Server.Port);
+  while Going(Loader.Happened('con')) do;
+  Loader.Ftp.Retrieve('new');
+  while Going(Assigned(Server.Data.Socket) and Loader.Ftp.DataConnection.Connected) do;
+  Old.Data.Socket.SendMessage('the rest');
+  Settle(10);
+  Server.Data.Socket.SendMessage('new');
+  Server.Data.Socket.Disconnect(False);
+  Server.Say('226 done' + CRLF);
+  while Going(Loader.Idle) do;
+  CheckEquals('new', Loader.Got, 'the file');
+  CheckEquals('con retr ', Loader.Log, 'the events');
+  Loader.Free;
+  Old.Free;
+  Server.Free;
+end;
+
 { Telnet }
 
 type
   TTelnet = class(TPlayer)
   protected
     procedure Receive(Socket: TLSocket);
+    procedure Disconnect(Socket: TLSocket);
     procedure Error(const Text: string; Socket: TLSocket);
   public
     Telnet: TLTelnetClient;
     Got: string;
-    Reads: Integer;
+    Reads, Closed, Errors: Integer;
     PieceSize: Integer; // 0: GetMessage, less than 0: nothing
     FreeOnError: Boolean;
     constructor Create(Server: TPeer);
@@ -1042,6 +1140,7 @@ begin
   Telnet.Connection.Eventer := Server.Tcp.Eventer; // stays when the client is freed in an event
   Telnet.Timeout := 0;
   Telnet.OnReceive := Receive;
+  Telnet.OnDisconnect := Disconnect;
   Telnet.OnError := Error; // or the errors are in the text
   Check(Telnet.Connect('127.0.0.1', Server.Port), 'connects');
   while Going(Telnet.Connected and Assigned(Server.Socket)) do;
@@ -1059,8 +1158,14 @@ begin
     Telnet.CallAction;
 end;
 
+procedure TTelnet.Disconnect(Socket: TLSocket);
+begin
+  Inc(Closed);
+end;
+
 procedure TTelnet.Error(const Text: string; Socket: TLSocket);
 begin
+  Inc(Errors);
   if FreeOnError then
     FreeAndNil(Telnet);
 end;
@@ -1189,6 +1294,36 @@ begin
   Server.Free;
 end;
 
+{ What the old server still says after Disconnect(False) is not shown, and not answered to the next one. }
+procedure TestTelnetOld;
+var
+  Server, Other: TPeer;
+  Client: TTelnet;
+begin
+  Server := TPeer.Create;
+  Other := TPeer.Create;
+  Client := TTelnet.Create(Server);
+  Server.Socket.IgnoreRead := True; // it does not know yet
+  Client.Telnet.Disconnect;
+  Client.Telnet.Connect('127.0.0.1', Other.Port);
+  while Going(Assigned(Other.Socket) and Client.Telnet.Connected) do;
+  Server.Socket.SendMessage('old text'#255#253#1);
+  Settle(5);
+  Server.Socket.IgnoreRead := False;
+  while Going(Server.Closed = 1) do;
+  Settle(3);
+  Other.Say('new');
+  while Going(Length(Client.Got) >= 3) do;
+  CheckEquals('new', Client.Got, 'the text');
+  CheckEquals('', Other.Got, 'no answer for the other one');
+  CheckEquals(0, Client.Errors + Client.Closed, 'and no events');
+  Other.Socket.Disconnect(True);
+  while Going(Client.Closed = 1) do;
+  Client.Free;
+  Other.Free;
+  Server.Free;
+end;
+
 { The server has gone, and the program frees the client in the event of the error. }
 procedure TestTelnetFree;
 
@@ -1248,10 +1383,13 @@ begin
   RunOne('ftp: freed while sending', TestFreeWhileSending);
   RunOne('ftp: freed while listening', TestFreeWhileListening);
   RunOne('ftp: connects in an event', TestConnectInEvent);
+  RunOne('ftp: old connection', TestOldConnection);
+  RunOne('ftp: old data connection', TestOldData);
   RunOne('telnet: get', TestTelnetGet);
   RunOne('telnet: commands', TestTelnetCommands);
   RunOne('telnet: send', TestTelnetSend);
   RunOne('telnet: connects again', TestTelnetReconnect);
+  RunOne('telnet: old connection', TestTelnetOld);
   RunOne('telnet: freed in an event', TestTelnetFree);
 end;
 

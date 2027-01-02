@@ -64,6 +64,7 @@ type
     procedure Failure(Socket: TLSocket; const Status: TLSMTPStatus);
     procedure Error(const Text: string; Socket: TLSocket);
     procedure Connect_(Socket: TLSocket);
+    procedure Disconnect(Socket: TLSocket);
     procedure Happens(const Name: string);
   public
     Smtp: TOpenSmtp;
@@ -73,6 +74,7 @@ type
     DoOn: string; // in the event with this name
     Port: Word;   // for doConnect
     PieceSize: Integer; // for Get, 0: GetMessage
+    BySocket: Boolean;  // reads from the socket of the event, whichever it is
     constructor Create(Session: TLSession = nil);
     destructor Destroy; override;
     procedure Step; override;
@@ -274,13 +276,21 @@ begin
   Log := Log + 'connect ';
 end;
 
+{ For OnDisconnect, which most tests do not need }
+procedure TMailer.Disconnect(Socket: TLSocket);
+begin
+  Log := Log + 'gone ';
+end;
+
 procedure TMailer.Receive(Socket: TLSocket);
 var
   s: string;
   Buffer: array[0..9999] of Char;
   n: Integer;
 begin
-  if PieceSize = 0 then
+  if BySocket then
+    Smtp.GetMessage(s, Socket)
+  else if PieceSize = 0 then
     Smtp.GetMessage(s)
   else
   begin
@@ -953,6 +963,51 @@ begin
   Once('no-ehlo');
 end;
 
+{ After Disconnect(False) the old server still speaks. Nobody hears it any more. }
+procedure TestOldConnection;
+var
+  Old, Server: TSmtpServer;
+  Mailer: TMailer;
+  Resets: Boolean;
+begin
+  for Resets := False to True do
+  begin
+    Old := TSmtpServer.Create;
+    Server := TSmtpServer.Create;
+    Mailer := NewMailer(Old);
+    Mailer.Smtp.OnDisconnect := Mailer.Disconnect;
+    Mailer.BySocket := True;
+    Old.Socket.IgnoreRead := True; // it does not know yet
+    Mailer.Smtp.Mail('a@b');
+    Mailer.Smtp.Disconnect(False);
+    Mailer.Log := '';
+    Server.Banner := '';
+    Mailer.Smtp.Connect('127.0.0.1', Server.Port);
+    while Going(Mailer.Happened('connect') and (Server.Accepted = 1)) do;
+    Old.Socket.SendMessage('554 no' + CRLF);
+    Settle(3);
+    if Resets then
+      Old.Socket.Disconnect(True) // there is something to read
+    else
+    begin
+      Old.Socket.IgnoreRead := False;
+      while Going(Old.Closed = 1) do;
+    end;
+    Settle(5);
+    CheckEquals('connect ', Mailer.Log, 'no events of the old connection');
+    Server.Say('220 test' + CRLF);
+    while Going(Mailer.Idle) do;
+    Mailer.Smtp.SendMail('a@b', 'c@d', 'x', 'text');
+    while Going(Mailer.Idle) do;
+    CheckEquals('connect con mail rcpt data ', Mailer.Log, 'the events of the new one');
+    Server.Socket.Disconnect(True);
+    while Going(Mailer.Happened('gone')) do;
+    Mailer.Free;
+    Old.Free;
+    Server.Free;
+  end;
+end;
+
 { The client goes while a mail waits for its answer. }
 procedure TestFreeWithMail;
 var
@@ -1029,6 +1084,7 @@ begin
   RunOne('smtp: freed in a mail', TestFreeInMail);
   RunOne('smtp: freed with a mail', TestFreeWithMail);
   RunOne('smtp: connects in an event', TestConnectInEvent);
+  RunOne('smtp: old connection', TestOldConnection);
 end;
 
 end.
