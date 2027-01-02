@@ -19,8 +19,8 @@ type
 
   TLVclEventer = class(TLEventer)
   private
-    FDepth: Integer;
-    FPosted, FUnclean: Boolean;
+    FPosted: Boolean;
+    FPause: TBackendTimer;
     {$ifdef WINDOWS}
     FTimer: TBackendTimer;
     procedure Look;
@@ -36,6 +36,8 @@ type
     destructor Destroy; override;
     function AddHandle(aHandle: TLHandle): Boolean; override;
     procedure UnregisterHandle(aHandle: TLHandle); override;
+    procedure PauseHandle(aHandle: TLHandle); override;
+    procedure EndPause; override;
   end;
 
 { The one that all components on forms share }
@@ -51,7 +53,7 @@ uses
   {$else}
   BaseUnix,
   {$endif}
-  Sockets;
+  Sockets, Vcl.Controls;
 
 type
   { What the eventer knows of a handle }
@@ -98,6 +100,13 @@ begin
   Connections.Add(Connection);
 end;
 
+{ To be called for an exception of an event. The other events of the VCL do the same. }
+procedure TellException(Sender: TObject);
+begin
+  if Assigned(ControlExceptionHandler) then
+    ControlExceptionHandler(Sender);
+end;
+
 { TSocketWatch }
 
 destructor TSocketWatch.Destroy;
@@ -115,13 +124,19 @@ begin
   {$endif}
 end;
 
-{ While one event of the socket is handled, there is no other. }
+{ While one event of the socket is handled, there is no other. None comes from one that is freed after
+  the event of another socket, which may show a message for a long time. }
 procedure TSocketWatch.Update;
+{$ifndef WINDOWS}
+var
+  Sleeps: Boolean;
+{$endif}
 begin
   {$ifndef WINDOWS}
   if FWatch = nil then Exit;
-  FWatch.SetReading(not FBusy and not FHandle.IgnoreRead);
-  FWatch.SetWriting(not FBusy and not FHandle.IgnoreWrite);
+  Sleeps := FBusy or FHandle.Freeing;
+  FWatch.SetReading(not Sleeps and not FHandle.IgnoreRead);
+  FWatch.SetWriting(not Sleeps and not FHandle.IgnoreWrite);
   {$endif}
 end;
 
@@ -130,42 +145,52 @@ var
   Eventer: TLVclEventer;
   Error: LongInt;
   Size: TSockLen;
+  InLoop: Boolean;
 begin
-  if FBusy or FHandle.Dispose then Exit;
+  if FBusy then Exit;
+  if FHandle.Dispose or FHandle.Freeing then
+  begin
+    Stop;
+    Exit;
+  end;
   { A handler may let go of all others. }
   Eventer := FEventer;
   Eventer.AddRef;
   FBusy := True;
   Update;
-  Inc(Eventer.FDepth);
+  InLoop := Eventer.FInLoop;
   Eventer.FInLoop := True;
   try
-    { A connection that was refused is only something to read on some systems. lNet looks for
-      it when it can write. }
-    if not CanWrite and not FHandle.IgnoreWrite then
-    begin
-      Error := 0;
-      Size := SizeOf(Error);
-      CanWrite := (fpGetSockOpt(FHandle.Handle, SOL_SOCKET, SO_ERROR, @Error, @Size) = 0) and
-        (Error <> 0);
+    try
+      { A connection that was refused is only something to read on some systems. lNet looks for
+        it when it can write. }
+      if not CanWrite and not FHandle.IgnoreWrite then
+      begin
+        Error := 0;
+        Size := SizeOf(Error);
+        CanWrite := (fpGetSockOpt(FHandle.Handle, SOL_SOCKET, SO_ERROR, @Error, @Size) = 0) and
+          (Error <> 0);
+      end;
+      if CanWrite and not FHandle.IgnoreWrite and Assigned(FHandle.OnWrite) then
+        FHandle.OnWrite(FHandle);
+      if CanRead and not FHandle.Dispose and not FHandle.Freeing and not FHandle.IgnoreRead and
+        Assigned(FHandle.OnRead) then
+        FHandle.OnRead(FHandle);
+    except
+      if (FHandle is TLSocket) and not FHandle.Freeing then
+        TellException(TLSocket(FHandle).Creator)
+      else
+        TellException(Eventer);
     end;
-    if CanWrite and not FHandle.IgnoreWrite and Assigned(FHandle.OnWrite) then
-      FHandle.OnWrite(FHandle);
-    if CanRead and not FHandle.Dispose and not FHandle.IgnoreRead and Assigned(FHandle.OnRead) then
-      FHandle.OnRead(FHandle);
   finally
     FBusy := False;
     if FHandle.Dispose then
-    begin
-      Stop;
-      Eventer.FUnclean := True;
-    end
+      Stop
     else
       Update;
-    Dec(Eventer.FDepth);
-    Eventer.FInLoop := Eventer.FDepth > 0;
+    Eventer.FInLoop := InLoop;
     { This may free the handle and this object. }
-    if not Eventer.FInLoop then
+    if not InLoop then
       Eventer.FreeUnused;
     Eventer.DeleteRef;
   end;
@@ -176,6 +201,7 @@ end;
 destructor TLVclEventer.Destroy;
 begin
   inherited Destroy;
+  FPause.Free;
   {$ifdef WINDOWS}
   FTimer.Free;
   {$endif}
@@ -205,9 +231,8 @@ procedure TLVclEventer.UnregisterHandle(aHandle: TLHandle);
 begin
   if GetInternalData(aHandle) <> nil then
     TSocketWatch(GetInternalData(aHandle)).Stop;
-  { Nobody frees a socket that was closed outside of an event. Other eventers do so when they
-    wait the next time. }
-  FUnclean := True;
+  { A socket that was closed outside of an event is freed from the event loop. Other eventers
+    do so when they wait the next time. }
   if not FInLoop and not FPosted and (Self = SharedEventer) then
   begin
     FPosted := True;
@@ -236,6 +261,20 @@ begin
   HandleIgnoreWrite(aHandle);
 end;
 
+{ Nothing else would wake up the program when the pause is over. }
+procedure TLVclEventer.PauseHandle(aHandle: TLHandle);
+begin
+  inherited PauseHandle(aHandle);
+  if FPause = nil then
+    FPause := Backend.CreateTimer(100, EndPause);
+end;
+
+procedure TLVclEventer.EndPause;
+begin
+  FreeAndNil(FPause);
+  inherited EndPause;
+end;
+
 procedure TLVclEventer.FreeLater;
 begin
   FPosted := False;
@@ -243,30 +282,29 @@ begin
     FreeUnused;
 end;
 
-{ Frees the handles that are closed. }
+{ Frees the handles that are closed. An OnDisconnect may come from here. }
 procedure TLVclEventer.FreeUnused;
-var
-  Item: TLHandle;
 begin
-  if FUnclean then
-  begin
-    FUnclean := False;
-    Item := FRoot;
-    while Item <> nil do
-    begin
-      if Item.Dispose then
-        AddForFree(Item);
-      Item := Item.Next;
+  AddRef;
+  try
+    try
+      FreeHandles;
+    except
+      TellException(Self);
     end;
+    { Those that were closed meanwhile }
+    if (FClosedRoot <> nil) and not FInLoop and not FPosted and (Self = SharedEventer) then
+    begin
+      FPosted := True;
+      Backend.Post(FreeLater);
+    end;
+    {$ifdef WINDOWS}
+    if FRoot = nil then
+      FreeAndNil(FTimer);
+    {$endif}
+  finally
+    DeleteRef;
   end;
-  FreeHandles;
-  {$ifdef WINDOWS}
-  if FRoot = nil then
-  begin
-    FTimer.Free;
-    FTimer := nil;
-  end;
-  {$endif}
 end;
 
 {$ifdef WINDOWS}
@@ -277,9 +315,12 @@ var
   Start: QWord;
 begin
   AddRef;
-  Start := GetTickCount64;
-  while LookOnce and (GetTickCount64 - Start < 10) do ;
-  DeleteRef;
+  try
+    Start := GetTickCount64;
+    while LookOnce and (GetTickCount64 - Start < 10) do ;
+  finally
+    DeleteRef;
+  end;
 end;
 
 { Tells if something has happened }
@@ -316,7 +357,7 @@ begin
     begin
       if not IsThere(TSocketWatch(Watches[I])) then Continue;
       Item := TSocketWatch(Watches[I]).FHandle;
-      if Item.Dispose or (Item.IgnoreRead and Item.IgnoreWrite) then Continue;
+      if Item.Dispose or Item.Freeing or (Item.IgnoreRead and Item.IgnoreWrite) then Continue;
       FD_ZERO(Reads);
       FD_ZERO(Writes);
       FD_ZERO(Errors);
@@ -324,8 +365,9 @@ begin
         FD_SET(Item.Handle, Reads);
       if not Item.IgnoreWrite then
         FD_SET(Item.Handle, Writes);
-      { A connection that was refused }
-      FD_SET(Item.Handle, Errors);
+      { A connection that was refused. Urgent data would be there as well, again and again, as nobody takes it. }
+      if Item.Connects then
+        FD_SET(Item.Handle, Errors);
       Time.tv_sec := 0;
       Time.tv_usec := 0;
       if select(0, @Reads, @Writes, @Errors, @Time) <= 0 then Continue;

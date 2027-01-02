@@ -14,6 +14,7 @@ begin
   FQueue := KQueue;
   if FQueue < 0 then
     raise Exception.Create('Unable to create kqueue: ' + StrError(fpGetErrno));
+  SetCloseOnExec(FQueue);
 end;
 
 destructor TLKQueueEventer.Destroy;
@@ -56,6 +57,13 @@ begin
     AddChange(aHandle, EVFILT_READ, EV_DISABLE)
   else // arti-studio: AddHandle leaves it out when nobody wants to read yet
     AddChange(aHandle, EVFILT_READ, EV_ADD or EV_ENABLE);
+end;
+
+// arti-studio: asks for the edge again, which comes at once when there is space already
+procedure TLKQueueEventer.HandleIgnoreWrite(aHandle: TLHandle);
+begin
+  if not aHandle.IgnoreWrite and not aHandle.Gone then
+    AddChange(aHandle, EVFILT_WRITE, EV_ADD or EV_CLEAR);
 end;
 
 procedure TLKQueueEventer.Inflate;
@@ -111,42 +119,48 @@ end;
 
 function TLKQueueEventer.CallAction: Boolean;
 var
-  i, n: Integer;
+  i, n, Limit: Integer;
   Temp: TLHandle;
+  Wait: TTimeSpec;
+  PWait: PTimeSpec;
 begin
   Result := False;
   if FInLoop then
     Exit;
+  if CheckHandles then
+    Exit(True);
 
-  if FTimeout.tv_sec >= 0 then
-    n := KEvent(FQueue, @FChanges[0], FFreeSlot,
-              @FEvents[0], Length(FEvents), @FTimeout)
-  else
-    n := KEvent(FQueue, @FChanges[0], FFreeSlot,
-              @FEvents[0], Length(FEvents), nil);
+  Limit := LimitTimeout(Timeout);
+  Wait.tv_sec := Limit div 1000;
+  Wait.tv_nsec := (Limit mod 1000) * 1000 * 1000;
+  PWait := nil;
+  if Limit >= 0 then
+    PWait := @Wait;
+  n := KEvent(FQueue, @FChanges[0], FFreeSlot, @FEvents[0], Length(FEvents), PWait);
 
   FFreeSlot := 0;
-  if n < 0 then
-    Bail('Error on kqueue', LSocketError);
-  Result := n > 0;
-  if Result then begin
-    FInLoop := True;
-    for i := 0 to n-1 do begin
+  i := 0;
+  FInLoop := True;
+  try
+    if (n < 0) and not IsInterruptError(LSocketError) then
+      Bail('Error on kqueue', LSocketError);
+    Result := n > 0;
+    while i < n do begin
       Temp := TLHandle(FEvents[i].uData);
       
       // arti-studio: this is a change that failed, and nothing to read or to write. Data has
       // the error. The filter is the one of the change.
       if (FEvents[i].Flags and EV_ERROR) > 0 then begin
-        if  (not Temp.FDispose)
+        if  (not Temp.Gone)
         and Assigned(Temp.FOnError) and not Temp.IgnoreError then
           Temp.FOnError(Temp, 'Handle error' + LStrError(FEvents[i].Data));
       end else begin
-        if  (not Temp.FDispose)
+        if  (not Temp.Gone)
         and (FEvents[i].Filter = EVFILT_WRITE) then
           if Assigned(Temp.FOnWrite) and not Temp.IgnoreWrite then
             Temp.FOnWrite(Temp);
 
-        if  (not Temp.FDispose)
+        if  (not Temp.Gone)
         and (FEvents[i].Filter = EVFILT_READ) then
           if Assigned(Temp.FOnRead) and not Temp.IgnoreRead then
             Temp.FOnRead(Temp);
@@ -154,10 +168,21 @@ begin
 
       if Temp.FDispose then
         AddForFree(Temp);
+      Inc(i);
+    end;
+  finally
+    // arti-studio: after an exception of a handler, nobody would tell of these again. A change
+    // that failed is tried again.
+    while i < n - 1 do begin
+      Inc(i);
+      Temp := TLHandle(FEvents[i].uData);
+      if FEvents[i].Filter = EVFILT_WRITE then
+        HandleIgnoreWrite(Temp)
+      else if ((FEvents[i].Flags and EV_ERROR) > 0) and not Temp.IgnoreRead and not Temp.Gone then
+        HandleIgnoreRead(Temp);
     end;
     FInLoop := False;
-    if Assigned(FFreeRoot) then
-      FreeHandles;
+    FreeHandles; // arti-studio: this may free the eventer as well
   end;
 end;
 

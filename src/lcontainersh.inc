@@ -9,13 +9,13 @@
 {$endif}
 
 const
-  MAX_FRONT_ITEMS = 10;
+  MAX_FRONT_ITEMS = 10; // arti-studio: what there is room for at first, it grows
 
 type
   TLFront = class // it's a queue ladies and gents
    protected
     FEmptyItem: __front_type__;
-    FItems: array[0..MAX_FRONT_ITEMS-1] of __front_type__;
+    FItems: array of __front_type__;
     FTop, FBottom: Integer;
     FCount: Integer;
     function GetEmpty: Boolean;

@@ -5,7 +5,7 @@ program CoreTests;
 {$APPTYPE CONSOLE}
 
 uses
-  SysUtils, Sockets, Testing, LnetTests, lNet, lHTTP, lWebServer;
+  SysUtils, Sockets, Testing, LnetTests, lCommon, lNet, lHTTP, lWebServer;
 
 { What the server answers to these bytes, until it is quiet for a moment }
 function Answer(Server: TLHTTPServer; const Request: string): string;
@@ -108,8 +108,15 @@ begin
   end;
 end;
 
+{ The dates of HTTP need what has to be added to GMT. The system functions count the other way round, in minutes. }
+procedure TestTimeZone;
+begin
+  CheckEquals(-GetLocalTimeOffset * 60, TZSeconds, 'the time zone');
+end;
+
 begin
   TestLnet;
+  Run('time zone', TestTimeZone);
   Run('http: requests', TestRequests);
   WriteLn(Checks, ' checks, ', Failures, ' failed');
   if Failures > 0 then

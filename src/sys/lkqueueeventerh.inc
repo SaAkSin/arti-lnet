@@ -14,6 +14,7 @@
     function GetTimeout: Integer; override;
     procedure SetTimeout(const Value: Integer); override;
     procedure HandleIgnoreRead(aHandle: TLHandle); override;
+    procedure HandleIgnoreWrite(aHandle: TLHandle); override;
     procedure InternalUnplugHandle(aHandle: TLHandle); override;
     procedure Inflate;
     procedure AddChange(aHandle: TLHandle; const aFilter, aFlags: Integer);

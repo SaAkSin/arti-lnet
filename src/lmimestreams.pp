@@ -68,18 +68,84 @@ type
   end;
   
   function EncodeMimeHeaderText(const s: string): string;
+  function FoldMimeHeaderText(const s: string): string;
   
 implementation
 
 uses
-  Math;
+  Math, Base64;
 
 type
   TByteArray = array of Byte;
 
-function EncodeMimeHeaderText(const s: string): string;
+const
+  // arti-studio: 998 are allowed, with the name of the header. After them TLSMTPClient begins a new line, which would
+  // be a header of its own.
+  MAX_HEADER_LINE = 900;
+
+{ arti-studio: a text that is too long for a line of the head goes on in the next one, which begins with a space.
+  That is one of the text, unless it has none in so many bytes. }
+function FoldMimeHeaderText(const s: string): string;
+var
+  n, Start: Integer;
 begin
   Result := s;
+  Start := 1;
+  while Length(Result) - Start >= MAX_HEADER_LINE do begin
+    n := MAX_HEADER_LINE;
+    while (n > 1) and (Result[Start + n] <> ' ') do
+      Dec(n);
+    if n = 1 then begin
+      n := MAX_HEADER_LINE;
+      Insert(' ', Result, Start + n);
+    end;
+    Insert(CRLF, Result, Start + n);
+    Inc(Start, n + Length(CRLF));
+  end;
+end;
+
+{ arti-studio: a text in the head of a mail has no line ends, which would begin another line of the head,
+  and only ASCII. The rest is written as RFC 2047 says, in words that are short enough for a line and have whole
+  characters. So is a text that is too long for a line. One that is not UTF-8 stays as it is, as nobody knows what it
+  is, and is only folded. }
+function EncodeMimeHeaderText(const s: string): string;
+const
+  MAX_WORD = 39;
+var
+  i, n, Start: Integer;
+  Plain: Boolean = True;
+  Text: string;
+begin
+  Text := s;
+  for i := 1 to Length(Text) do
+    if Text[i] in [#0..#31, #127] then
+      Text[i] := ' '
+    else if Text[i] > #127 then
+      Plain := False;
+  Result := FoldMimeHeaderText(Text);
+  if Plain and (Length(Text) <= MAX_HEADER_LINE) then
+    Exit;
+
+  i := 1;
+  while i <= Length(Text) do begin
+    n := Utf8CodePointLen(@Text[i], Length(Text) - i + 1, False);
+    if n <= 0 then
+      Exit;
+    Inc(i, n);
+  end;
+
+  Result := '';
+  Start := 1;
+  while Start <= Length(Text) do begin
+    n := Min(MAX_WORD, Length(Text) - Start + 1);
+    if Start + n <= Length(Text) then
+      while Ord(Text[Start + n]) and $C0 = $80 do
+        Dec(n);
+    if Start > 1 then
+      Result := Result + CRLF + ' ';
+    Result := Result + '=?UTF-8?B?' + EncodeStringBase64(Copy(Text, Start, n)) + '?=';
+    Inc(Start, n);
+  end;
 end;
 
 { TMimeOutputStream }
@@ -146,6 +212,9 @@ function TMimeOutputStream.Write(const Buffer; Count: Longint): Longint;
 var
   s: string;
 begin
+  if Count <= 0 then
+    Exit(0);
+
   SetLength(s, Count);
   Move(Buffer, s[1], Count);
   AddInputData(s);
@@ -178,6 +247,8 @@ end;
 function TBogusStream.Read(var Buffer; Count: Longint): Longint;
 begin
   Result := Min(Count, Length(FData));
+  if Result <= 0 then
+    Exit(0);
   
   Move(FData[1], Buffer, Result);
   Delete(FData, 1, Result);
@@ -187,6 +258,9 @@ function TBogusStream.Write(const Buffer; Count: Longint): Longint;
 var
   l: Integer;
 begin
+  if Count <= 0 then
+    Exit(0);
+
   l := Length(FData);
   Result := Count;
   SetLength(FData, l + Count);

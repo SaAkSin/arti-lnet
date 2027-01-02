@@ -30,7 +30,14 @@ interface
 uses
   Sockets, lNet, lCommon;
 
-  function SpawnFCGIProcess(App, Enviro: string; const aPort: Word): Integer;
+  function SpawnFCGIProcess(App, Enviro: string; const aPort: Word;
+    const aIntf: string = LADDR_ANY): Integer;
+
+  {$ifdef UNIX}
+  // arti-studio: for the copy of this program that a fork makes, before it becomes another program.
+  // That one would get the sockets of this one. 0, 1, 2 and aExcept stay open.
+  procedure CloseOtherHandles(const aExcept: Integer = -1);
+  {$endif}
 
 implementation
 

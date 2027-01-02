@@ -89,6 +89,7 @@ type
     FBuffer: array of Char;
     FBufferIndex: Integer;
     FBufferEnd: Integer;
+    FGone: PBoolean; // arti-studio: set when this is freed in an event
     procedure InflateBuffer;
     function AddToBuffer(const aStr: string): Boolean; inline;
     
@@ -149,6 +150,7 @@ type
   TLTelnetClient = class(TLTelnet, ILClient)
    protected
     FLocalEcho: Boolean;
+    function IsOld(aSocket: TLSocket): Boolean;
     procedure OnEr(const msg: string; aSocket: TLSocket);
     procedure OnDs(aSocket: TLSocket);
     procedure OnRe(aSocket: TLSocket);
@@ -201,6 +203,8 @@ end;
 
 destructor TLTelnet.Destroy;
 begin
+  if Assigned(FGone) then
+    FGone^ := True;
   Disconnect(True);
   FOutput.Free;
   FConnection.Free;
@@ -285,16 +289,20 @@ begin
 end;
 
 procedure TLTelnet.StackFull;
+var
+  Operation, Command: Char;
 begin
   {$ifdef debug}
   Writeln('**STACKFULL**');
   {$endif}
-  if FStack[1] = TS_IAC then
+  Operation := FStack[1];
+  Command := FStack[2];
+  FStack.Clear; // arti-studio: first, as the answer may end in an error, and its event in the end of this
+  if Operation = TS_IAC then
     begin
-      FOutput.WriteByte(Byte(FStack[1]));
-      FOutput.WriteByte(Byte(FStack[2]));
-    end else React(FStack[1], FStack[2]);
-  FStack.Clear;
+      FOutput.WriteByte(Byte(Operation));
+      FOutput.WriteByte(Byte(Command));
+    end else React(Operation, Command);
 end;
 
 procedure TLTelnet.DoubleIAC(var s: string);
@@ -307,7 +315,7 @@ begin
       Inc(i);
       if s[i] = TS_IAC then begin
         Insert(TS_IAC, s, i);
-        Inc(i, 2);
+        Inc(i);
       end;
     end;
 end;
@@ -315,35 +323,70 @@ end;
 function TLTelnet.TelnetParse(const msg: string): Integer;
 var
   i: Longint;
+  Gone: Boolean = False;
+  Outer: PBoolean;
 begin
   Result := 0;
-  for i := 1 to Length(msg) do
-    if (FStack.ItemIndex > 0) or (msg[i] = TS_IAC) then begin
-      if msg[i] = TS_GA then
-        FStack.Clear
-      else
-        FStack.Push(msg[i])
-    end else begin
-      FOutput.WriteByte(Byte(msg[i]));
-      Inc(Result);
+  Outer := FGone;
+  FGone := @Gone;
+  try
+    for i := 1 to Length(msg) do begin
+      if FStack.ItemIndex = 0 then begin
+        if msg[i] = TS_IAC then
+          FStack.Push(msg[i])
+        else begin
+          FOutput.WriteByte(Byte(msg[i]));
+          Inc(Result);
+        end;
+      end else if (FStack.ItemIndex = 1) and not (msg[i] in [TS_SB..TS_DONT]) then begin
+        // arti-studio: only these have an option after them. Two TS_IAC are one of the text, the others end here.
+        FStack.Clear;
+        if msg[i] = TS_IAC then begin
+          FOutput.WriteByte(Byte(TS_IAC));
+          Inc(Result);
+        end;
+      end else
+        FStack.Push(msg[i]);
+      if Gone then // arti-studio: an answer could not be sent, and the program has freed this in the event
+        Exit(0);
     end;
+  finally
+    if not Gone then
+      FGone := Outer
+    else if Assigned(Outer) then
+      Outer^ := True;
+  end;
 end;
 
 procedure TLTelnet.OnCs(aSocket: TLSocket);
 var
   n: Integer;
+  Gone: Boolean = False;
+  Outer: PBoolean;
 begin
   n := 1;
 
-  while (n > 0) and (FBufferIndex < FBufferEnd) do begin
-    n := FConnection.Send(FBuffer[FBufferIndex], FBufferEnd - FBufferIndex);
+  Outer := FGone;
+  FGone := @Gone;
+  try
+    while (n > 0) and (FBufferIndex < FBufferEnd) do begin
+      n := FConnection.Send(FBuffer[FBufferIndex], FBufferEnd - FBufferIndex);
 
-    if n > 0 then
-      Inc(FBufferIndex, n);
+      if Gone then // arti-studio: in the event of an error
+        Exit;
+      if n > 0 then
+        Inc(FBufferIndex, n);
+    end;
+  finally
+    if not Gone then
+      FGone := Outer
+    else if Assigned(Outer) then
+      Outer^ := True;
   end;
   
   if FBufferEnd - FBufferIndex < FBufferIndex then begin // if we can move the "right" side of the buffer back to the left
-    Move(FBuffer[FBufferIndex], FBuffer[0], FBufferEnd - FBufferIndex);
+    if FBufferEnd > FBufferIndex then
+      Move(FBuffer[FBufferIndex], FBuffer[0], FBufferEnd - FBufferIndex);
     FBufferEnd := FBufferEnd - FBufferIndex;
     FBufferIndex := 0;
   end;
@@ -408,8 +451,17 @@ begin
   FOrders := [];
 end;
 
+// arti-studio: after Disconnect(False) a connection ends later, and what it still says is nothing of the next one
+function TLTelnetClient.IsOld(aSocket: TLSocket): Boolean;
+begin
+  Result := Assigned(aSocket) and Assigned(FConnection.Iterator) and (aSocket <> FConnection.Iterator);
+end;
+
 procedure TLTelnetClient.OnEr(const msg: string; aSocket: TLSocket);
 begin
+  if IsOld(aSocket) then
+    Exit;
+
   if Assigned(FOnError) then
     FOnError(msg, aSocket)
   else
@@ -418,7 +470,7 @@ end;
 
 procedure TLTelnetClient.OnDs(aSocket: TLSocket);
 begin
-  if Assigned(FOnDisconnect) then
+  if not IsOld(aSocket) and Assigned(FOnDisconnect) then
     FOnDisconnect(aSocket);
 end;
 
@@ -426,7 +478,7 @@ procedure TLTelnetClient.OnRe(aSocket: TLSocket);
 var
   s: string;
 begin
-  if aSocket.GetMessage(s) > 0 then
+  if not IsOld(aSocket) and (aSocket.GetMessage(s) > 0) then // TLTcp drops what is not read
     if (TelnetParse(s) > 0) and Assigned(FOnReceive) then
       FOnReceive(aSocket);
 end;
@@ -492,19 +544,35 @@ end;
 
 function TLTelnetClient.Connect(const anAddress: string; const aPort: Word; const AIntf: string): Boolean;
 begin
+  // arti-studio: nothing that was meant for another server, and no half command of it
+  FBufferIndex := 0;
+  FBufferEnd := 0;
+  FStack.Clear;
+  FActiveOpts := [];
   Result := FConnection.Connect(anAddress, aPort, AIntf);
 end;
 
 function TLTelnetClient.Connect: Boolean;
 begin
-  Result  :=  FConnection.Connect(FHost, FPort);
+  Result  :=  Connect(FHost, FPort);
 end;
 
 function TLTelnetClient.Get(out aData; const aSize: Integer; aSocket: TLSocket): Integer;
+var
+  Rest: Integer;
 begin
+  Result := 0;
+  if (aSize <= 0) or (FOutput.Size = 0) then
+    Exit;
+
+  // arti-studio: new text comes at the end, so the position has to be there again afterwards
+  FOutput.Position := 0;
   Result := FOutput.Read(aData, aSize);
-  if FOutput.Position = FOutput.Size then
-    FOutput.Clear;
+  Rest := FOutput.Size - Result;
+  if Rest > 0 then
+    Move(PChar(FOutput.Memory)[Result], FOutput.Memory^, Rest);
+  FOutput.Size := Rest;
+  FOutput.Position := Rest;
 end;
 
 function TLTelnetClient.GetMessage(out msg: string; aSocket: TLSocket): Integer;
@@ -531,9 +599,9 @@ begin
   if aSize > 0 then begin
     SetLength(Tmp, aSize);
     Move(aData, PChar(Tmp)^, aSize);
-    DoubleIAC(Tmp);
     if LocalEcho and (not OptionIsSet(TS_ECHO)) and (not OptionIsSet(TS_HYI)) then
       FOutput.Write(PChar(Tmp)^, Length(Tmp));
+    DoubleIAC(Tmp);
       
     AddToBuffer(Tmp);
     OnCs(nil);

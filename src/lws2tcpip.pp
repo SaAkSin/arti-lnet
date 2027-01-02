@@ -13,6 +13,7 @@ const
   AI_PASSIVE = $1;
   AI_CANONNAME = $2;
   AI_NUMERICHOST = $4;
+  NI_NAMEREQD = $4;
 
 type
   PAddrInfo = ^TAddrInfo;
@@ -30,6 +31,8 @@ type
 function getaddrinfo(Name, Service: PAnsiChar; Hints: PAddrInfo; out Found: PAddrInfo): LongInt;
   stdcall; external 'ws2_32.dll';
 procedure freeaddrinfo(Found: PAddrInfo); stdcall; external 'ws2_32.dll';
+function getnameinfo(Address: Pointer; Size: LongInt; Host: PAnsiChar; HostSize: DWord;
+  Service: PAnsiChar; ServiceSize: DWord; Flags: LongInt): LongInt; stdcall; external 'ws2_32.dll';
 
 implementation
 
