@@ -78,6 +78,7 @@ var
   Filter: string;  // only tests that have this in the name
 
 function Part(const Buffer: array of Char; Count: Integer): string;
+procedure Add(var Text, Rest: string; const Line: string);
 procedure Pump;
 function Going(Done: Boolean): Boolean;
 procedure Settle(Count: Integer = 30);
@@ -93,6 +94,17 @@ var
 function Part(const Buffer: array of Char; Count: Integer): string;
 begin
   SetString(Result, PChar(@Buffer[0]), Max(Count, 0));
+end;
+
+{ Text + Rest is the whole. A new text for each of many lines would take gigabytes when heaptrc keeps the old ones. }
+procedure Add(var Text, Rest: string; const Line: string);
+begin
+  Rest := Rest + Line;
+  if Length(Rest) > 2000 then
+  begin
+    Text := Text + Rest;
+    Rest := '';
+  end;
 end;
 
 constructor TPlayer.Create;

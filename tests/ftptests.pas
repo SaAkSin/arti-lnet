@@ -671,12 +671,14 @@ procedure Uploads(Method: TLFTPTransferMethod);
 var
   Server: TFtpServer;
   Loader: TLoader;
-  Big: string;
+  Big, Rest: string;
   i: Integer;
 begin
   Big := '';
+  Rest := '';
   for i := 1 to 100000 do
-    Big := Big + IntToStr(i) + #10;
+    Add(Big, Rest, IntToStr(i) + #10);
+  Big := Big + Rest;
   SaveText(Dir + 'big.txt', Big);
   SaveText(Dir + 'small.txt', 'small');
   SaveText(Dir + 'empty.txt', '');
@@ -997,12 +999,12 @@ begin
   { The second command finds out that the connection was reset. }
   Server.Deaf := True;
   Loader.Ftp.SystemInfo;
-  Loader.Ftp.ListFeatures;
+  Loader.Ftp.SystemInfo;
   Settle(3);
   Server.Socket.SendMessage('215 UNIX' + CRLF);
   Server.Socket.Disconnect(True);
-  Loader.ConnectOn := 'no-feat';
-  while Going(Loader.Happened('no-feat')) do;
+  Loader.ConnectOn := 'no-sys';
+  while Going(Loader.Happened('no-sys')) do;
   Server.Deaf := False;
   Loader.Log := '';
   Server.Lines.Clear;

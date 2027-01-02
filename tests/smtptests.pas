@@ -351,9 +351,10 @@ function Body(const Mail: string): string;
 var
   Lines: TStringList;
   i, Longest: Integer;
-  s: string;
+  s, Rest: string;
 begin
   Result := '';
+  Rest := '';
   Longest := 0;
   Check(Pos(#10, StringReplace(Mail, CRLF, '', [rfReplaceAll])) = 0, 'every line ends with CR LF');
   Lines := TStringList.Create;
@@ -368,8 +369,9 @@ begin
         Check(Length(s) > 1, 'no dot ends the mail in the middle');
         Delete(s, 1, 1);
       end;
-      Result := Result + s + #10;
+      Add(Result, Rest, s + #10);
     end;
+    Result := Result + Rest;
     Check(Lines[Lines.Count - 1] = '.', 'a dot at the end');
   finally
     Lines.Free;
@@ -686,14 +688,16 @@ var
   Server: TSmtpServer;
   Mailer: TMailer;
   Stream: TStringStream;
-  Text: string;
+  Text, Rest: string;
   i: Integer;
 begin
   Server := TSmtpServer.Create;
   Mailer := NewMailer(Server);
   Text := '';
+  Rest := '';
   for i := 1 to 30000 do
-    Text := Text + Copy('.' + IntToStr(i), 1, 1 + i mod 5) + CRLF;
+    Add(Text, Rest, Copy('.' + IntToStr(i), 1, 1 + i mod 5) + CRLF);
+  Text := Text + Rest;
   Stream := TStringStream.Create(CRLF + Text);
   Mailer.Smtp.SendMail('a@b', 'c@d', 'x', Stream);
   while Going(Server.HasMails(1)) do;
