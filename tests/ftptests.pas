@@ -520,9 +520,8 @@ begin
   Loader.Ftp.TransferMethod := Method;
   if Method = ftActive then
   begin
-    { A port that is free at this moment }
-    i := Server.Data.Port + 1 + Random(50);
-    Loader.Ftp.StartPort := i;
+    { Somebody has this port, so the client has to take another one. }
+    Loader.Ftp.StartPort := Server.Data.Port;
     Loader.Ftp.Disconnect(True);
     Loader.Log := '';
     Loader.Ftp.Connect('127.0.0.1', Server.Port);

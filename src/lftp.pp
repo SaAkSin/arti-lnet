@@ -261,6 +261,7 @@ const
   FLE             = #13#10;
   MAX_ANSWER      = 8192;  // arti-studio: for one line
   MAX_FEATURES    = 65536;
+  MAX_TRIES       = 100;   // arti-studio: for a port that is free
   USE_NLST        = 'NLST'; // arti-studio: in the queue, as both kinds of a list are fsList
 
   EMPTY_REC: TLFTPStatusRec = (Status: fsNone; Args: ('', ''));
@@ -1154,19 +1155,46 @@ procedure TLFTPClient.PasvPort;
       Result := StringReplace(FControl.Connection.Iterator.LocalAddress, '.', ',',
                             [rfReplaceAll]) + ',';
   end;
+
+  procedure NextPort;
+  begin
+    if FLastPort < 65535 then
+      Inc(FLastPort)
+    else
+      FLastPort := FStartPort;
+  end;
+
+  // arti-studio: another program can have the port, and would get the file. Only the last try tells its error.
+  function ListenSomewhere: Boolean;
+  var
+    i: Integer;
+    Temp: TLSocketErrorEvent;
+  begin
+    Result := False;
+    Temp := FData.OnError;
+    FData.OnError := nil;
+    try
+      for i := 2 to MAX_TRIES do begin
+        Result := FData.Listen(FLastPort);
+        if Result then
+          Exit;
+        NextPort;
+      end;
+    finally
+      FData.OnError := Temp;
+    end;
+    Result := FData.Listen(FLastPort);
+  end;
   
 begin
   if FTransferMethod = ftActive then begin
     Writedbg(['Sent PORT']);
     FData.Disconnect(True);
-    FData.Listen(FLastPort);
+    if not ListenSomewhere then
+      Exit; // arti-studio: the server has no port to connect to, so the transfer fails
     FStatus.Insert(MakeStatusRec(fsPort, '', ''));
     FControl.SendMessage('PORT ' + StringIP + StringPair(FLastPort) + FLE);
-
-    if FLastPort < 65535 then
-      Inc(FLastPort)
-    else
-      FLastPort := FStartPort;
+    NextPort;
   end else begin
     Writedbg(['Sent PASV']);
     FStatus.Insert(MakeStatusRec(fsPasv, '', ''));

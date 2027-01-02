@@ -296,16 +296,19 @@ begin
     FSSL := nil;
   end;
 
-  // arti-studio: the session may have made another context since InitHandle, or none yet
-  if FSession is TLSSLSession then
-    try
-      FSSLContext := TLSSLSession(FSession).NeedSSLContext;
-    except
-      on E: Exception do begin
-        Bail(E.Message, -1);
-        Exit;
+  // arti-studio: the session may have made another context since InitHandle, or none yet, or be gone
+  if Assigned(FConnection) then begin
+    FSSLContext := nil;
+    if FConnection.Session is TLSSLSession then
+      try
+        FSSLContext := TLSSLSession(FConnection.Session).NeedSSLContext;
+      except
+        on E: Exception do begin
+          Bail(E.Message, -1);
+          Exit;
+        end;
       end;
-    end;
+  end;
 
   if Assigned(FSSLContext) then
     FSSL := SSLNew(FSSLContext);
