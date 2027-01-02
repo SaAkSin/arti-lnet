@@ -33,7 +33,6 @@ const
   FILE_OPEN_            = 1;
   SKIP_EVENT_ON_HANDLE  = 2;
   WAIT_TIMEOUT_         = 258;
-  WAIT_FOREVER          = High(DWord);
   NO_HANDLE             = THandle(-1);
 
 type
@@ -396,13 +395,13 @@ begin
   // Whatever is not used up now is told again.
   Enqueue(aWatch);
 
-  if  (not Handle.FDispose) and not Handle.IgnoreWrite
+  if  (not Handle.Gone) and not Handle.IgnoreWrite
   and (Events and AFD_WRITE <> 0) and Assigned(Handle.FOnWrite) then begin
     Result := True;
     Handle.FOnWrite(Handle);
   end;
 
-  if  (not Handle.FDispose) and not Handle.IgnoreRead
+  if  (not Handle.Gone) and not Handle.IgnoreRead
   and (Events and AFD_READ <> 0) and Assigned(Handle.FOnRead) then begin
     Result := True;
     Handle.FOnRead(Handle);
@@ -415,37 +414,43 @@ end;
 function TLAfdEventer.CallAction: Boolean;
 var
   Start, Passed: QWord;
-  Left: DWord;
+  Left: Integer;
 begin
   Result := False;
   if FInLoop then
     Exit;
+  if CheckHandles then
+    Exit(True);
 
   Start := GetTickCount64;
   Passed := 0;
-  repeat
-    AskAll;
-    Left := WAIT_FOREVER;
-    if FTimeout >= 0 then
-      Left := FTimeout - Passed;
-    // After an exception of a handler, the rest is still here.
-    if (FReadyAt >= FReadyCount) and not Wait(Left) then
-      Exit;
-    FInLoop := True;
-    try
-      while FReadyAt < FReadyCount do begin
-        Inc(FReadyAt);
-        if Answer(PLAfdWatch(FReady[FReadyAt - 1].Context)) then
-          Result := True;
-      end;
-    finally
-      FInLoop := False;
-      if Assigned(FFreeRoot) then
+  AddRef; // the last connection may go away in here
+  try
+    repeat
+      FInLoop := True;
+      try
+        AskAll;
+        Left := FTimeout;
+        if FTimeout >= 0 then
+          Left := FTimeout - Passed;
+        // After an exception of a handler, the rest is still here.
+        if (FReadyAt >= FReadyCount) and not Wait(DWord(LimitTimeout(Left))) then
+          Exit;
+        while FReadyAt < FReadyCount do begin
+          Inc(FReadyAt);
+          if Answer(PLAfdWatch(FReady[FReadyAt - 1].Context)) then
+            Result := True;
+        end;
+      finally
+        FInLoop := False;
         FreeHandles;
-    end;
-    // A question that has ended without news is no reason to return early.
-    Passed := GetTickCount64 - Start;
-  until Result or ((FTimeout >= 0) and (Passed >= FTimeout));
+      end;
+      // A question that has ended without news is no reason to return early.
+      Passed := GetTickCount64 - Start;
+    until Result or ((FTimeout >= 0) and (Passed >= FTimeout));
+  finally
+    DeleteRef;
+  end;
 end;
 
 function BestEventerClass: TLEventerClass;

@@ -33,6 +33,9 @@ begin
   FEpollMasterFD := epoll_create(2);
   if (FEPollFD < 0) or (FEpollReadFD < 0) or (FEpollMasterFD < 0) then
     raise Exception.Create('Unable to create epoll: ' + StrError(fpgeterrno));
+  SetCloseOnExec(FEpollFD);
+  SetCloseOnExec(FEpollReadFD);
+  SetCloseOnExec(FEpollMasterFD);
   // arti-studio: was with EPOLLET. Then what one CallAction leaves behind, like a second
   // connection to accept, was not told again.
   lEvent.events := EPOLLIN;
@@ -79,6 +82,19 @@ begin
     if epoll_ctl(FEpollReadFD, EPOLL_CTL_DEL, aHandle.Handle, @lEvent) < 0 then
       Bail('Error modifying handle for reads', LSocketError);
   end;
+end;
+
+// arti-studio: asks for the edge again, which comes at once when there is space already
+procedure TLEpollEventer.HandleIgnoreWrite(aHandle: TLHandle);
+var
+  lEvent: TEpollEvent;
+begin
+  if aHandle.IgnoreWrite or aHandle.Gone then
+    Exit;
+  lEvent.data.ptr := aHandle;
+  lEvent.events := EPOLLET or EPOLLOUT or EPOLLERR;
+  if epoll_ctl(FEpollFD, EPOLL_CTL_MOD, aHandle.Handle, @lEvent) < 0 then
+    Bail('Error modifying handle for writes', LSocketError);
 end;
 
 procedure TLEpollEventer.Inflate;
@@ -142,80 +158,86 @@ end;
 
 function TLEpollEventer.CallAction: Boolean;
 var
-  i, MasterChanges, Changes, ReadChanges: Integer;
+  i, j, MasterChanges, Changes, ReadChanges: Integer;
   Temp, TempRead: TLHandle;
   MasterEvents: array[0..1] of TEpollEvent;
 begin
   Result := False;
   if FInLoop then
     Exit;
+  if CheckHandles then
+    Exit(True);
     
   Changes := 0;
   ReadChanges := 0;
 
-  MasterChanges := epoll_wait(FEpollMasterFD, @MasterEvents[0], 2, FTimeout);
+  MasterChanges := epoll_wait(FEpollMasterFD, @MasterEvents[0], 2, LimitTimeout(FTimeout));
 
-  if MasterChanges > 0 then begin
-    for i := 0 to MasterChanges - 1 do
-      if MasterEvents[i].Data.fd = FEpollFD then
-        Changes := epoll_wait(FEpollFD, @FEvents[0], Length(FEvents), 0)
+  i := 0;
+  FInLoop := True;
+  try
+    if MasterChanges > 0 then begin
+      for j := 0 to MasterChanges - 1 do
+        if MasterEvents[j].Data.fd = FEpollFD then
+          Changes := epoll_wait(FEpollFD, @FEvents[0], Length(FEvents), 0)
+        else
+          ReadChanges := epoll_wait(FEpollReadFD, @FEventsRead[0], Length(FEventsRead), 0);
+      if (Changes < 0) or (ReadChanges < 0) then
+        Bail('Error on epoll', LSocketError)
       else
-        ReadChanges := epoll_wait(FEpollReadFD, @FEventsRead[0], Length(FEventsRead), 0);
-    if (Changes < 0) or (ReadChanges < 0) then
-      Bail('Error on epoll', LSocketError)
-    else
-      Result := Changes + ReadChanges > 0;
+        Result := Changes + ReadChanges > 0;
+    end else if (MasterChanges < 0) and not IsInterruptError(LSocketError) then
+      Bail('Error on epoll', LSocketError);
+
+    while i < Max(Changes, ReadChanges) do begin
+      Temp := nil;
+      if i < Changes then begin
+        Temp := TLHandle(FEvents[i].data.ptr);
+
+        if  (not Temp.Gone)
+        and (FEvents[i].events and EPOLLOUT = EPOLLOUT) then
+          if Assigned(Temp.FOnWrite) and not Temp.IgnoreWrite then
+            Temp.FOnWrite(Temp);
+
+        if Temp.FDispose then
+          AddForFree(Temp);
+      end; // writes
+
+      if i < ReadChanges then begin
+        TempRead := TLHandle(FEventsRead[i].data.ptr);
+
+        if  (not TempRead.Gone)
+        and ((FEventsRead[i].events and EPOLLIN = EPOLLIN)
+        or  (FEventsRead[i].events and EPOLLERR = EPOLLERR) // arti-studio: reading clears it
+        or  (FEventsRead[i].events and EPOLLHUP = EPOLLHUP)
+        or  (FEventsRead[i].events and EPOLLPRI = EPOLLPRI)) then
+          if Assigned(TempRead.FOnRead) and not TempRead.IgnoreRead then
+            TempRead.FOnRead(TempRead);
+
+        if TempRead.FDispose then
+          AddForFree(TempRead);
+      end; // reads
       
-    if Result then begin
-      FInLoop := True;
-      for i := 0 to Max(Changes, ReadChanges) - 1 do begin
-        Temp := nil;
-        if i < Changes then begin
-          Temp := TLHandle(FEvents[i].data.ptr);
+      if i < Changes then begin
+        if  (not Temp.Gone)
+        and (FEvents[i].events and EPOLLERR = EPOLLERR) then
+          if Assigned(Temp.FOnError) and not Temp.IgnoreError then
+            Temp.FOnError(Temp, 'Handle error' + LStrError(LSocketError));
 
-          if  (not Temp.FDispose)
-          and (FEvents[i].events and EPOLLOUT = EPOLLOUT) then
-            if Assigned(Temp.FOnWrite) and not Temp.IgnoreWrite then
-              Temp.FOnWrite(Temp);
-
-          if Temp.FDispose then
-            AddForFree(Temp);
-        end; // writes
-
-        if i < ReadChanges then begin
-          TempRead := TLHandle(FEventsRead[i].data.ptr);
-
-          if  (not TempRead.FDispose)
-          and ((FEventsRead[i].events and EPOLLIN = EPOLLIN)
-          or  (FEventsRead[i].events and EPOLLERR = EPOLLERR) // arti-studio: reading clears it
-          or  (FEventsRead[i].events and EPOLLHUP = EPOLLHUP)
-          or  (FEventsRead[i].events and EPOLLPRI = EPOLLPRI)) then
-            if Assigned(TempRead.FOnRead) and not TempRead.IgnoreRead then
-              TempRead.FOnRead(TempRead);
-
-          if TempRead.FDispose then
-            AddForFree(TempRead);
-        end; // reads
-        
-        if i < Changes then begin
-          if not Assigned(Temp) then
-            Temp := TLHandle(FEvents[i].data.ptr);
-
-          if  (not Temp.FDispose)
-          and (FEvents[i].events and EPOLLERR = EPOLLERR) then
-            if Assigned(Temp.FOnError) and not Temp.IgnoreError then
-              Temp.FOnError(Temp, 'Handle error' + LStrError(LSocketError));
-
-          if Temp.FDispose then
-            AddForFree(Temp);
-        end; // errors
-      end;
-      FInLoop := False;
-      if Assigned(FFreeRoot) then
-        FreeHandles;
+        if Temp.FDispose then
+          AddForFree(Temp);
+      end; // errors
+      Inc(i);
     end;
-  end else if MasterChanges < 0 then
-    Bail('Error on epoll', LSocketError);
+  finally
+    // arti-studio: after an exception of a handler, nobody would tell of these again
+    while i < Changes - 1 do begin
+      Inc(i);
+      HandleIgnoreWrite(TLHandle(FEvents[i].data.ptr));
+    end;
+    FInLoop := False;
+    FreeHandles; // arti-studio: this may free the eventer as well
+  end;
 end;
 
 function BestEventerClass: TLEventerClass;

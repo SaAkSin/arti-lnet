@@ -70,10 +70,17 @@ type
     FNext: TLHandle;
     FFreeNext: TLHandle;
     FInternalData: Pointer;
+    FUnplug: Boolean;        // arti-studio: waits to leave the eventer, and is not freed
+    FPaused: Boolean;        // arti-studio: EndPause sets IgnoreRead to False again
     
     procedure SetIgnoreError(const aValue: Boolean);
     procedure SetIgnoreWrite(const aValue: Boolean);
     procedure SetIgnoreRead(const aValue: Boolean);
+    procedure SetDispose(const aValue: Boolean);
+    function Gone: Boolean; inline; // arti-studio: no event comes from it anymore
+    // arti-studio: the last chance to tell something, before the eventer frees a handle with
+    // Dispose. True when it has called an event.
+    function TellEnd: Boolean; virtual;
    public
     UserData: Pointer;
     constructor Create; virtual;
@@ -88,7 +95,7 @@ type
     property OnRead: TLHandleEvent read FOnRead write FOnRead;
     property OnWrite: TLHandleEvent read FOnWrite write FOnWrite;
     property OnError: TLHandleErrorEvent read FOnError write FOnError;
-    property Dispose: Boolean read FDispose write FDispose;
+    property Dispose: Boolean read FDispose write SetDispose;
     property Freeing: Boolean read FFreeing; // arti-studio: waits to be freed
     property Handle: THandle read FHandle write FHandle;
     property Eventer: TLEventer read FEventer;
@@ -146,12 +153,17 @@ type
     FFreeRoot: TLHandle; // the root of "free" list if any
     FFreeIter: TLHandle; // the last of "free" list if any
     FInLoop: Boolean;
+    FUnclean: Boolean;   // arti-studio: there are handles with Dispose
+    FPausedUntil: QWord; // arti-studio: 0 when no handle is paused
     function GetCount: Integer; virtual;
     function GetTimeout: Integer; virtual;
     procedure SetTimeout(const Value: Integer); virtual;
     function Bail(const msg: string; const Ernum: Integer): Boolean;
     procedure AddForFree(aHandle: TLHandle);
     procedure FreeHandles;
+    procedure FreeList;
+    function TellEnds: Boolean;
+    function LimitTimeout(const aTimeout: Integer): Integer;
     procedure HandleIgnoreError(aHandle: TLHandle); virtual;
     procedure HandleIgnoreWrite(aHandle: TLHandle); virtual;
     procedure HandleIgnoreRead(aHandle: TLHandle); virtual;
@@ -165,6 +177,12 @@ type
     destructor Destroy; override;
     function AddHandle(aHandle: TLHandle): Boolean; virtual;
     function CallAction: Boolean; virtual;
+    // arti-studio: what has to be done before an eventer waits. TLConnection.CallAction calls it
+    // for the eventers of others. True when an event was called.
+    function CheckHandles: Boolean;
+    // arti-studio: reads nothing from the handle for a moment, or until EndPause
+    procedure PauseHandle(aHandle: TLHandle); virtual;
+    procedure EndPause; virtual;
     procedure RemoveHandle(aHandle: TLHandle); virtual;
     procedure UnplugHandle(aHandle: TLHandle);
     procedure UnregisterHandle(aHandle: TLHandle); virtual;
@@ -175,6 +193,7 @@ type
     property Timeout: Integer read GetTimeout write SetTimeout;
     property OnError: TLEventerErrorEvent read FOnError write FOnError;
     property Count: Integer read GetCount;
+    property Root: TLHandle read FRoot; // arti-studio: the first handle
   end;
   TLEventerClass = class of TLEventer;
   
@@ -231,11 +250,29 @@ end;
 
 procedure TLHandle.SetIgnoreRead(const aValue: Boolean);
 begin
+  FPaused := False;
   if FIgnoreRead <> aValue then begin
     FIgnoreRead := aValue;
     if Assigned(FEventer) then
       FEventer.HandleIgnoreRead(Self);
   end;
+end;
+
+procedure TLHandle.SetDispose(const aValue: Boolean);
+begin
+  FDispose := aValue;
+  if aValue and Assigned(FEventer) then
+    FEventer.FUnclean := True;
+end;
+
+function TLHandle.Gone: Boolean; inline;
+begin
+  Result := FDispose or FFreeing;
+end;
+
+function TLHandle.TellEnd: Boolean;
+begin
+  Result := False;
 end;
 
 constructor TLHandle.Create;
@@ -264,13 +301,15 @@ end;
 procedure TLHandle.Free;
 begin
   CS.Enter;
-
-  if Assigned(FEventer) and FEventer.FInLoop then
-    FEventer.AddForFree(Self)
-  else
-    inherited Free;
-
-  CS.Leave;
+  try
+    FUnplug := False;
+    if Assigned(FEventer) and FEventer.FInLoop then
+      FEventer.AddForFree(Self)
+    else
+      inherited Free;
+  finally
+    CS.Leave;
+  end;
 end;
 
 { TLTimer }
@@ -317,6 +356,7 @@ end;
 
 destructor TLEventer.Destroy;
 begin
+  FReferences := Low(Integer) div 2; // arti-studio: DeleteRef leaves it alone from now on
   Clear;
 end;
 
@@ -356,17 +396,122 @@ begin
 end;
 
 procedure TLEventer.FreeHandles;
-var
-  Temp, Temp2: TLHandle;
 begin
-  Temp := FFreeRoot;
-  while Assigned(Temp) do begin
-    Temp2 := Temp.FreeNext;
-    Temp.Free;
-    Temp := Temp2;
+  if FInLoop then
+    Exit;
+  AddRef; // arti-studio: the last connection may go away in here, and then the eventer goes at the end
+  try
+    if FUnclean then
+      TellEnds;
+    FreeList;
+  finally
+    DeleteRef;
   end;
-  FFreeRoot := nil;
-  FFreeIter := nil;
+end;
+
+// arti-studio: one after the other, as what one of them calls may free others
+procedure TLEventer.FreeList;
+var
+  Temp: TLHandle;
+begin
+  while Assigned(FFreeRoot) and not FInLoop do begin
+    Temp := FFreeRoot;
+    FFreeRoot := Temp.FFreeNext;
+    if not Assigned(FFreeRoot) then
+      FFreeIter := nil;
+    Temp.FFreeNext := nil;
+    Temp.FFreeing := False;
+    if Temp.FUnplug then begin
+      Temp.FUnplug := False;
+      UnplugHandle(Temp);
+    end else
+      Temp.Free;
+  end;
+end;
+
+// arti-studio: a handle may have been closed outside of its own event, and nothing comes from it anymore
+function TLEventer.TellEnds: Boolean;
+var
+  Temp: TLHandle;
+  Done: Boolean;
+begin
+  Result := False;
+  Done := False;
+  FUnclean := False;
+  FInLoop := True;
+  try
+    Temp := FRoot;
+    while Assigned(Temp) do begin
+      if Temp.FDispose then begin
+        if Temp.TellEnd then
+          Result := True;
+        AddForFree(Temp);
+      end;
+      Temp := Temp.FNext;
+    end;
+    Done := True;
+  finally
+    FInLoop := False;
+    if not Done then
+      FUnclean := True;
+  end;
+end;
+
+function TLEventer.CheckHandles: Boolean;
+begin
+  Result := False;
+  if FInLoop then
+    Exit;
+  if (FPausedUntil > 0) and (GetTickCount64 >= FPausedUntil) then
+    EndPause;
+  if FUnclean then begin
+    AddRef;
+    try
+      Result := TellEnds;
+      FreeList;
+    finally
+      DeleteRef;
+    end;
+  end;
+end;
+
+procedure TLEventer.PauseHandle(aHandle: TLHandle);
+const
+  PAUSE_TIME = 100; // ms
+begin
+  aHandle.IgnoreRead := True;
+  aHandle.FPaused := True;
+  FPausedUntil := GetTickCount64 + PAUSE_TIME;
+end;
+
+procedure TLEventer.EndPause;
+var
+  Temp: TLHandle;
+begin
+  if FPausedUntil = 0 then
+    Exit;
+  FPausedUntil := 0;
+  Temp := FRoot;
+  while Assigned(Temp) do begin
+    if Temp.FPaused and not Temp.FDispose then
+      Temp.IgnoreRead := False;
+    Temp := Temp.FNext;
+  end;
+end;
+
+// arti-studio: nobody waits for longer than a pause takes
+function TLEventer.LimitTimeout(const aTimeout: Integer): Integer;
+var
+  Now: QWord;
+begin
+  Result := aTimeout;
+  if FPausedUntil > 0 then begin
+    Now := GetTickCount64;
+    if Now >= FPausedUntil then
+      Result := 0
+    else if (Result < 0) or (Result > FPausedUntil - Now) then
+      Result := FPausedUntil - Now;
+  end;
 end;
 
 procedure TLEventer.HandleIgnoreError(aHandle: TLHandle);
@@ -403,6 +548,8 @@ procedure TLEventer.InternalUnplugHandle(aHandle: TLHandle);
 begin
   if aHandle.FEventer = Self then begin
     if aHandle.FEventer.FInLoop then begin
+      if not aHandle.FFreeing then
+        aHandle.FUnplug := True; // arti-studio: who unplugs it still has it, and frees it
       aHandle.FEventer.AddForFree(aHandle);
       Exit;
     end;
@@ -450,6 +597,8 @@ begin
       aHandle.FPrev := FRoot;
     end;
     aHandle.FEventer := Self;
+    if aHandle.FDispose then
+      FUnclean := True;
     Inc(FCount);
     Result := True;
   end;
@@ -469,10 +618,11 @@ end;
 procedure TLEventer.UnplugHandle(aHandle: TLHandle);
 begin
   CS.Enter;
-
-  InternalUnplugHandle(aHandle);
-
-  CS.Leave;
+  try
+    InternalUnplugHandle(aHandle);
+  finally
+    CS.Leave;
+  end;
 end;
 
 procedure TLEventer.UnregisterHandle(aHandle: TLHandle);
@@ -491,6 +641,8 @@ procedure TLEventer.Clear;
 var
   Temp1, Temp2: TLHandle;
 begin
+  if not FInLoop then
+    FreeList;
   Temp1 := FRoot;
   Temp2 := FRoot;
   while Assigned(Temp2) do begin
@@ -508,9 +660,11 @@ end;
 
 procedure TLEventer.DeleteRef;
 begin
-  if FReferences > 0 then
-    Dec(FReferences);
-  if FReferences = 0 then
+  if FReferences <= 0 then
+    Exit;
+  Dec(FReferences);
+  // arti-studio: FreeHandles does it after the events
+  if (FReferences = 0) and not FInLoop then
     Free;
 end;
 
@@ -555,10 +709,14 @@ var
   n: Integer;
   MaxHandle: THandle;
   TempTime: TTimeVal;
+  PTime: PTimeVal;
+  Limit: Integer;
 begin
   Result := False;
   if FInLoop then
     Exit;
+  if CheckHandles then
+    Exit(True);
 
   if not Assigned(FRoot) then begin
     Sleep(FTimeout.tv_sec * 1000 + FTimeout.tv_usec div 1000);
@@ -566,61 +724,62 @@ begin
   end;
 
   FInLoop := True;
-  Temp := FRoot;
-  MaxHandle := 0;
-  ClearSets;
-  while Assigned(Temp) do begin
-    if  (not Temp.FDispose       )  // handle still valid
-    and (   (not Temp.IgnoreWrite)  // check write or
-         or (not Temp.IgnoreRead )  // check read or
-         or (not Temp.IgnoreError)) // check for errors
-    then begin
-      if not Temp.IgnoreWrite then
-        fpFD_SET(Temp.FHandle, FWriteFDSet);
-      if not Temp.IgnoreRead then
-        fpFD_SET(Temp.FHandle, FReadFDSet);
-      if not Temp.IgnoreError then
-        fpFD_SET(Temp.FHandle, FErrorFDSet);
-      if Temp.FHandle > MaxHandle then
-        MaxHandle := Temp.FHandle;
-    end;
-    Temp2 := Temp;
-    Temp := Temp.FNext;
-    if Temp2.FDispose then
-      Temp2.Free;
-  end;
-
-  TempTime := FTimeout;
-  if FTimeout.tv_sec >= 0 then
-    n := fpSelect(MaxHandle + 1, @FReadFDSet, @FWriteFDSet, @FErrorFDSet, @TempTime)
-  else
-    n := fpSelect(MaxHandle + 1, @FReadFDSet, @FWriteFDSet, @FErrorFDSet, nil);
-  
-  if n < 0 then
-    Bail('Error on select', LSocketError);
-  Result := n > 0;
-  
-  if Result then begin
+  try
     Temp := FRoot;
+    MaxHandle := 0;
+    ClearSets;
     while Assigned(Temp) do begin
-      if not Temp.FDispose and (fpFD_ISSET(Temp.FHandle, FWriteFDSet) <> 0) then
-        if Assigned(Temp.FOnWrite) and not Temp.IgnoreWrite then
-          Temp.FOnWrite(Temp);
-      if not Temp.FDispose and (fpFD_ISSET(Temp.FHandle, FReadFDSet) <> 0) then
-        if Assigned(Temp.FOnRead) and not Temp.IgnoreRead then
-          Temp.FOnRead(Temp);
-      if not Temp.FDispose and (fpFD_ISSET(Temp.FHandle, FErrorFDSet) <> 0) then
-        if Assigned(Temp.FOnError) and not Temp.IgnoreError then
-          Temp.FOnError(Temp, 'Handle error' + LStrError(LSocketError));
-      Temp2 := Temp;
+      if  (not Temp.FDispose       )  // handle still valid
+      and (   (not Temp.IgnoreWrite)  // check write or
+           or (not Temp.IgnoreRead )  // check read or
+           or (not Temp.IgnoreError)) // check for errors
+      then begin
+        if not Temp.IgnoreWrite then
+          fpFD_SET(Temp.FHandle, FWriteFDSet);
+        if not Temp.IgnoreRead then
+          fpFD_SET(Temp.FHandle, FReadFDSet);
+        if not Temp.IgnoreError then
+          fpFD_SET(Temp.FHandle, FErrorFDSet);
+        if Temp.FHandle > MaxHandle then
+          MaxHandle := Temp.FHandle;
+      end;
       Temp := Temp.FNext;
-      if Temp2.FDispose then
-        AddForFree(Temp2);
     end;
+
+    Limit := LimitTimeout(Timeout);
+    TempTime.tv_sec := Limit div 1000;
+    TempTime.tv_usec := (Limit mod 1000) * 1000;
+    PTime := nil;
+    if Limit >= 0 then
+      PTime := @TempTime;
+    n := fpSelect(MaxHandle + 1, @FReadFDSet, @FWriteFDSet, @FErrorFDSet, PTime);
+
+    if (n < 0) and not IsInterruptError(LSocketError) then
+      Bail('Error on select', LSocketError);
+    Result := n > 0;
+
+    if Result then begin
+      Temp := FRoot;
+      while Assigned(Temp) do begin
+        if not Temp.Gone and (fpFD_ISSET(Temp.FHandle, FWriteFDSet) <> 0) then
+          if Assigned(Temp.FOnWrite) and not Temp.IgnoreWrite then
+            Temp.FOnWrite(Temp);
+        if not Temp.Gone and (fpFD_ISSET(Temp.FHandle, FReadFDSet) <> 0) then
+          if Assigned(Temp.FOnRead) and not Temp.IgnoreRead then
+            Temp.FOnRead(Temp);
+        if not Temp.Gone and (fpFD_ISSET(Temp.FHandle, FErrorFDSet) <> 0) then
+          if Assigned(Temp.FOnError) and not Temp.IgnoreError then
+            Temp.FOnError(Temp, 'Handle error' + LStrError(LSocketError));
+        Temp2 := Temp;
+        Temp := Temp.FNext;
+        if Temp2.FDispose then
+          AddForFree(Temp2);
+      end;
+    end;
+  finally
+    FInLoop := False;
+    FreeHandles; // arti-studio: this may free the eventer as well
   end;
-  FInLoop := False;
-  if Assigned(FFreeRoot) then
-    FreeHandles;
 end;
 
 {$i sys/lkqueueeventer.inc}
