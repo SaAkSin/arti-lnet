@@ -537,12 +537,18 @@ begin
 end;
 
 function TLSocket.Bail(const msg: string; const ernum: Integer): Boolean;
+var
+  Temp: TLHandleErrorEvent;
 begin
   Result := False; // return the result for the caller
   if FDispose then // why?
     Exit;
   MarkLost;
+  // arti-studio: the handler may free this socket, so it is called only once, and last
+  Temp := FOnError;
+  FOnError := nil;
   Disconnect(True);
+  FOnError := Temp;
   LogError(msg, ernum);
 end;
 
@@ -648,6 +654,8 @@ end;
 procedure TLSocket.HardDisconnect(const NoShutdown: Boolean = False);
 var
   NeedsShutdown: Boolean;
+  Temp: THandle;
+  Problem: string;
 begin
   NeedsShutdown := (FConnectionStatus = scConnected) and (FSocketType = SOCK_STREAM)
                and (not (ssServerSocket in FSocketState));
@@ -664,17 +672,21 @@ begin
   if (FConnectionStatus in [scConnected, scConnecting, scDisconnecting])
   or (FHandle <> INVALID_SOCKET) then begin
     FConnectionStatus := scNone;
+    Problem := '';
     if NeedsShutdown then
       // arti-studio: macOS says ENOTCONN when the other end has closed already, which is no error
       if (fpShutDown(FHandle, SHUT_RDWR) <> 0) and (LSocketError <> EsockENOTCONN) then
-        LogError('Shutdown error', LSocketError);
+        Problem := 'Shutdown error' + LStrError(LSocketError);
 
     if Assigned(FEventer) then
       FEventer.UnregisterHandle(Self);
 
-    if CloseSocket(FHandle) <> 0 then
-      LogError('Closesocket error', LSocketError);
+    Temp := FHandle;
     FHandle := INVALID_SOCKET;
+    if (CloseSocket(Temp) <> 0) and (Problem = '') then
+      Problem := 'Closesocket error' + LStrError(LSocketError);
+    if Problem <> '' then
+      LogError(Problem, 0); // arti-studio: last, as the handler may free this socket
   end;
 end;
 
