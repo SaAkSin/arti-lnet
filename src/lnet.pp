@@ -287,7 +287,8 @@ type
 
     procedure HoldError(aSocket: TLHandle; const msg: string);
     procedure HoldErrors(aSocket: TLSocket);
-    procedure DropSocket(aSocket: TLSocket; const msg: string);
+    procedure TellHeld;
+    procedure DropSocket(aSocket: TLSocket; msg: string);
     procedure TellError(aSocket: TLSocket; const msg: string);
    public
     constructor Create(aOwner: TComponent); override;
@@ -724,7 +725,8 @@ begin
     if  (FConnectionStatus = scConnected) and (not (ssServerSocket in FSocketState))
     and (FSocketType = SOCK_STREAM) then begin
       FConnectionStatus := scDisconnecting;
-      if fpShutDown(FHandle, SHUT_WR) <> 0 then
+      // arti-studio: as in HardDisconnect. The eventer finds out that the other end has gone.
+      if (fpShutDown(FHandle, SHUT_WR) <> 0) and (LSocketError <> EsockENOTCONN) then
         LogError('Shutdown error', LSocketError);
     end else
       HardDisconnect; // UDP or ServerSocket
@@ -1348,18 +1350,36 @@ end;
 procedure TLConnection.FreeSocks(const Forced: Boolean);
 var
   Tmp, Tmp2: TLSocket;
+  Temp: TLHandleErrorEvent;
 begin
   Tmp := FRootSock;
   FRootSock := nil; // arti-studio: they leave the list all at once
   FIterator := nil;
+  FHeldError := '';
   while Assigned(Tmp) do begin
     Tmp2 := Tmp;
     Tmp := Tmp.NextSock;
     Tmp2.FOnFree := nil;
+    // arti-studio: the handler of OnError may free the others, so it comes after the last one
+    Temp := Tmp2.FOnError;
+    if TMethod(Temp).Data = Pointer(Self) then
+      Tmp2.FOnError := @HoldError;
     Tmp2.Disconnect(Forced);
+    Tmp2.FOnError := Temp;
     if Forced then
       Tmp2.Free;
   end;
+end;
+
+// arti-studio: the last thing that Disconnect does
+procedure TLConnection.TellHeld;
+var
+  Problem: string;
+begin
+  Problem := FHeldError;
+  FHeldError := '';
+  if Problem <> '' then
+    TellError(nil, Problem);
 end;
 
 procedure TLConnection.HoldError(aSocket: TLHandle; const msg: string);
@@ -1377,8 +1397,8 @@ begin
 end;
 
 // arti-studio: for a socket that is in no eventer. The handler of OnError may connect again or
-// free this object, so nothing comes after it.
-procedure TLConnection.DropSocket(aSocket: TLSocket; const msg: string);
+// free this object, so nothing comes after it. msg is not const, as FHeldError changes then.
+procedure TLConnection.DropSocket(aSocket: TLSocket; msg: string);
 begin
   if aSocket = FRootSock then
     FRootSock := nil;
@@ -1434,6 +1454,7 @@ end;
 procedure TLUdp.Disconnect(const Forced: Boolean = True);
 begin
   FreeSocks(True); // arti-studio: in an event, the eventer frees the socket afterwards
+  TellHeld;
 end;
 
 function TLUdp.Connect(const Address: string; const APort: Word; const AIntf: string): Boolean;
@@ -1981,6 +2002,7 @@ end;
 procedure TLTcp.Disconnect(const Forced: Boolean = True);
 begin
   FreeSocks(Forced);
+  TellHeld;
 end;
 
 procedure TLTcp.ConnectAction(aSocket: TLHandle);
