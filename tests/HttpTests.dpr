@@ -2920,6 +2920,28 @@ begin
   until False;
 end;
 
+{ Until nobody listens at this port. A program that ends takes connections up to the last moment, and the
+  requests in them are lost. }
+function WaitNobody(Port: Word): Boolean;
+var
+  Address: TInetSockAddr;
+  Conn: cint;
+  Start: QWord;
+begin
+  FillChar(Address, SizeOf(Address), 0);
+  Address.sin_family := AF_INET;
+  Address.sin_port := htons(Port);
+  Address.sin_addr := StrToNetAddr('127.0.0.1');
+  Start := GetTickCount64;
+  repeat
+    Conn := fpSocket(AF_INET, SOCK_STREAM, 0);
+    Result := fpConnect(Conn, @Address, SizeOf(Address)) <> 0;
+    CloseSocket(Conn);
+    if not Result then
+      Settle(2);
+  until Result or (GetTickCount64 - Start > MaxWait);
+end;
+
 { The server starts the program when nobody is there. }
 procedure TestSpawn;
 const
@@ -2975,6 +2997,7 @@ begin
       Last := Text;
       CheckEquals(Last, Unchunk(Server.Ask(Request('GET /a.php', Close))), 'it is still there');
       CheckEquals(Last, Unchunk(Server.Ask(Request('GET /a.php?end', Close))), 'its last answer');
+      Check(WaitNobody(Port), 'it has ended');
     end;
     CheckEquals(-1, fpWaitPid(-1, @Code, WNOHANG), 'nobody is left behind');
   finally
