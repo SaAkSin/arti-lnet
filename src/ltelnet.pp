@@ -89,6 +89,7 @@ type
     FBuffer: array of Char;
     FBufferIndex: Integer;
     FBufferEnd: Integer;
+    FGone: PBoolean; // arti-studio: set when this is freed in an event
     procedure InflateBuffer;
     function AddToBuffer(const aStr: string): Boolean; inline;
     
@@ -201,6 +202,8 @@ end;
 
 destructor TLTelnet.Destroy;
 begin
+  if Assigned(FGone) then
+    FGone^ := True;
   Disconnect(True);
   FOutput.Free;
   FConnection.Free;
@@ -285,16 +288,20 @@ begin
 end;
 
 procedure TLTelnet.StackFull;
+var
+  Operation, Command: Char;
 begin
   {$ifdef debug}
   Writeln('**STACKFULL**');
   {$endif}
-  if FStack[1] = TS_IAC then
+  Operation := FStack[1];
+  Command := FStack[2];
+  FStack.Clear; // arti-studio: first, as the answer may end in an error, and its event in the end of this
+  if Operation = TS_IAC then
     begin
-      FOutput.WriteByte(Byte(FStack[1]));
-      FOutput.WriteByte(Byte(FStack[2]));
-    end else React(FStack[1], FStack[2]);
-  FStack.Clear;
+      FOutput.WriteByte(Byte(Operation));
+      FOutput.WriteByte(Byte(Command));
+    end else React(Operation, Command);
 end;
 
 procedure TLTelnet.DoubleIAC(var s: string);
@@ -315,38 +322,65 @@ end;
 function TLTelnet.TelnetParse(const msg: string): Integer;
 var
   i: Longint;
+  Gone: Boolean = False;
+  Outer: PBoolean;
 begin
   Result := 0;
-  for i := 1 to Length(msg) do
-    if FStack.ItemIndex = 0 then begin
-      if msg[i] = TS_IAC then
-        FStack.Push(msg[i])
-      else begin
-        FOutput.WriteByte(Byte(msg[i]));
-        Inc(Result);
-      end;
-    end else if (FStack.ItemIndex = 1) and not (msg[i] in [TS_SB..TS_DONT]) then begin
-      // arti-studio: only these have an option after them. Two TS_IAC are one of the text, the others end here.
-      FStack.Clear;
-      if msg[i] = TS_IAC then begin
-        FOutput.WriteByte(Byte(TS_IAC));
-        Inc(Result);
-      end;
-    end else
-      FStack.Push(msg[i]);
+  Outer := FGone;
+  FGone := @Gone;
+  try
+    for i := 1 to Length(msg) do begin
+      if FStack.ItemIndex = 0 then begin
+        if msg[i] = TS_IAC then
+          FStack.Push(msg[i])
+        else begin
+          FOutput.WriteByte(Byte(msg[i]));
+          Inc(Result);
+        end;
+      end else if (FStack.ItemIndex = 1) and not (msg[i] in [TS_SB..TS_DONT]) then begin
+        // arti-studio: only these have an option after them. Two TS_IAC are one of the text, the others end here.
+        FStack.Clear;
+        if msg[i] = TS_IAC then begin
+          FOutput.WriteByte(Byte(TS_IAC));
+          Inc(Result);
+        end;
+      end else
+        FStack.Push(msg[i]);
+      if Gone then // arti-studio: an answer could not be sent, and the program has freed this in the event
+        Exit(0);
+    end;
+  finally
+    if not Gone then
+      FGone := Outer
+    else if Assigned(Outer) then
+      Outer^ := True;
+  end;
 end;
 
 procedure TLTelnet.OnCs(aSocket: TLSocket);
 var
   n: Integer;
+  Gone: Boolean = False;
+  Outer: PBoolean;
 begin
   n := 1;
 
-  while (n > 0) and (FBufferIndex < FBufferEnd) do begin
-    n := FConnection.Send(FBuffer[FBufferIndex], FBufferEnd - FBufferIndex);
+  Outer := FGone;
+  FGone := @Gone;
+  try
+    while (n > 0) and (FBufferIndex < FBufferEnd) do begin
+      n := FConnection.Send(FBuffer[FBufferIndex], FBufferEnd - FBufferIndex);
 
-    if n > 0 then
-      Inc(FBufferIndex, n);
+      if Gone then // arti-studio: in the event of an error
+        Exit;
+      if n > 0 then
+        Inc(FBufferIndex, n);
+    end;
+  finally
+    if not Gone then
+      FGone := Outer
+    else if Assigned(Outer) then
+      Outer^ := True;
   end;
   
   if FBufferEnd - FBufferIndex < FBufferIndex then begin // if we can move the "right" side of the buffer back to the left
