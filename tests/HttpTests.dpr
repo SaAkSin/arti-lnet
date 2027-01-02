@@ -17,6 +17,7 @@ const
 
 type
   TLHTTPStatusArray = array of TLHTTPStatus;
+  TTestTLS = procedure(Mine, Its: TLSession);
 
   { One end of a connection that sends and gets bytes as they are }
   TEnd = class
@@ -81,6 +82,8 @@ type
     procedure DoneInput; override;
     function HandleInput(ABuffer: PChar; ASize: Integer): Integer; override;
     function FillBuffer: TWriteBlockStatus; override;
+  public
+    procedure Answer;
   end;
 
   TForm = class(TFormOutput)
@@ -89,6 +92,7 @@ type
   end;
 
 var
+  Later: TPage;       // has not answered yet
   Loop: TLEventer;
   Dir: string;        // with a folder root for the server
   KeyFile: string;
@@ -460,11 +464,17 @@ type
     Handler: THandler;
     Port: Word;
     Errors: string;
+    Closes: Integer;
+    Act: string;          // what OnAccess does once: soft for Disconnect(False), server for freeing the
+                          // server, all for freeing what belongs to it as well
     Cgi: TCGIHandler;
     Php: TPHPCGIHandler;
     constructor Create(Session: TLSession = nil);
     destructor Destroy; override;
     procedure Error(const Text: string; Socket: TLSocket);
+    procedure Disconnected(Socket: TLSocket);
+    procedure Access(Text: string);
+    procedure FreeHandlers; virtual;
     function Ask(const Text: string; const Until_: string = ''): string;
   end;
 
@@ -475,6 +485,8 @@ begin
   if Session <> nil then
     Http.Session := Session;
   Http.OnError := Error;
+  Http.OnDisconnect := Disconnected;
+  Http.OnAccess := Access;
   { The one that came last is asked first. }
   Handler := THandler.Create;
   Http.RegisterHandler(Handler);
@@ -496,16 +508,42 @@ end;
 destructor TServer.Destroy;
 begin
   Http.Free;
-  Files.Free;
-  Php.Free;
-  Cgi.Free;
-  Handler.Free;
+  FreeHandlers;
   inherited Destroy;
+end;
+
+procedure TServer.FreeHandlers;
+begin
+  FreeAndNil(Files);
+  FreeAndNil(Php);
+  FreeAndNil(Cgi);
+  FreeAndNil(Handler);
 end;
 
 procedure TServer.Error(const Text: string; Socket: TLSocket);
 begin
   Errors := Errors + Text + '; ';
+end;
+
+procedure TServer.Disconnected(Socket: TLSocket);
+begin
+  Inc(Closes);
+end;
+
+procedure TServer.Access(Text: string);
+var
+  What: string;
+begin
+  What := Act;
+  Act := '';
+  if What = 'soft' then
+    Http.Disconnect(False)
+  else if What <> '' then
+  begin
+    FreeAndNil(Http);
+    if What = 'all' then
+      FreeHandlers;
+  end;
 end;
 
 { What the server answers to this on a new connection, until this text comes or it closes }
@@ -558,6 +596,14 @@ begin
 end;
 
 procedure TPage.DoneInput;
+begin
+  if What = 'later' then
+    Later := Self
+  else
+    Answer;
+end;
+
+procedure TPage.Answer;
 begin
   TLHTTPServerSocket(Socket).StartResponse(Self);
 end;
@@ -1055,6 +1101,24 @@ begin
     Server.Free;
     Forms.Free;
     Done;
+  end;
+end;
+
+{ With a session for the visitors and one for the server }
+procedure WithTLS(Test: TTestTLS);
+var
+  Mine, Its: TLSSLSession;
+begin
+  Its := TLSSLSession.Create(nil);
+  Mine := TLSSLSession.Create(nil);
+  try
+    Its.KeyFile := KeyFile;
+    Its.SSLActive := True;
+    Mine.SSLActive := True;
+    Test(Mine, Its);
+  finally
+    Mine.Free;
+    Its.Free;
   end;
 end;
 
@@ -2144,14 +2208,15 @@ type
   TAppServer = class(TServer)
     App: TApp;
     Fcgi: TPHPFastCGIHandler;
-    constructor Create;
+    constructor Create(Session: TLSession = nil);
     destructor Destroy; override;
+    procedure FreeHandlers; override;
   end;
 
-constructor TAppServer.Create;
+constructor TAppServer.Create(Session: TLSession);
 begin
   App := TApp.Create;
-  inherited Create;
+  inherited Create(Session);
   Files.Methods := Files.Methods + [hmPost];
   Fcgi := TPHPFastCGIHandler.Create;
   Files.RegisterHandler(Fcgi);
@@ -2163,8 +2228,13 @@ end;
 destructor TAppServer.Destroy;
 begin
   inherited Destroy;
-  Fcgi.Free;
   App.Free;
+end;
+
+procedure TAppServer.FreeHandlers;
+begin
+  inherited FreeHandlers;
+  FreeAndNil(Fcgi);
 end;
 
 function WaitRequests(App: TApp; Count: Integer): Boolean;
@@ -2702,6 +2772,135 @@ begin
   end;
 end;
 
+{ Visitors in all states: the first one waits for a page of the program, the second one has got a part of one, the
+  third one still sends, and the fourth one waits for his turn. The fifth one waits for a script, and the sixth one
+  reads nothing for now, but has sent another request already. The last one waits for a page of this program. None of
+  them sees that the server closes. }
+type
+  TPeers = array[0..6] of TEnd;
+
+procedure Visit(Server: TAppServer; Session: TLSession; out Peers: TPeers; Clients: Integer);
+var
+  I: Integer;
+begin
+  Server.App.Manual := True;
+  Server.Fcgi.Pool.ClientsMax := Clients;
+  Server.App.Values := Pair('FCGI_MPXS_CONNS', '0') + Pair('FCGI_MAX_REQS', '1') +
+    Pair('FCGI_MAX_CONNS', IntToStr(Clients));
+  for I := 0 to High(Peers) do
+  begin
+    Peers[I] := TEnd.Connect(Server.Port, Session);
+    Settle(10);
+  end;
+  Peers[0].Send(Request('GET /a.php?0'));
+  Check(WaitRequests(Server.App, 1), 'the first one');
+  Peers[1].Send(Request('GET /a.php?1') + Request('GET /small.txt'));
+  if Clients > 1 then
+  begin
+    Check(WaitRequests(Server.App, 2), 'the second one');
+    Server.App.Say(1, FcgiText + LongText(300000));
+    Check(WaitFor(Peers[1], ' 300 '), 'a part of his page');
+  end;
+  Peers[2].Send(Request('POST /a.php?2', 'Content-Length: 100000' + CRLF) + LongText(50000));
+  Settle(10);
+  Peers[3].Send(Request('GET /a.php?3'));
+  {$ifdef UNIX}
+  DeleteFile(Dir + 'cgi' + PathDelim + 'go');
+  SaveScript('late', WaitGo + Header + 'echo late');
+  Peers[4].Send(Request('GET /cgi/late'));
+  {$else}
+  Peers[4].Send(Request('GET /a.php?4'));
+  {$endif}
+  Peers[6].Send(Request('GET /later/5'));
+  Peers[5].Pause(True);
+  Peers[5].Send(Request('GET /add/20000000'));
+  Settle;
+  Peers[5].Send(Request('GET /small.txt'));
+  Settle;
+  for I := 0 to High(Peers) do
+    Check(Peers[I].Ready, 'he is still there');
+  for I := 0 to High(Peers) do
+    Peers[I].Pause(True);
+end;
+
+procedure Soft(Mine, Its: TLSession);
+var
+  Server: TAppServer;
+  Peers: TPeers;
+  Last: TEnd;
+  I, Round: Integer;
+  Start: QWord;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  SaveText(Dir + 'root' + PathDelim + 'small.txt', 'small');
+  for Round := 1 to 4 do
+  begin
+    Fresh;
+    Server := TAppServer.Create(Its);
+    Last := nil;
+    FillChar(Peers, SizeOf(Peers), 0);
+    try
+      Visit(Server, Mine, Peers, Round);
+      if Round mod 2 = 1 then
+        Server.Http.Disconnect(False)
+      else
+      begin
+        Server.Act := 'soft';
+        Last := TEnd.Connect(Server.Port, Mine);
+        Last.Send(Request('GET /small.txt'));
+        Check(WaitFor(Last, 'small'), 'a page before the end');
+      end;
+      { Now the programs answer. }
+      Later.Answer;
+      for I := 0 to High(Server.App.Requests) do
+      begin
+        Server.App.Say(I, FcgiText + 'late');
+        Server.App.Finish(I);
+      end;
+      {$ifdef UNIX}
+      SaveText(Dir + 'cgi' + PathDelim + 'go', '');
+      {$endif}
+      Settle;
+      Check(Idle < 20, 'the server has nothing to do');
+      for I := 0 to High(Peers) do
+      begin
+        { One goes without reading anything. }
+        if I = 3 then
+          FreeAndNil(Peers[I])
+        else
+        begin
+          Peers[I].Pause(False);
+          Check(WaitClosed(Peers[I]), 'he sees the end');
+        end;
+      end;
+      Start := GetTickCount64;
+      while (Server.Closes < Length(Peers) + Ord(Last <> nil)) and (GetTickCount64 - Start < MaxWait) do
+        Loop.CallAction;
+      CheckEquals(Length(Peers) + Ord(Last <> nil), Server.Closes, 'the server notices that all have gone');
+      CheckEquals('', Server.Errors, 'errors');
+    finally
+      for I := 0 to High(Peers) do
+        Peers[I].Free;
+      Last.Free;
+      Server.Free;
+      Done;
+    end;
+  end;
+  {$ifdef UNIX}
+  DeleteScripts;
+  {$endif}
+end;
+
+procedure TestSoft;
+begin
+  Soft(nil, nil);
+end;
+
+procedure TestSoftTLS;
+begin
+  WithTLS(Soft);
+end;
+
 { PHP ends the connection after it has answered what it can do. Other programs may end it at once, or
   say nothing. What cannot be sent again does not come behind this question. }
 procedure TestFastCGIPhp;
@@ -3049,6 +3248,11 @@ begin
   Run('FastCGI with one connection', TestFastCGIKept);
   Run('FastCGI with two uploads at once', TestFastCGITwoUploads);
   Run('FastCGI with many visitors', TestFastCGIWaiting);
+  Run('Disconnect(False)', TestSoft);
+  if (KeyFile <> '') and (KeyFile <> '-') then
+  begin
+    Run('TLS and Disconnect(False)', TestSoftTLS);
+  end;
   Run('FastCGI like PHP', TestFastCGIPhp);
   Run('FastCGI and orders', TestFastCGITwice);
   Run('FastCGI without a program', TestFastCGINone);

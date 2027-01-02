@@ -1147,6 +1147,9 @@ procedure TLHTTPSocket.Disconnect(const Forced: Boolean = True);
 begin
   inherited Disconnect(Forced);
   DropItems;
+  // arti-studio: nobody would notice that the other side has closed the connection
+  if FConnectionStatus = scDisconnecting then
+    IgnoreRead := false;
 end;
 
 // arti-studio: an item that finds out while it sends was freed under its feet
@@ -1192,8 +1195,9 @@ begin
     exit;
   end;
   try
-    // arti-studio: lost while something was sent. A program behind an item need not go on.
-    if FConnectionStatus = scNone then
+    // arti-studio: lost while something was sent. A program behind an item need not go on. After
+    // Disconnect(False) its answer may have put the item, which is freed below, into the output again.
+    if FConnectionStatus <> scConnected then
       DropItems;
     FreeDelayFreeItems;
     if FInputLost then
@@ -1328,6 +1332,8 @@ var
 begin
   // arti-studio: WriteBlock comes back to here
   if FReceiving then exit;
+  // arti-studio: nobody wants it after Disconnect(False). TLTcp.ReceiveAction drops what comes.
+  if FConnectionStatus = scDisconnecting then exit;
   if FRequestInputDone then
   begin
     // arti-studio: nobody noticed that the visitor had gone while a program said nothing. What he
