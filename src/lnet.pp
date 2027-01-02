@@ -58,7 +58,7 @@ type
 
   { TLSocketState }
   TLSocketState = (ssServerSocket, ssBlocking, ssReuseAddress, ssCanSend,
-                   ssCanReceive, ssSSLActive{$IFNDEF DARWIN}, ssNoDelay{$ENDIF});
+                   ssCanReceive, ssSSLActive, ssNoDelay);
 
   { TLSocketStates }
   TLSocketStates = set of TLSocketState;
@@ -89,6 +89,10 @@ type
     FCreator: TLComponent;
     FSession: TLSession;
     FConnection: TLConnection;
+    FRestWaits: Boolean;    // arti-studio: IgnoreWrite is False because Send took only a part
+    FLost: Boolean;         // arti-studio: OnDisconnect has to come, see TellEnd
+    FKeep: Boolean;         // arti-studio: DropSocket still needs it
+    FAddressLater: Boolean; // arti-studio: see TLTcp.StartLookup
    protected
     function GetConnected: Boolean; virtual; deprecated;
     function GetConnecting: Boolean; virtual; deprecated;
@@ -113,12 +117,17 @@ type
     procedure SetOptions; virtual;
     procedure SetBlocking(const aValue: Boolean);
     procedure SetReuseAddress(const aValue: Boolean);
-{$IFNDEF DARWIN}
     procedure SetNoDelay(const aValue: Boolean);
-{$ENDIF}
 
     procedure HardDisconnect(const NoShutdown: Boolean = False);
     procedure SoftDisconnect;
+
+    procedure MarkLost;
+    function TellEnd: Boolean; override;
+    procedure Forget;
+    function Complain(const msg: string): Boolean;
+    function TryAccept(const SerSock: TSocket; out aError: Integer): Boolean;
+    function ConnectFrom(const aLocal: psockaddr): Boolean;
 
     function Bail(const msg: string; const ernum: Integer): Boolean;
     
@@ -128,6 +137,7 @@ type
    public
     constructor Create; override;
     destructor Destroy; override;
+    procedure Free; override;
     
     function SetState(const aState: TLSocketState; const TurnOn: Boolean = True): Boolean; virtual;
     
@@ -241,6 +251,7 @@ type
     FTimeout: Integer;
     FListenBacklog: Integer;
     FSession: TLSession;
+    FHeldError: string; // arti-studio: see HoldErrors
    protected
     function InitSocket(aSocket: TLSocket): TLSocket; virtual;
     
@@ -270,8 +281,14 @@ type
     procedure EventerError(const msg: string; Sender: TLEventer);
     
     procedure RegisterWithEventer; virtual;
+    procedure LeaveEventer;
     
     procedure FreeSocks(const Forced: Boolean); virtual;
+
+    procedure HoldError(aSocket: TLHandle; const msg: string);
+    procedure HoldErrors(aSocket: TLSocket);
+    procedure DropSocket(aSocket: TLSocket; const msg: string);
+    procedure TellError(aSocket: TLSocket; const msg: string);
    public
     constructor Create(aOwner: TComponent); override;
     destructor Destroy; override;
@@ -304,6 +321,8 @@ type
     property Eventer: TLEventer read FEventer write SetEventer;
     property EventerClass: TLEventerClass read FEventerClass write FEventerClass;
     property Session: TLSession read FSession write SetSession;
+
+    procedure CallAction; override;
   end;
   
   { TLUdp }
@@ -320,8 +339,9 @@ type
     
     function Bail(const msg: string): Boolean;
     
-    procedure SetAddress(const Address: string);
+    function SetAddress(const Address: string): Boolean;
     procedure SetReuseAddress(const aValue: Boolean);
+    procedure SocketGone(aSocket: TLSocket);
    public
     constructor Create(aOwner: TComponent); override;
 
@@ -342,8 +362,6 @@ type
 
     procedure Disconnect(const Forced: Boolean = True); override;
 
-    procedure CallAction; override;
-
     { Multicast methods }
     function JoinMulticastGroup(const GroupIP: string; const Intf: string): Boolean;
     function LeaveMulticastGroup(const GroupIP: string; const Intf: string): Boolean;
@@ -360,6 +378,8 @@ type
     FSocketNet: Integer;
     FCount: Integer;
     FReuseAddress: Boolean;
+    FAcceptFailed: Boolean; // arti-studio: OnError has told it already
+    FLookup: TLHandle;      // arti-studio: while a thread looks up the address
     function InitSocket(aSocket: TLSocket): TLSocket; override;
 
     function GetConnected: Boolean; override;
@@ -379,6 +399,12 @@ type
     function Bail(const msg: string; aSocket: TLSocket): Boolean;
 
     procedure SocketDisconnect(aSocket: TLSocket);
+    procedure FreeSocks(const Forced: Boolean); override;
+
+    function StartLookup(aSocket: TLSocket; const Address: string; const APort: Word;
+                         const AIntf: string): Boolean;
+    procedure StopLookup;
+    procedure LookupAction(aHandle: TLHandle);
    public
     constructor Create(aOwner: TComponent); override;
 
@@ -393,8 +419,6 @@ type
 
     function IterNext: Boolean; override;
     procedure IterReset; override;
-
-    procedure CallAction; override;
 
     procedure Disconnect(const Forced: Boolean = True); override;
    public
@@ -434,6 +458,8 @@ type
 
 implementation
 
+{$i sys/llookup.inc}
+
 //********************************TLSocket*************************************
 
 constructor TLSocket.Create;
@@ -459,6 +485,13 @@ begin
   Disconnect(True);
 end;
 
+procedure TLSocket.Free;
+begin
+  FLost := False; // arti-studio: who frees it himself does not want to hear of it
+  if not FKeep then
+    inherited Free;
+end;
+
 function TLSocket.SetState(const aState: TLSocketState; const TurnOn: Boolean = True): Boolean;
 begin
   Result := False;
@@ -479,9 +512,7 @@ begin
                             FSocketState := FSocketState - [aState];
     
     ssSSLActive         : raise Exception.Create('Can not turn SSL/TLS on in TLSocket instance');
-{$IFNDEF DARWIN}
     ssNoDelay           : SetNoDelay(TurnOn);
-{$ENDIF}
   end;
   
   Result := True;
@@ -510,6 +541,7 @@ begin
   Result := False; // return the result for the caller
   if FDispose then // why?
     Exit;
+  MarkLost;
   Disconnect(True);
   LogError(msg, ernum);
 end;
@@ -533,22 +565,36 @@ begin
     end;
 end;
 
+// arti-studio: was made for IPv4 only
 function TLSocket.GetLocalAddress: string;
 var
-  a: TSockAddr;
-  l: Integer;
+  a: TLSocketAddress;
+  l: TSocklen;
 begin
   Result := '';
   l := SizeOf(a);
   if fpGetSockName(FHandle, @a, @l) = 0 then
-    Result := NetAddrToStr(a.sin_addr);
+    if FSocketNet = LAF_INET6 then
+      Result := NetAddrtoStr6(a.IPv6.sin6_addr)
+    else
+      Result := NetAddrToStr(a.IPv4.sin_addr);
+end;
+
+// arti-studio: only tells of it, while TLTcp.ErrorAction ends a connection that is not there yet
+function TLSocket.Complain(const msg: string): Boolean;
+begin
+  Result := False;
+  if Assigned(FConnection) and (FConnectionStatus = scConnecting) then
+    FConnection.TellError(Self, msg)
+  else
+    LogError(msg, -1);
 end;
 
 function TLSocket.SendPossible: Boolean; inline;
 begin
   Result := True;
   if FConnectionStatus <> scConnected then
-    Exit(LogError('Can''t send when not connected', -1));
+    Exit(Complain('Can''t send when not connected'));
 
   if not (ssCanSend in FSocketState) then begin
     if not Assigned(FConnection)
@@ -574,7 +620,9 @@ end;
 
 procedure TLSocket.SetBlocking(const aValue: Boolean);
 begin
-  if FHandle >= 0 then // we already set our socket
+  if FHandle = INVALID_SOCKET then
+    FBlocking := aValue // arti-studio: SetOptions does it later
+  else // we already set our socket
     if not lCommon.SetBlocking(FHandle, aValue) then
       Bail('Error on SetBlocking', LSocketError)
     else begin
@@ -603,14 +651,18 @@ var
 begin
   NeedsShutdown := (FConnectionStatus = scConnected) and (FSocketType = SOCK_STREAM)
                and (not (ssServerSocket in FSocketState));
-  if NoShutdown then
+  if NoShutdown then begin
     NeedsShutdown := False;
+    MarkLost;
+  end;
 
-  FDispose := True;
+  Dispose := True;
   FSocketState := FSocketState + [ssCanSend, ssCanReceive];
   FIgnoreWrite := True;
-  // arti-studio: scDisconnecting was missing, so Disconnect(False) never closed the socket
-  if FConnectionStatus in [scConnected, scConnecting, scDisconnecting] then begin
+  // arti-studio: scDisconnecting was missing, so Disconnect(False) never closed the socket. One
+  // that has never connected nor listened has a handle as well.
+  if (FConnectionStatus in [scConnected, scConnecting, scDisconnecting])
+  or (FHandle <> INVALID_SOCKET) then begin
     FConnectionStatus := scNone;
     if NeedsShutdown then
       // arti-studio: macOS says ENOTCONN when the other end has closed already, which is no error
@@ -626,6 +678,34 @@ begin
   end;
 end;
 
+// arti-studio: the other side has ended the connection, or something has gone wrong with it
+procedure TLSocket.MarkLost;
+begin
+  if (FConnectionStatus in [scConnected, scDisconnecting]) and (FSocketType = SOCK_STREAM)
+  and not (ssServerSocket in FSocketState)
+  and (ConnectionStatus in [scConnected, scDisconnecting]) then // TLS may not be there yet
+    FLost := True;
+end;
+
+// arti-studio: OnDisconnect comes from here when it did not come from ReceiveAction
+function TLSocket.TellEnd: Boolean;
+begin
+  Result := FLost and Assigned(FConnection);
+  FLost := False;
+  if Result then
+    FConnection.DisconnectEvent(Self);
+end;
+
+// arti-studio: the connection goes away, and the eventer may free the socket later
+procedure TLSocket.Forget;
+begin
+  FOnFree := nil;
+  FOnRead := nil;
+  FOnWrite := nil;
+  FOnError := nil;
+  FConnection := nil;
+end;
+
 procedure TLSocket.SoftDisconnect;
 begin
   if FConnectionStatus in [scConnected, scConnecting] then begin
@@ -639,10 +719,9 @@ begin
   end;
 end;
 
-{$IFNDEF DARWIN}
 procedure TLSocket.SetNoDelay(const aValue: Boolean);
 begin
-  if FHandle >= 0 then // we already set our socket
+  if FHandle <> INVALID_SOCKET then // we already set our socket
     if not lCommon.SetNoDelay(FHandle, aValue) then
       Bail('Error on SetNoDelay', LSocketError)
     else begin
@@ -652,7 +731,6 @@ begin
         FSocketState := FSocketState - [ssNoDelay];
     end;
 end;
-{$ENDIF}
 
 function TLSocket.GetMessage(out msg: string): Integer;
 begin
@@ -672,13 +750,11 @@ begin
   if ReceivePossible then begin
     Result := DoGet(aData, aSize);
 
-    if Result = 0 then
-      if FSocketType = SOCK_STREAM then
-        Disconnect(True)
-      else begin
-        Bail('Receive Error [0 on recvfrom with UDP]', 0);
-        Exit(0);
-      end;
+    // arti-studio: an empty datagram is a message like any other
+    if (Result = 0) and (FSocketType = SOCK_STREAM) then begin
+      MarkLost;
+      Disconnect(True);
+    end;
       
     Result := HandleResult(Result, soReceive);
   end;
@@ -730,6 +806,7 @@ begin
     FHandle := fpSocket(FSocketNet, FSocketType, FProtocol);
     if FHandle = INVALID_SOCKET then
       Exit(Bail('Socket error', LSocketError));
+    SetCloseOnExec(FHandle);
     SetOptions;
 
     Arg := 1;
@@ -756,8 +833,11 @@ begin
       Exit(Bail('SetSockOpt error', LSocketError));
     {$endif}
     
-    FillAddressInfo(FAddress, FSocketNet, Address, aPort);
     FillAddressInfo(FPeerAddress, FSocketNet, LADDR_BR, aPort);
+    if FAddressLater then
+      FillAddressInfo(FAddress, FSocketNet, LADDR_ANY, aPort)
+    else if not FindAddressInfo(FAddress, FSocketNet, Address, aPort) then
+      Exit(Bail(HOST_NOT_FOUND + Address, 0));
 
     Result  :=  Done;
   end;
@@ -778,8 +858,14 @@ var
 begin
   if FSocketType = SOCK_STREAM then
     Result := sockets.fpRecv(FHandle, @aData, aSize, LMSG)
-  else
+  else begin
     Result := sockets.fpRecvfrom(FHandle, @aData, aSize, LMSG, @FPeerAddress, @AddressLength);
+    {$ifdef WINDOWS}
+    // arti-studio: the other systems give the first part of a datagram that is too long as well
+    if (Result = SOCKET_ERROR) and (LSocketError = WSAEMSGSIZE) then
+      Result := aSize;
+    {$endif}
+  end;
 end;
 
 function TLSocket.HandleResult(const aResult: Integer; aOp: TLSocketOperation): Integer;
@@ -802,11 +888,18 @@ begin
            FSocketState := FSocketState - [ssCanReceive];
            IgnoreRead := False;
          end;
-    end else if IsNonFatalError(LastError) then
+    end
+    {$ifdef WINDOWS}
+    // arti-studio: nobody has received an earlier datagram. This one is not to blame.
+    else if (FSocketType = SOCK_DGRAM) and (aOp = soReceive)
+    and ((LastError = WSAECONNRESET) or (LastError = WSAENETRESET)) then
+    {$endif}
+    // arti-studio: one address that cannot be reached is no reason to stop talking to the others
+    else if IsNonFatalError(LastError) or ((aOp = soSend) and (FSocketType = SOCK_DGRAM)) then
       LogError(GSStr[aOp] + ' error', LastError) // non fatals don't cause disconnect
     else if (aOp = soSend) and IsPipeError(LastError) then begin
-      LogError(GSStr[aOp] + ' error', LastError);
       HardDisconnect(True); {$warning check if we need aOp = soSend in the IF, perhaps bad recv is possible?}
+      LogError(GSStr[aOp] + ' error', LastError); // arti-studio: last, as the handler may free it
     end else
       Bail(GSStr[aOp] + ' error', LastError);
       
@@ -814,14 +907,25 @@ begin
   end;
 end;
 
+// arti-studio: FAddress has the other end when this one has connected or was accepted
 function TLSocket.GetLocalPort: Word;
+var
+  a: TLSocketAddress;
+  l: TSocklen;
 begin
-  Result := ntohs(FAddress.IPv4.sin_port);
+  l := SizeOf(a);
+  if fpGetSockName(FHandle, @a, @l) = 0 then
+    Result := ntohs(a.IPv4.sin_port)
+  else
+    Result := ntohs(FAddress.IPv4.sin_port);
 end;
 
 function TLSocket.GetPeerPort: Word;
 begin
-  Result := ntohs(FPeerAddress.IPv4.sin_port);
+  if (FSocketType = SOCK_STREAM) and not (ssServerSocket in FSocketState) then
+    Result := ntohs(FAddress.IPv4.sin_port)
+  else
+    Result := ntohs(FPeerAddress.IPv4.sin_port);
 end;
 
 function TLSocket.Listen(const APort: Word; const AIntf: string = LADDR_ANY): Boolean;
@@ -831,7 +935,8 @@ begin
   if FConnectionStatus <> scNone then
     Disconnect(True);
 
-  SetupSocket(APort, AIntf);
+  if not SetupSocket(APort, AIntf) then
+    Exit;
   if fpBind(FHandle, GetIPAddressPointer, GetIPAddressLength) = SOCKET_ERROR then
     Bail('Error on bind', LSocketError)
   else
@@ -845,9 +950,19 @@ end;
 
 function TLSocket.Accept(const sersock: TSocket): Boolean;
 var
+  Error: Integer;
+begin
+  Result := TryAccept(sersock, Error);
+  if Error <> 0 then
+    Bail('Error on accept', Error);
+end;
+
+function TLSocket.TryAccept(const SerSock: TSocket; out aError: Integer): Boolean;
+var
   AddressLength: tsocklen;
 begin
   Result := false;
+  aError := 0;
   AddressLength := GetIPAddressLength;
 
   if FConnectionStatus <> scNone then
@@ -855,39 +970,63 @@ begin
 
   FHandle := fpAccept(sersock, GetIPAddressPointer, @AddressLength);
   if FHandle <> INVALID_SOCKET then begin
+    SetCloseOnExec(FHandle);
     SetOptions;
-    Result := true;
+    Result := FHandle <> INVALID_SOCKET;
   end else
-    Bail('Error on accept', LSocketError);
+    aError := LSocketError;
 end;
 
 function TLSocket.Connect(const Address: string; const aPort: Word; const AIntf: string): Boolean;
 var
+  Target: string;
   LocalAddr: TLSocketAddress;
-  LocalAddrLen: TSocklen;
 begin
   Result := False;
 
   if FConnectionStatus <> scNone then
     Disconnect(True);
 
-  if SetupSocket(APort, Address) then begin
+  Target := Address;
+  {$ifdef WINDOWS}
+  // arti-studio: zeros mean this computer only on the other systems
+  if (Target = '') and (FSocketNet = LAF_INET) then
+    Target := GetHostIP('');
+  {$endif}
+  if SetupSocket(APort, Target) then begin
     // Bind to local interface if specified
-    if (AIntf <> LADDR_ANY) and (AIntf <> '') then begin
-      FillAddressInfo(LocalAddr, FSocketNet, AIntf, 0);
-      if FSocketNet = LAF_INET6 then
-        LocalAddrLen := SizeOf(LocalAddr.IPv6)
-      else
-        LocalAddrLen := SizeOf(LocalAddr.IPv4);
-
-      if fpBind(FHandle, @LocalAddr, LocalAddrLen) = SOCKET_ERROR then
-        Exit(Bail('Error binding to local interface', LSocketError));
-    end;
-
-    fpConnect(FHandle, GetIPAddressPointer, GetIPAddressLength);
-    FConnectionStatus := scConnecting;
-    Result := True;
+    if not IsAnyAddress(AIntf) then begin
+      FillChar(LocalAddr, SizeOf(LocalAddr), 0);
+      if not FindAddressInfo(LocalAddr, FSocketNet, AIntf, 0) then
+        Exit(Bail(HOST_NOT_FOUND + AIntf, 0));
+      Result := ConnectFrom(@LocalAddr);
+    end else
+      Result := ConnectFrom(nil);
   end;
+end;
+
+function TLSocket.ConnectFrom(const aLocal: psockaddr): Boolean;
+{$ifndef LINUX}
+var
+  Error: Integer;
+{$endif}
+begin
+  if Assigned(aLocal) and (fpBind(FHandle, aLocal, GetIPAddressLength) = SOCKET_ERROR) then
+    Exit(Bail('Error binding to local interface', LSocketError));
+
+  {$ifdef LINUX}
+  fpConnect(FHandle, GetIPAddressPointer, GetIPAddressLength);
+  {$else}
+  // arti-studio: only Linux tells of it later when it fails at once
+  if fpConnect(FHandle, GetIPAddressPointer, GetIPAddressLength) = SOCKET_ERROR then begin
+    Error := LSocketError;
+    if (Error <> {$ifdef UNIX}ESysEINPROGRESS{$else}WSAEINPROGRESS{$endif})
+    and not IsBlockError(Error) and not IsInterruptError(Error) then
+      Exit(Bail('Error on connect', Error));
+  end;
+  {$endif}
+  FConnectionStatus := scConnecting;
+  Result := True;
 end;
 
 function TLSocket.SendMessage(const msg: string): Integer;
@@ -909,6 +1048,16 @@ begin
     end;
 
     Result := HandleResult(DoSend(aData, aSize), soSend);
+
+    // arti-studio: OnCanSend comes when there is space for the rest. Another Send may take it
+    // before. After a result of 0, a handler may have freed this socket.
+    if (Result > 0) and (Result < aSize) and IgnoreWrite then begin
+      FRestWaits := True;
+      IgnoreWrite := False;
+    end else if (Result >= aSize) and FRestWaits then begin
+      FRestWaits := False;
+      IgnoreWrite := True;
+    end;
   end;
 end;
 
@@ -950,10 +1099,31 @@ begin
 end;
 
 destructor TLConnection.Destroy;
+var
+  Sock: TLSocket;
+  Temp, Next: TLHandle;
 begin
+  // arti-studio: in an event, the eventer frees the sockets after this object has gone
+  Sock := FRootSock;
+  while Assigned(Sock) do begin
+    Sock.Forget;
+    Sock := Sock.NextSock;
+  end;
   FreeSocks(True);
-  if Assigned(FEventer) then
-    FEventer.DeleteRef;
+  // arti-studio: those that still wait for the other end after Disconnect(False)
+  if Assigned(FEventer) then begin
+    Temp := FEventer.Root;
+    while Assigned(Temp) do begin
+      Next := Temp.Next;
+      if (Temp is TLSocket) and (TLSocket(Temp).FConnection = Self) then begin
+        TLSocket(Temp).Forget;
+        TLSocket(Temp).Disconnect(True);
+        Temp.Free;
+      end;
+      Temp := Next;
+    end;
+  end;
+  LeaveEventer;
   inherited Destroy;
 end;
 
@@ -1025,6 +1195,8 @@ begin
   Result := nil;
   Tmp := FRootSock;
   Jumps := 0;
+  if not Assigned(Tmp) then
+    Exit;
   while Assigned(Tmp.NextSock) and (Jumps < i) do begin
     Tmp := Tmp.NextSock;
     Inc(Jumps);
@@ -1057,6 +1229,7 @@ procedure TLConnection.SendAction(aSocket: TLHandle);
 begin
   with TLSocket(aSocket) do begin
     SetState(ssCanSend);
+    FRestWaits := False;
     IgnoreWrite := True;
 
     if Assigned(FSession) then
@@ -1115,10 +1288,28 @@ end;
 
 procedure TLConnection.SetEventer(Value: TLEventer);
 begin
-  if Assigned(FEventer) then
-    FEventer.DeleteRef;
+  if FEventer = Value then
+    Exit;
+  LeaveEventer;
   FEventer := Value;
-  FEventer.AddRef;
+  if Assigned(FEventer) then
+    FEventer.AddRef;
+end;
+
+// arti-studio: others may still use the eventer, and its errors came here
+procedure TLConnection.LeaveEventer;
+var
+  Temp: TLEventer;
+  Handler: TLEventerErrorEvent;
+begin
+  Temp := FEventer;
+  FEventer := nil;
+  if not Assigned(Temp) then
+    Exit;
+  Handler := Temp.OnError;
+  if TMethod(Handler).Data = Pointer(Self) then
+    Temp.OnError := nil;
+  Temp.DeleteRef;
 end;
 
 procedure TLConnection.EventerError(const msg: string; Sender: TLEventer);
@@ -1133,7 +1324,7 @@ begin
     FEventer.OnError := @EventerError;
   end;
 
-  if Assigned(FRootSock) then
+  if Assigned(FRootSock) and not FRootSock.FAddressLater then
     FEventer.AddHandle(FRootSock);
 
   if (FEventer.Timeout = 0) and (FTimeout <> 0) then
@@ -1147,12 +1338,75 @@ var
   Tmp, Tmp2: TLSocket;
 begin
   Tmp := FRootSock;
+  FRootSock := nil; // arti-studio: they leave the list all at once
+  FIterator := nil;
   while Assigned(Tmp) do begin
     Tmp2 := Tmp;
     Tmp := Tmp.NextSock;
+    Tmp2.FOnFree := nil;
     Tmp2.Disconnect(Forced);
     if Forced then
       Tmp2.Free;
+  end;
+end;
+
+procedure TLConnection.HoldError(aSocket: TLHandle; const msg: string);
+begin
+  if FHeldError = '' then
+    FHeldError := msg;
+end;
+
+// arti-studio: what goes wrong while a socket is set up is told by DropSocket, when this object
+// does not need the socket anymore
+procedure TLConnection.HoldErrors(aSocket: TLSocket);
+begin
+  FHeldError := '';
+  aSocket.OnError := @HoldError;
+end;
+
+// arti-studio: for a socket that is in no eventer. The handler of OnError may connect again or
+// free this object, so nothing comes after it.
+procedure TLConnection.DropSocket(aSocket: TLSocket; const msg: string);
+begin
+  if aSocket = FRootSock then
+    FRootSock := nil;
+  if aSocket = FIterator then
+    FIterator := nil;
+  aSocket.FOnFree := nil;
+  aSocket.Disconnect(True);
+  aSocket.FKeep := True;
+  try
+    if msg <> '' then
+      TellError(aSocket, msg);
+  finally
+    aSocket.FKeep := False;
+    aSocket.Forget;
+    aSocket.Free;
+  end;
+end;
+
+// arti-studio: a session finds its connection through the socket
+procedure TLConnection.TellError(aSocket: TLSocket; const msg: string);
+begin
+  if Assigned(FSession) and Assigned(aSocket) then
+    FSession.ErrorEvent(aSocket, msg)
+  else
+    ErrorEvent(aSocket, msg);
+end;
+
+procedure TLConnection.CallAction;
+var
+  Temp: TLEventer;
+begin
+  Temp := FEventer;
+  if not Assigned(Temp) then
+    Exit;
+  Temp.AddRef; // arti-studio: an event may free this object, and the eventer with it
+  try
+    if not Temp.CheckHandles then
+      Temp.CallAction;
+  finally
+    Temp.DeleteRef;
   end;
 end;
 
@@ -1167,74 +1421,68 @@ end;
 
 procedure TLUdp.Disconnect(const Forced: Boolean = True);
 begin
-  if Assigned(FRootSock) then begin
-    FRootSock.Disconnect(True);
-    (*
-     * Apply Patch: https://github.com/almindor/lnet/issues/15
-     * This Issue is not solved yet.
-     * if disconnect is called within a socket event then FRootSock is not allowed to be freed
-     * if Disconnect is called outside a socket event then FRootSock needs to be freed otherwise
-     *   a memory leack is created.
-     *
-     * as the normal case is that disconnect is called from outside a socket event
-     * the free method is choosen.
-     *)
-    FreeAndNil(FRootSock); // even if the old one exists, eventer takes care of it
-  end;
+  FreeSocks(True); // arti-studio: in an event, the eventer frees the socket afterwards
 end;
 
 function TLUdp.Connect(const Address: string; const APort: Word; const AIntf: string): Boolean;
 var
+  Sock: TLSocket;
   LocalAddr: TLSocketAddress;
-  LocalAddrLen: TSocklen;
 begin
   Result := inherited Connect(Address, aPort, AIntf);
 
-  if Assigned(FRootSock) and (FRootSock.FConnectionStatus <> scNone) then
+  if Assigned(FRootSock) then
     Disconnect(True);
 
-  FRootSock := InitSocket(SocketClass.Create);
-  FIterator := FRootSock;
+  Sock := InitSocket(SocketClass.Create);
+  FRootSock := Sock;
+  FIterator := Sock;
+  HoldErrors(Sock);
 
-  Result := FRootSock.SetupSocket(APort, LADDR_ANY);
+  Result := Sock.SetupSocket(APort, LADDR_ANY);
+
+  // Bind to local interface if specified
+  if Result and not IsAnyAddress(AIntf) then begin
+    FillChar(LocalAddr, SizeOf(LocalAddr), 0);
+    if not FindAddressInfo(LocalAddr, Sock.FSocketNet, AIntf, 0) then
+      Result := Sock.Bail(HOST_NOT_FOUND + AIntf, 0)
+    else if fpBind(Sock.FHandle, @LocalAddr, Sock.GetIPAddressLength) = SOCKET_ERROR then
+      Result := Sock.Bail('Error binding to local interface', LSocketError);
+  end;
+
+  if Result and not FindAddressInfo(Sock.FPeerAddress, Sock.FSocketNet, Address, aPort) then
+    Result := Sock.Bail(HOST_NOT_FOUND + Address, 0);
 
   if Result then begin
-    // Bind to local interface if specified
-    if (AIntf <> LADDR_ANY) and (AIntf <> '') then begin
-      FillAddressInfo(LocalAddr, FRootSock.FSocketNet, AIntf, 0);
-      if FRootSock.FSocketNet = LAF_INET6 then
-        LocalAddrLen := SizeOf(LocalAddr.IPv6)
-      else
-        LocalAddrLen := SizeOf(LocalAddr.IPv4);
-
-      if fpBind(FRootSock.FHandle, @LocalAddr, LocalAddrLen) = SOCKET_ERROR then
-        Exit(Bail('Error binding to local interface'));
-    end;
-
-    FillAddressInfo(FRootSock.FPeerAddress, FRootSock.FSocketNet, Address, aPort);
-    FRootSock.FConnectionStatus := scConnected;
+    Sock.OnError := @ErrorAction;
+    Sock.FConnectionStatus := scConnected;
     RegisterWithEventer;
-  end;
+  end else
+    DropSocket(Sock, FHeldError);
 end;
 
 function TLUdp.Listen(const APort: Word; const AIntf: string = LADDR_ANY): Boolean;
+var
+  Sock: TLSocket;
 begin
-  Result := False;
-
-  if Assigned(FRootSock) and (FRootSock.FConnectionStatus <> scNone) then
+  if Assigned(FRootSock) then
     Disconnect(True);
 
-  FRootSock := InitSocket(SocketClass.Create);
-  FIterator := FRootSock;
+  Sock := InitSocket(SocketClass.Create);
+  FRootSock := Sock;
+  FIterator := Sock;
+  HoldErrors(Sock);
 
-  FRootSock.SetReuseAddress(FReuseAddress);
-  if FRootSock.Listen(APort, AIntf) then begin
-    FillAddressInfo(FRootSock.FPeerAddress, FRootSock.FSocketNet, LADDR_BR, aPort);
+  Sock.SetReuseAddress(FReuseAddress);
+  Result := Sock.Listen(APort, AIntf);
+  if Result then begin
+    Sock.OnError := @ErrorAction;
+    FillAddressInfo(Sock.FPeerAddress, Sock.FSocketNet, LADDR_BR, aPort);
   
-    FRootSock.FConnectionStatus := scConnected;
+    Sock.FConnectionStatus := scConnected;
     RegisterWithEventer;
-    Result := True;
-  end;
+  end else
+    DropSocket(Sock, FHeldError);
 end;
 
 function TLUdp.Bail(const msg: string): Boolean;
@@ -1243,27 +1491,34 @@ begin
 
   Disconnect(True);
 
-  if Assigned(FSession) then
-    FSession.ErrorEvent(nil, msg)
-  else
-    ErrorEvent(FRootSock, msg);
+  TellError(nil, msg);
 end;
 
-procedure TLUdp.SetAddress(const Address: string);
+// arti-studio: False when there is no such host. Then the address stays as it was.
+function TLUdp.SetAddress(const Address: string): Boolean;
 var
   n: Integer;
   s: string;
   p: Word;
+  Info: TLSocketAddress;
 begin
-  n := Pos(':', Address);
-  if n > 0 then begin
+  s := Address;
+  p := FRootSock.PeerPort;
+  // arti-studio: an IPv6 address has colons itself, and stands in brackets before a port
+  n := LastDelimiter(':', Address);
+  if (n > 1) and ((Pos(':', Address) = n) or (Address[n - 1] = ']')) then begin
     s := Copy(Address, 1, n-1);
     p := Word(StrToInt(Copy(Address, n+1, Length(Address))));
+  end;
+  if (s <> '') and (s[1] = '[') and (s[Length(s)] = ']') then
+    s := Copy(s, 2, Length(s) - 2);
 
-    FillAddressInfo(FRootSock.FPeerAddress, FRootSock.FSocketNet, s, p);
-  end else
-    FillAddressInfo(FRootSock.FPeerAddress, FRootSock.FSocketNet, Address,
-                                            FRootSock.PeerPort);
+  Info := FRootSock.FPeerAddress;
+  Result := FindAddressInfo(Info, FRootSock.FSocketNet, s, p);
+  if Result then
+    FRootSock.FPeerAddress := Info
+  else
+    FRootSock.LogError(HOST_NOT_FOUND + s, 0);
 end;
 
 procedure TLUdp.SetReuseAddress(const aValue: Boolean);
@@ -1274,12 +1529,19 @@ end;
 
 function TLUdp.InitSocket(aSocket: TLSocket): TLSocket;
 begin
-  Result := FRootSock;
-  if not Assigned(FRootSock) then begin
-    aSocket.SocketType := SOCK_DGRAM;
-    aSocket.Protocol := LPROTO_UDP;
-    Result := inherited InitSocket(aSocket); // call last, to make sure sessions get their turn in overriding
-  end;
+  aSocket.SocketType := SOCK_DGRAM;
+  aSocket.Protocol := LPROTO_UDP;
+  aSocket.FOnFree := @SocketGone;
+  Result := inherited InitSocket(aSocket); // call last, to make sure sessions get their turn in overriding
+end;
+
+// arti-studio: the eventer frees it after an error
+procedure TLUdp.SocketGone(aSocket: TLSocket);
+begin
+  if aSocket = FRootSock then
+    FRootSock := nil;
+  if aSocket = FIterator then
+    FIterator := nil;
 end;
 
 procedure TLUdp.ReceiveAction(aSocket: TLHandle);
@@ -1308,12 +1570,6 @@ end;
 
 procedure TLUdp.IterReset;
 begin
-end;
-
-procedure TLUdp.CallAction;
-begin
-  if Assigned(FEventer) then
-    FEventer.CallAction;
 end;
 
 function TLUdp.JoinMulticastGroup(const GroupIP: string; const Intf: string): Boolean;
@@ -1482,10 +1738,8 @@ end;
 function TLUdp.SendMessage(const msg: string; const Address: string): Integer;
 begin
   Result := 0;
-  if Assigned(FRootSock) then begin
-    SetAddress(Address);
-    Result := FRootSock.SendMessage(msg)
-  end;
+  if Assigned(FRootSock) and SetAddress(Address) then
+    Result := FRootSock.SendMessage(msg);
 end;
 
 function TLUdp.Send(const aData; const aSize: Integer; aSocket: TLSocket): Integer;
@@ -1499,10 +1753,8 @@ function TLUdp.Send(const aData; const aSize: Integer; const Address: string
   ): Integer;
 begin
   Result := 0;
-  if Assigned(FRootSock) then begin
-    SetAddress(Address);
+  if Assigned(FRootSock) and SetAddress(Address) then
     Result := FRootSock.Send(aData, aSize);
-  end;
 end;
 
 //******************************TLTcp**********************************
@@ -1517,57 +1769,135 @@ begin
 end;
 
 function TLTcp.Connect(const Address: string; const APort: Word; const AIntf: string): Boolean;
+var
+  Sock: TLSocket;
 begin
   Result := inherited Connect(Address, aPort, AIntf);
 
   if Assigned(FRootSock) then
     Disconnect(True);
 
-  FRootSock := InitSocket(SocketClass.Create);
-  Result := FRootSock.Connect(Address, aPort, AIntf);
+  Sock := InitSocket(SocketClass.Create);
+  FRootSock := Sock;
+  HoldErrors(Sock);
+  // arti-studio: the program does not wait for a name server
+  if (IsHostName(Address) or IsHostName(AIntf)) and StartLookup(Sock, Address, aPort, AIntf) then
+    Result := Sock.SetupSocket(aPort, Address)
+  else
+    Result := Sock.Connect(Address, aPort, AIntf);
 
   if Result then begin
+    Sock.OnError := @ErrorAction;
+    Sock.FConnectionStatus := scConnecting;
     Inc(FCount);
-    FIterator := FRootSock;
+    FIterator := Sock;
     RegisterWithEventer;
+    if Assigned(FLookup) then
+      FEventer.AddHandle(FLookup);
   end else begin
-    FreeAndNil(FRootSock);
-    FIterator := nil;
+    StopLookup;
+    DropSocket(Sock, FHeldError);
   end;
 end;
 
 function TLTcp.Listen(const APort: Word; const AIntf: string = LADDR_ANY): Boolean;
+var
+  Sock: TLSocket;
 begin
-  Result := false;
-  
   if Assigned(FRootSock) then
     Disconnect(True);
   
-  FRootSock := InitSocket(SocketClass.Create);
-  FRootSock.SetReuseAddress(FReuseAddress);
-  if FRootSock.Listen(APort, AIntf) then begin
-    FRootSock.SetState(ssServerSocket);
-    FRootSock.FConnectionStatus := scConnected;
-    FIterator := FRootSock;
+  Sock := InitSocket(SocketClass.Create);
+  FRootSock := Sock;
+  FAcceptFailed := False;
+  HoldErrors(Sock);
+  Sock.SetReuseAddress(FReuseAddress);
+  Result := Sock.Listen(APort, AIntf);
+  if Result then begin
+    Sock.OnError := @ErrorAction;
+    Sock.SetState(ssServerSocket);
+    Sock.FConnectionStatus := scConnected;
+    FIterator := Sock;
     Inc(FCount);
     RegisterWithEventer;
-    Result := true;
-  end;
+  end else
+    DropSocket(Sock, FHeldError);
 end;
 
 function TLTcp.Bail(const msg: string; aSocket: TLSocket): Boolean;
 begin
   Result  :=  False;
 
-  if Assigned(FSession) then
-    FSession.ErrorEvent(aSocket, msg)
-  else
-    ErrorEvent(aSocket, msg);
+  // arti-studio: the handler may connect again or free this object, so Disconnect comes first
+  if not Assigned(aSocket) then
+    Disconnect(True);
+
+  TellError(aSocket, msg);
 
   if Assigned(aSocket) then
-    aSocket.Disconnect(True)
-  else
-    Disconnect(True);
+    aSocket.Disconnect(True);
+end;
+
+// arti-studio: a thread looks up the name, and the socket connects in LookupAction. False when this
+// program cannot have threads. Then Connect waits.
+function TLTcp.StartLookup(aSocket: TLSocket; const Address: string; const APort: Word;
+  const AIntf: string): Boolean;
+begin
+  FLookup := NewLookup(aSocket.SocketNet, Address, APort, AIntf);
+  Result := Assigned(FLookup);
+  if Result then
+    FLookup.OnRead := @LookupAction;
+  aSocket.FAddressLater := Result;
+end;
+
+// arti-studio: nobody waits for the thread, which finds out that it is alone when it is done
+procedure TLTcp.StopLookup;
+var
+  Temp: TLHandle;
+begin
+  Temp := FLookup;
+  FLookup := nil;
+  if Assigned(Temp) then begin
+    Temp.OnRead := nil;
+    Temp.Free;
+  end;
+end;
+
+procedure TLTcp.LookupAction(aHandle: TLHandle);
+var
+  Sock: TLSocket;
+  Answer: TLLookupAnswer;
+  Local: psockaddr;
+begin
+  Answer := TLLookup(aHandle).Answer;
+  StopLookup;
+  Sock := FRootSock;
+  Sock.FAddressLater := False;
+
+  // arti-studio: the program has closed the socket itself
+  if Sock.FDispose then begin
+    Sock.Free;
+    Exit;
+  end;
+
+  if Answer.Missing <> '' then
+    FHeldError := HOST_NOT_FOUND + Answer.Missing
+  else begin
+    Sock.FAddress := Answer.Address;
+    Local := nil;
+    if Answer.HasLocal then
+      Local := @Answer.Local;
+    Sock.FConnectionStatus := scNone;
+    HoldErrors(Sock);
+    if Sock.ConnectFrom(Local) then begin
+      Sock.OnError := @ErrorAction;
+      FEventer.AddHandle(Sock);
+      Exit;
+    end;
+  end;
+
+  SocketDisconnect(Sock);
+  DropSocket(Sock, FHeldError);
 end;
 
 procedure TLTcp.SocketDisconnect(aSocket: TLSocket);
@@ -1582,6 +1912,9 @@ begin
       FIterator := nil;
   end;
 
+  if aSocket.FAddressLater then
+    StopLookup;
+
   if aSocket = FRootSock then
     FRootSock := aSocket.NextSock;
   if Assigned(aSocket.PrevSock) then
@@ -1590,6 +1923,21 @@ begin
     aSocket.NextSock.PrevSock := aSocket.PrevSock;
     
   Dec(FCount);
+
+  // arti-studio: now there is a descriptor for the next visitor
+  if FAcceptFailed and Assigned(FEventer) then
+    FEventer.EndPause;
+end;
+
+procedure TLTcp.FreeSocks(const Forced: Boolean);
+begin
+  // arti-studio: no eventer has the socket yet that would free it
+  if Assigned(FLookup) then begin
+    StopLookup;
+    inherited FreeSocks(True);
+  end else
+    inherited FreeSocks(Forced);
+  FCount := 0;
 end;
 
 function TLTcp.InitSocket(aSocket: TLSocket): TLSocket;
@@ -1605,7 +1953,7 @@ end;
 function TLTcp.IterNext: Boolean;
 begin
   Result := False;
-  if Assigned(FIterator.NextSock) then begin
+  if Assigned(FIterator) and Assigned(FIterator.NextSock) then begin
     FIterator := FIterator.NextSock;
     Result := True;
   end else IterReset;
@@ -1619,15 +1967,6 @@ end;
 procedure TLTcp.Disconnect(const Forced: Boolean = True);
 begin
   FreeSocks(Forced);
-  FRootSock := nil;
-  FCount := 0;
-  FIterator := nil;
-end;
-
-procedure TLTcp.CallAction;
-begin
-  if Assigned(FEventer) then
-    FEventer.CallAction;
 end;
 
 procedure TLTcp.ConnectAction(aSocket: TLHandle);
@@ -1653,10 +1992,12 @@ end;
 procedure TLTcp.AcceptAction(aSocket: TLHandle);
 var
   Tmp: TLSocket;
+  Error: Integer;
 begin
   Tmp := InitSocket(SocketClass.Create);
   
-  if Tmp.Accept(FRootSock.FHandle) then begin
+  if Tmp.TryAccept(FRootSock.FHandle, Error) then begin
+    FAcceptFailed := False;
     if Assigned(FRootSock.FNextSock) then begin
       Tmp.FNextSock := FRootSock.FNextSock;
       FRootSock.FNextSock.FPrevSock := Tmp;
@@ -1670,17 +2011,28 @@ begin
       FIterator := Tmp;  // assign it as iterator (don't assign later acceptees)
       
     Inc(FCount);
-    FEventer.AddHandle(Tmp);
-    
     Tmp.FConnectionStatus := scConnected;
     Tmp.IgnoreWrite := True;
+    FEventer.AddHandle(Tmp);
 
     if Assigned(FSession) then
       FSession.AcceptEvent(Tmp)
     else
       AcceptEvent(Tmp);
-  end else
+  end else begin
+    Tmp.FOnFree := nil;
+    if (Error <> 0) and not IsAcceptRetryError(Error) then begin
+      // arti-studio: most likely there are no descriptors left. The visitor still waits, so the
+      // eventer would call this again and again.
+      FEventer.PauseHandle(aSocket);
+      if not FAcceptFailed then begin
+        FAcceptFailed := True;
+        DropSocket(Tmp, 'Error on accept' + LStrError(Error));
+        Exit;
+      end;
+    end;
     Tmp.Free;
+  end;
 end;
 
 procedure TLTcp.ReceiveAction(aSocket: TLHandle);
@@ -1698,6 +2050,7 @@ begin
       // arti-studio: the handler may have freed this connection with all its sockets
       if Freeing then Exit;
       if not (FConnectionStatus = scConnected) then begin
+        FLost := False;
         DisconnectEvent(aSocket);
         aSocket.Free;
       end;
@@ -1874,35 +2227,42 @@ end;
 
 procedure TLSession.CallReceiveEvent(aHandle: TLHandle); inline;
 begin
-  TLSocket(aHandle).FConnection.ReceiveEvent(TLSocket(aHandle));
+  if Assigned(TLSocket(aHandle).FConnection) then // arti-studio: an event may have freed it
+    TLSocket(aHandle).FConnection.ReceiveEvent(TLSocket(aHandle));
 end;
 
 procedure TLSession.CallSendEvent(aHandle: TLHandle); inline;
 begin
-  TLSocket(aHandle).FConnection.CanSendEvent(TLSocket(aHandle));
+  if Assigned(TLSocket(aHandle).FConnection) then
+    TLSocket(aHandle).FConnection.CanSendEvent(TLSocket(aHandle));
 end;
 
 procedure TLSession.CallErrorEvent(aHandle: TLHandle; const msg: string);
   inline;
 begin
-  TLSocket(aHandle).FConnection.ErrorEvent(TLSocket(aHandle), msg);
+  if Assigned(TLSocket(aHandle).FConnection) then
+    TLSocket(aHandle).FConnection.ErrorEvent(TLSocket(aHandle), msg);
 end;
 
 procedure TLSession.CallConnectEvent(aHandle: TLHandle); inline;
 begin
-  TLSocket(aHandle).FConnection.ConnectEvent(TLSocket(aHandle));
+  if Assigned(TLSocket(aHandle).FConnection) then
+    TLSocket(aHandle).FConnection.ConnectEvent(TLSocket(aHandle));
 end;
 
 procedure TLSession.CallAcceptEvent(aHandle: TLHandle); inline;
 begin
-  TLSocket(aHandle).FConnection.AcceptEvent(TLSocket(aHandle));
+  if Assigned(TLSocket(aHandle).FConnection) then
+    TLSocket(aHandle).FConnection.AcceptEvent(TLSocket(aHandle));
 end;
 
 procedure TLSession.CallDisconnectEvent(aHandle: TLHandle); inline;
 begin
-  TLSocket(aHandle).FConnection.DisconnectEvent(TLSocket(aHandle));
+  if Assigned(TLSocket(aHandle).FConnection) then
+    TLSocket(aHandle).FConnection.DisconnectEvent(TLSocket(aHandle));
 end;
 
+finalization
+  LookupsEnd := True;
 
 end.
-
