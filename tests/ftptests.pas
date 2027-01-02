@@ -6,7 +6,7 @@ unit FtpTests;
 interface
 
 uses
-  SysUtils, Classes, Math, Testing, MailTools, lNet, lFTP, lTelnet;
+  SysUtils, Classes, Math, Sockets, Testing, MailTools, lNet, lFTP, lTelnet;
 
 type
   TWork = (woNothing, woSend, woReceive);
@@ -1155,6 +1155,101 @@ begin
   end;
 end;
 
+{ An answer to no command, as 421, while the last part of a file is on its way }
+procedure TestExtraAnswer;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.Early := True;
+  Server.After := '226 done' + CRLF + '200 and by the way' + CRLF;
+  Loader := NewLoader(Server);
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.Retrieve('two');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  Check(Loader.Got = FileOf('one') + FileOf('two'), 'both files, got ' + IntToStr(Length(Loader.Got)));
+  CheckEquals('con retr retr pwd ', Loader.Log, 'the events');
+  { Who closes the data connection himself can still go on. }
+  Server.NoCaller := True;
+  Server.After := '226 done' + CRLF;
+  Loader.Text := '';
+  Loader.Ftp.Retrieve('three');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Pos('226 done', Loader.Text) > 0) do;
+  Loader.Ftp.DataConnection.Disconnect(True);
+  Server.Say('200 and by the way' + CRLF);
+  while Going(Loader.Idle) do;
+  CheckEquals('con retr retr pwd retr pwd ', Loader.Log, 'the events');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ A data connection that is reset }
+type
+  TResetSocket = class(TLSocket)
+  public
+    procedure Reset;
+  end;
+
+procedure TResetSocket.Reset;
+var
+  Linger: packed record
+    {$IFDEF WINDOWS}On_, Seconds: Word;{$ELSE}On_, Seconds: Integer;{$ENDIF}
+  end;
+begin
+  Linger.On_ := 1;
+  Linger.Seconds := 0;
+  fpSetSockOpt(Handle, SOL_SOCKET, SO_LINGER, @Linger, SizeOf(Linger));
+  HardDisconnect(True);
+end;
+
+{ A part of a file is no file, whatever the server says about it and when. }
+procedure TestBrokenData;
+
+  procedure Once(AnswerFirst: Boolean);
+  var
+    Server: TFtpServer;
+    Loader: TLoader;
+  begin
+    Server := TFtpServer.Create;
+    Server.Data.Tcp.SocketClass := TResetSocket;
+    Server.NoCaller := True;
+    Server.After := '';
+    Loader := NewLoader(Server);
+    Loader.Ftp.Retrieve('one');
+    while Going(Assigned(Server.Data.Socket) and (Pos('150 here', Loader.Text) > 0)) do;
+    if AnswerFirst then
+      Server.Say('226 done' + CRLF);
+    while Going(not AnswerFirst or (Pos('226 done', Loader.Text) > 0)) do;
+    Server.Data.Socket.SendMessage('a part');
+    while Going(Loader.Got = 'a part') do;
+    TResetSocket(Server.Data.Socket).Reset;
+    Server.Data.Socket := nil;
+    while Going(Loader.Errors > 0) do;
+    Settle(3);
+    if not AnswerFirst then
+      Server.Say('226 done' + CRLF);
+    while Going(Loader.Idle) do;
+    CheckEquals('con no-retr ', Loader.Log, 'the events');
+    { The next one is whole. }
+    Server.NoCaller := False;
+    Server.After := '226 done' + CRLF;
+    Loader.Got := '';
+    Loader.Ftp.Retrieve('two');
+    while Going(Loader.Idle) do;
+    CheckEquals('con no-retr retr ', Loader.Log, 'the events');
+    Check(Loader.Got = FileOf('two'), 'the next file');
+    Loader.Free;
+    Server.Free;
+  end;
+
+begin
+  Once(True);
+  Once(False);
+end;
+
 { Telnet }
 
 type
@@ -1427,6 +1522,8 @@ begin
   RunOne('ftp: old connection', TestOldConnection);
   RunOne('ftp: old data connection', TestOldData);
   RunOne('ftp: connects in an error', TestConnectInError);
+  RunOne('ftp: one answer too many', TestExtraAnswer);
+  RunOne('ftp: broken data connection', TestBrokenData);
   RunOne('telnet: get', TestTelnetGet);
   RunOne('telnet: commands', TestTelnetCommands);
   RunOne('telnet: send', TestTelnetSend);

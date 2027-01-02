@@ -139,6 +139,7 @@ type
     FDropInput: Boolean;  // arti-studio: what comes after the line that is being looked at does not count
     FMultiCode: string;   // arti-studio: of an answer with several lines, as long as it lasts
     FDataFirst: Boolean;  // arti-studio: the server has sent a file or list, but not all of it has been read
+    FDataFailed: Boolean; // arti-studio: an error has ended the data connection of this transfer
     FDataComes: Boolean;  // arti-studio: the server has said that it opens the data connection
     FAlone: Boolean;      // arti-studio: nothing goes out behind the last command before its answer, see CanContinue
     FGone: PBoolean;      // arti-studio: set when this is freed in an event
@@ -492,6 +493,7 @@ end;
 procedure TLFTPClient.OnEr(const msg: string; aSocket: TLSocket);
 begin
   if Assigned(aSocket) and (aSocket = FData.Iterator) then begin
+    FDataFailed := True;
     StopSending;
     if FDataFirst then begin
       FDataFirst := False;
@@ -859,10 +861,10 @@ procedure TLFTPClient.EvaluateAnswer(const Ans: string);
   // arti-studio: the end of a file or list that the server has sent
   procedure Received;
   begin
-    if DataWaits then
+    if DataWaits and not FDataFailed then
       FDataFirst := True // OnDs goes on
     else
-      Eventize(FStatus.First.Status, True);
+      Eventize(FStatus.First.Status, not FDataFailed); // arti-studio: a part of the file has never come
   end;
   
   function ValidResponse(const Answer: string): Boolean; inline;
@@ -902,10 +904,14 @@ begin
   if not IsLast then
     Exit;
 
-  if FDataFirst and ValidResponse(Ans) then begin // arti-studio: this one is for the next command
-    FDataFirst := False;
-    if not Eventize(FStatus.First.Status, True) then
-      Exit;
+  // arti-studio: nothing goes out behind a transfer, so this answers no command. It only ends the transfer when the
+  // program has closed the data connection itself, as there is no OnDs then.
+  if FDataFirst then begin
+    if ValidResponse(Ans) and not DataWaits then begin
+      FDataFirst := False;
+      Eventize(FStatus.First.Status, True);
+    end;
+    Exit;
   end;
 
   if ValidResponse(Ans) then
@@ -1219,6 +1225,7 @@ begin
     // arti-studio: the one of the last transfer may still be there, and its end would be taken for the one of this
     FData.Disconnect(True);
     FDataComes := False;
+    FDataFailed := False;
     if Gone or FDropInput then
       Exit;
 
