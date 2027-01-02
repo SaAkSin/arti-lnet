@@ -125,11 +125,9 @@ begin
   Result := GetThreadManager(Manager) and Assigned(Manager.InitManager);
 end;
 
-var
-  LookupsReady: Boolean = False;
-
 // netdb divides the list of domains in resolv.conf when it looks up the first name, which several
-// threads must not do at once. Without a server, this asks nobody.
+// threads must not do at once. So this is done before there are threads. Without a server, it asks
+// nobody.
 procedure PrepareLookups;
 {$ifndef ANDROID}
 var
@@ -137,9 +135,6 @@ var
   Entry: THostEntry;
 {$endif}
 begin
-  if LookupsReady then
-    Exit;
-  LookupsReady := True;
   {$ifndef ANDROID}
   if DefaultDomainList <> '' then begin
     Servers := DNSServers;
@@ -162,7 +157,6 @@ begin
   {$ifdef UNIX}
   if not HasThreads then
     Exit;
-  PrepareLookups;
   {$endif}
 
   New(Data);

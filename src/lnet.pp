@@ -2316,6 +2316,11 @@ begin
     TLSocket(aHandle).FConnection.DisconnectEvent(TLSocket(aHandle));
 end;
 
+{$ifdef UNIX}
+initialization
+  PrepareLookups;
+{$endif}
+
 finalization
   LookupsEnd := True;
 
