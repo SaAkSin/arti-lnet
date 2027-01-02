@@ -14,7 +14,7 @@ uses
   {$ifdef WITH_VCL}
   Vcl.Forms, {$ifndef WINDOWS}Vcl.Backend.Headless, {$endif}lNetVcl,
   {$endif}
-  Testing, SocketPairs, lCommon, lEvents, lNet;
+  Testing, SocketPairs, lCommon, lEvents, lNet, lThreadEvents;
 
 type
   TWhat = (evNone, evConnect, evAccept, evReceive, evCanSend, evDisconnect, evError);
@@ -1757,6 +1757,224 @@ begin
   Check(Freed, 'others can free handles');
 end;
 
+{ ---- TLThreadedEventer ---- }
+
+type
+  { Hears what happens in the threads }
+  TListener = class
+  public
+    Reads, Errors, Bytes, Gone: LongInt;
+    Error: string;
+    Bad: TLHandle;
+    Tcp: TLTcp;
+    procedure Read(Handle: TLHandle);
+    procedure ErrorCame(const Msg: string; Sender: TLEventer);
+    procedure Receive(Socket: TLSocket);
+    procedure Disconnect(Socket: TLSocket);
+    procedure Wait(var Counter: LongInt; Value: Integer);
+  end;
+
+procedure TListener.Read(Handle: TLHandle);
+var
+  Sign: Byte;
+begin
+  if fpRecv(Handle.Handle, @Sign, 1, 0) <> 1 then Exit;
+  InterlockedIncrement(Reads);
+  if Handle = Bad then
+    raise Exception.Create('wanted');
+end;
+
+procedure TListener.ErrorCame(const Msg: string; Sender: TLEventer);
+begin
+  Error := Msg;
+  InterlockedIncrement(Errors);
+end;
+
+{ A program may read until there is nothing left. }
+procedure TListener.Receive(Socket: TLSocket);
+var
+  Buffer: array[0..9] of Byte;
+  Count: Integer;
+begin
+  repeat
+    Count := Socket.Get(Buffer, SizeOf(Buffer));
+    if Count > 0 then
+      InterlockedExchangeAdd(Bytes, Count);
+  until Count <= 0;
+end;
+
+{ The last one takes the connection with it, and so the eventer and the thread. }
+procedure TListener.Disconnect(Socket: TLSocket);
+begin
+  if Gone = 1 then
+    FreeAndNil(Tcp);
+  InterlockedIncrement(Gone);
+end;
+
+procedure TListener.Wait(var Counter: LongInt; Value: Integer);
+var
+  Start: QWord;
+begin
+  Start := GetTickCount64;
+  while (InterlockedExchangeAdd(Counter, 0) < Value) and (GetTickCount64 - Start < 5000) do
+    Sleep(1);
+end;
+
+procedure TestNoHandles;
+var
+  Threaded: TLThreadedEventer;
+begin
+  Threaded := TLThreadedEventer.Create(3);
+  CheckEquals(0, Threaded.Count, 'no handles');
+  Threaded.DeleteRef;
+end;
+
+{ Handles come while the threads work, and one raises an exception. }
+procedure TestHandles;
+const
+  Count = 60;
+var
+  Threaded: TLThreadedEventer;
+  Listener: TListener;
+  Handle: TLHandle;
+  Ends: array[0..Count - 1, 0..1] of THandle;
+  I, Round: Integer;
+  Sign: Byte;
+begin
+  if not Threads then Exit;
+  Listener := TListener.Create;
+  Threaded := TLThreadedEventer.Create(3);
+  Threaded.OnError := Listener.ErrorCame;
+  Sign := 1;
+  for I := 0 to Count - 1 do
+  begin
+    MakeSocketPair(Ends[I, 0], Ends[I, 1]);
+    Handle := TLHandle.Create;
+    Handle.Handle := Ends[I, 0];
+    Handle.OnRead := Listener.Read;
+    Handle.IgnoreWrite := True;
+    if I = 10 then
+      Listener.Bad := Handle;
+    Check(Threaded.AddHandle(Handle), 'is added');
+    Check(not Threaded.AddHandle(Handle), 'but not twice');
+    fpSend(Ends[I, 1], @Sign, 1, 0);
+    { One that goes at once }
+    Handle := TLHandle.Create;
+    Handle.Handle := THandle(INVALID_SOCKET);
+    Handle.Free;
+  end;
+  CheckEquals(Count, Threaded.Count, 'the number of handles');
+  Listener.Wait(Listener.Reads, Count);
+  for I := 0 to 2 do
+    CheckEquals(Count div 3, Threaded.WorkThreads[I].Eventer.Count, 'the handles of each thread');
+  for Round := 2 to 3 do
+  begin
+    for I := 0 to Count - 1 do
+      fpSend(Ends[I, 1], @Sign, 1, 0);
+    Listener.Wait(Listener.Reads, Round * Count);
+    CheckEquals(Round * Count, Listener.Reads, 'all threads go on');
+  end;
+  Listener.Wait(Listener.Errors, 3);
+  CheckEquals(3, Listener.Errors, 'the exceptions come to OnError');
+  CheckEquals('wanted', Listener.Error, 'the text');
+  Threaded.DeleteRef;
+  Listener.Free;
+  for I := 0 to Count - 1 do
+  begin
+    FreeSocket(Ends[I, 0]);
+    FreeSocket(Ends[I, 1]);
+  end;
+end;
+
+{ One that is closed or freed before its thread has seen it }
+procedure TestEarlyEnd;
+var
+  Threaded: TLThreadedEventer;
+  Listener: TListener;
+  Handle: TLHandle;
+  Ends: array[0..1] of THandle;
+  I: Integer;
+begin
+  if not Threads then Exit;
+  Listener := TListener.Create;
+  Threaded := TLThreadedEventer.Create(2);
+  Threaded.OnError := Listener.ErrorCame;
+  for I := 1 to 40 do
+  begin
+    MakeSocketPair(Ends[0], Ends[1]);
+    Handle := TLHandle.Create;
+    Handle.Handle := Ends[0];
+    Handle.IgnoreWrite := True;
+    Handle.Dispose := I mod 2 = 0;
+    Threaded.AddHandle(Handle);
+    FreeSocket(Ends[1]);
+    if I mod 2 = 0 then
+      FreeSocket(Ends[0]);
+    if I mod 4 = 1 then
+      Sleep(1);
+  end;
+  Threaded.DeleteRef;
+  CheckEquals(0, Listener.Errors, 'without an error: ' + Listener.Error);
+  Listener.Free;
+end;
+
+{$ifdef LINUX}
+{ What the eventer of a thread cannot add. epoll tells so at once. }
+procedure TestThreadError;
+var
+  Threaded: TLThreadedEventer;
+  Listener: TListener;
+  Handle: TLHandle;
+begin
+  if not Threads or (BestEventerClass = TLSelectEventer) then Exit;
+  Listener := TListener.Create;
+  Threaded := TLThreadedEventer.Create(1);
+  Threaded.OnError := Listener.ErrorCame;
+  Handle := TLHandle.Create;
+  Handle.Handle := THandle(INVALID_SOCKET);
+  Threaded.AddHandle(Handle);
+  Listener.Wait(Listener.Errors, 1);
+  Check(Listener.Errors > 0, 'the error comes');
+  Threaded.DeleteRef;
+  Listener.Free;
+end;
+{$endif}
+
+{ A server in one thread, that ends in one of its events }
+procedure TestThreadServer;
+var
+  Listener: TListener;
+  Threaded: TLThreadedEventer;
+  Raw: array[0..1] of THandle;
+  Port: Word;
+  I: Integer;
+begin
+  if not Threads then Exit;
+  Listener := TListener.Create;
+  Threaded := TLThreadedEventer.Create;
+  Listener.Tcp := TLTcp.Create(nil);
+  Listener.Tcp.Eventer := Threaded;
+  Threaded.DeleteRef;
+  Listener.Tcp.OnReceive := Listener.Receive;
+  Listener.Tcp.OnDisconnect := Listener.Disconnect;
+  Check(Listener.Tcp.Listen(0, '127.0.0.1'), 'listens');
+  Port := PortOf(Listener.Tcp.Iterator.Handle);
+  for I := 0 to 1 do
+  begin
+    Raw[I] := RawClient(Port);
+    fpSend(Raw[I], PChar('0123456789abc'), 13, 0);
+    Listener.Wait(Listener.Bytes, 13 * (I + 1));
+    CheckEquals(13 * (I + 1), Listener.Bytes, 'what came');
+  end;
+  FreeSocket(Raw[0]);
+  FreeSocket(Raw[1]);
+  Listener.Wait(Listener.Gone, 2);
+  CheckEquals(2, Listener.Gone, 'both have gone');
+  Check(Listener.Tcp = nil, 'and the server');
+  Sleep(20); // the thread ends
+  Listener.Free;
+end;
+
 {$ifdef UNIX}
 { A program that SpawnFCGIProcess has started has the socket as its standard input. }
 procedure ActAsChild;
@@ -1864,6 +2082,13 @@ begin
   RunAll('unplug', TestUnplug);
   RunOne('empty', TestEmpty);
   RunOne('lock', TestLock);
+  RunOne('threads, no handles', TestNoHandles);
+  RunOne('threads, handles', TestHandles);
+  RunOne('threads, early end', TestEarlyEnd);
+  {$ifdef LINUX}
+  RunOne('threads, error', TestThreadError);
+  {$endif}
+  RunOne('threads, server', TestThreadServer);
   Kind := BestEventerClass;
   RunOne('inherited', TestInherited);
   {$ifdef UNIX}

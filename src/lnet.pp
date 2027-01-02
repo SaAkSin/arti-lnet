@@ -1937,8 +1937,8 @@ begin
   Dec(FCount);
 
   // arti-studio: now there is a descriptor for the next visitor
-  if FAcceptFailed and Assigned(FEventer) then
-    FEventer.EndPause;
+  if FAcceptFailed and Assigned(FRootSock) and Assigned(FRootSock.Eventer) then
+    FRootSock.Eventer.EndPause;
 end;
 
 procedure TLTcp.FreeSocks(const Forced: Boolean);
@@ -2035,8 +2035,9 @@ begin
     Tmp.FOnFree := nil;
     if (Error <> 0) and not IsAcceptRetryError(Error) then begin
       // arti-studio: most likely there are no descriptors left. The visitor still waits, so the
-      // eventer would call this again and again.
-      FEventer.PauseHandle(aSocket);
+      // eventer would call this again and again. It is not FEventer when that has threads.
+      if Assigned(aSocket.Eventer) then
+        aSocket.Eventer.PauseHandle(aSocket);
       if not FAcceptFailed then begin
         FAcceptFailed := True;
         DropSocket(Tmp, 'Error on accept' + LStrError(Error));
