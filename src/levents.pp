@@ -72,6 +72,8 @@ type
     FInternalData: Pointer;
     FUnplug: Boolean;        // arti-studio: waits to leave the eventer, and is not freed
     FPaused: Boolean;        // arti-studio: EndPause sets IgnoreRead to False again
+    FClosedPrev: TLHandle;   // arti-studio: see TLEventer.HandleDispose
+    FClosedNext: TLHandle;
     
     procedure SetIgnoreError(const aValue: Boolean);
     procedure SetIgnoreWrite(const aValue: Boolean);
@@ -153,7 +155,8 @@ type
     FFreeRoot: TLHandle; // the root of "free" list if any
     FFreeIter: TLHandle; // the last of "free" list if any
     FInLoop: Boolean;
-    FUnclean: Boolean;   // arti-studio: there are handles with Dispose
+    FClosedRoot: TLHandle; // arti-studio: the handles with Dispose
+    FClosedLast: TLHandle;
     FPausedUntil: QWord; // arti-studio: 0 when no handle is paused
     function GetCount: Integer; virtual;
     function GetTimeout: Integer; virtual;
@@ -167,6 +170,8 @@ type
     procedure HandleIgnoreError(aHandle: TLHandle); virtual;
     procedure HandleIgnoreWrite(aHandle: TLHandle); virtual;
     procedure HandleIgnoreRead(aHandle: TLHandle); virtual;
+    procedure HandleDispose(aHandle: TLHandle); virtual;
+    procedure LeaveClosed(aHandle: TLHandle);
     function GetInternalData(aHandle: TLHandle): Pointer;
     procedure SetInternalData(aHandle: TLHandle; const aData: Pointer);
     procedure SetHandleEventer(aHandle: TLHandle);
@@ -262,7 +267,7 @@ procedure TLHandle.SetDispose(const aValue: Boolean);
 begin
   FDispose := aValue;
   if aValue and Assigned(FEventer) then
-    FEventer.FUnclean := True;
+    FEventer.HandleDispose(Self);
 end;
 
 function TLHandle.Gone: Boolean; inline;
@@ -401,8 +406,7 @@ begin
     Exit;
   AddRef; // arti-studio: the last connection may go away in here, and then the eventer goes at the end
   try
-    if FUnclean then
-      TellEnds;
+    TellEnds;
     FreeList;
   finally
     DeleteRef;
@@ -433,27 +437,22 @@ end;
 function TLEventer.TellEnds: Boolean;
 var
   Temp: TLHandle;
-  Done: Boolean;
 begin
   Result := False;
-  Done := False;
-  FUnclean := False;
   FInLoop := True;
   try
-    Temp := FRoot;
-    while Assigned(Temp) do begin
+    while Assigned(FClosedRoot) do begin
+      Temp := FClosedRoot;
       if Temp.FDispose then begin
+        // after an exception, it is still in the list, and the next call frees it
         if Temp.TellEnd then
           Result := True;
         AddForFree(Temp);
       end;
-      Temp := Temp.FNext;
+      LeaveClosed(Temp);
     end;
-    Done := True;
   finally
     FInLoop := False;
-    if not Done then
-      FUnclean := True;
   end;
 end;
 
@@ -464,7 +463,7 @@ begin
     Exit;
   if (FPausedUntil > 0) and (GetTickCount64 >= FPausedUntil) then
     EndPause;
-  if FUnclean then begin
+  if Assigned(FClosedRoot) then begin
     AddRef;
     try
       Result := TellEnds;
@@ -529,6 +528,35 @@ begin
 
 end;
 
+// arti-studio: TellEnds would have to search all handles for those that are closed
+procedure TLEventer.HandleDispose(aHandle: TLHandle);
+begin
+  if Assigned(aHandle.FClosedPrev) or (aHandle = FClosedRoot) then
+    Exit;
+  aHandle.FClosedPrev := FClosedLast;
+  if Assigned(FClosedLast) then
+    FClosedLast.FClosedNext := aHandle
+  else
+    FClosedRoot := aHandle;
+  FClosedLast := aHandle;
+end;
+
+procedure TLEventer.LeaveClosed(aHandle: TLHandle);
+begin
+  if not Assigned(aHandle.FClosedPrev) and (aHandle <> FClosedRoot) then
+    Exit;
+  if Assigned(aHandle.FClosedPrev) then
+    aHandle.FClosedPrev.FClosedNext := aHandle.FClosedNext
+  else
+    FClosedRoot := aHandle.FClosedNext;
+  if Assigned(aHandle.FClosedNext) then
+    aHandle.FClosedNext.FClosedPrev := aHandle.FClosedPrev
+  else
+    FClosedLast := aHandle.FClosedPrev;
+  aHandle.FClosedPrev := nil;
+  aHandle.FClosedNext := nil;
+end;
+
 function TLEventer.GetInternalData(aHandle: TLHandle): Pointer;
 begin
   Result := aHandle.FInternalData;
@@ -554,6 +582,7 @@ begin
       Exit;
     end;
 
+    LeaveClosed(aHandle);
     aHandle.FEventer := nil; // avoid recursive AV
     if Assigned(aHandle.FPrev) then begin
       aHandle.FPrev.FNext := aHandle.FNext;
@@ -598,7 +627,7 @@ begin
     end;
     aHandle.FEventer := Self;
     if aHandle.FDispose then
-      FUnclean := True;
+      HandleDispose(aHandle);
     Inc(FCount);
     Result := True;
   end;

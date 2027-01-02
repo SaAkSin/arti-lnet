@@ -282,7 +282,7 @@ begin
       TellException(Self);
     end;
     { Those that were closed meanwhile }
-    if FUnclean and not FInLoop and not FPosted and (Self = SharedEventer) then
+    if (FClosedRoot <> nil) and not FInLoop and not FPosted and (Self = SharedEventer) then
     begin
       FPosted := True;
       Backend.Post(FreeLater);

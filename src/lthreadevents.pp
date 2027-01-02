@@ -50,6 +50,7 @@ type
     procedure SetTimeout(const aValue: Integer); override;
     procedure SetThreadCount(const aValue: Integer);
     procedure SetWait(aThread: TLWorkThread);
+    procedure HandleDispose(aHandle: TLHandle); override;
     procedure InternalUnplugHandle(aHandle: TLHandle); override;
     procedure TakeHandles(aThread: TLWorkThread);
    public
@@ -234,6 +235,12 @@ begin
 
   inherited Destroy;
   FLock.Free;
+end;
+
+// arti-studio: TakeHandles looks at Dispose, and the list of closed handles knows no lock
+procedure TLThreadedEventer.HandleDispose(aHandle: TLHandle);
+begin
+
 end;
 
 // arti-studio: one that no thread has taken over yet
