@@ -42,6 +42,7 @@ type
     FThreadsCreated: Boolean;
     FTimeout: Integer;
     FLock: TCriticalSection; // arti-studio: for the lists of new handles
+    FThreadsEnded: Boolean;
     procedure CreateWorkThreads(aEventerClass: TLEventerClass);
     
     function GetWorkThread(const i: Integer): TLWorkThread;
@@ -53,6 +54,7 @@ type
     procedure HandleDispose(aHandle: TLHandle); override;
     procedure InternalUnplugHandle(aHandle: TLHandle); override;
     procedure TakeHandles(aThread: TLWorkThread);
+    procedure EndThreads;
    public
     constructor Create(const aThreadCount: Integer);
     constructor Create; override;
@@ -61,6 +63,7 @@ type
       base on TLConnection's eventer, which means this eventer }
     function AddHandle(aHandle: TLHandle): Boolean; override;
     function CallAction: Boolean; override;
+    procedure StopThreads; override;
    public
     property WorkThreads[i: Integer]: TLWorkThread read GetWorkThread;
     property ThreadCount: Integer read FThreadCount write SetThreadCount;
@@ -212,16 +215,10 @@ var
   i: Integer;
 begin
   if FThreadsCreated then begin
-    for i := 0 to FThreadCount - 1 do // tell them all to quit at once, so we wait max DEF_TIMEOUT ms
-      if FWorkThread[i].Working then
-        FWorkThread[i].Quit := True;
-
-    for i := 0 to FThreadCount - 1 do begin
-      if FWorkThread[i].ThreadID <> GetCurrentThreadId then
-        FWorkThread[i].WaitFor;
+    EndThreads;
+    for i := 0 to FThreadCount - 1 do
       while FWorkThread[i].FNew.Count > 0 do
         TLHandle(FWorkThread[i].FNew[0]).Free;
-    end;
 
     for i := 0 to FThreadCount - 1 do begin
       FWorkThread[i].FOwner := nil;
@@ -235,6 +232,29 @@ begin
 
   inherited Destroy;
   FLock.Free;
+end;
+
+// arti-studio: waits for them, apart from the one that calls this in an event. That one ends after the event.
+procedure TLThreadedEventer.EndThreads;
+var
+  i: Integer;
+begin
+  if FThreadsEnded then // nobody can wait twice for a thread
+    Exit;
+  FThreadsEnded := True;
+  for i := 0 to High(FWorkThread) do // tell them all to quit at once, so we wait max DEF_TIMEOUT ms
+    if FWorkThread[i].Working then
+      FWorkThread[i].Quit := True;
+  for i := 0 to High(FWorkThread) do
+    if FWorkThread[i].ThreadID <> GetCurrentThreadId then
+      FWorkThread[i].WaitFor;
+end;
+
+// arti-studio: a connection that goes away calls this, as the threads work with its sockets
+procedure TLThreadedEventer.StopThreads;
+begin
+  if FReferences <= 1 then
+    EndThreads;
 end;
 
 // arti-studio: TakeHandles looks at Dispose, and the list of closed handles knows no lock

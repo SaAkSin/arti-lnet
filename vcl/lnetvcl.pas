@@ -365,8 +365,9 @@ begin
         FD_SET(Item.Handle, Reads);
       if not Item.IgnoreWrite then
         FD_SET(Item.Handle, Writes);
-      { A connection that was refused }
-      FD_SET(Item.Handle, Errors);
+      { A connection that was refused. Urgent data would be there as well, again and again, as nobody takes it. }
+      if Item.Connects then
+        FD_SET(Item.Handle, Errors);
       Time.tv_sec := 0;
       Time.tv_usec := 0;
       if select(0, @Reads, @Writes, @Errors, @Time) <= 0 then Continue;

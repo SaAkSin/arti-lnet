@@ -27,7 +27,7 @@ type
     { In this event }
     What: TWhat;
     Victim: TLConnection;
-    FreeSocket, Fail, Close, Soft, Again: Boolean;
+    FreeSocket, Fail, Close, Pause, Soft, Force, Again: Boolean;
     Port: Word;
     Host: string;
     procedure Act(Event: TWhat; Socket: TLSocket);
@@ -91,6 +91,12 @@ type
     destructor Destroy; override;
   end;
 
+  { Takes its time to go away }
+  TSlowHandle = class(TLHandle)
+  public
+    destructor Destroy; override;
+  end;
+
   TPollItem = record
     {$ifdef UNIX}
     fd: cint;
@@ -118,6 +124,7 @@ var
   Talker: TLUdp;
   Only: string;
   Threads: Boolean;
+  Going, MayGo: LongInt; // for TSlowHandle
 
 {$ifdef WINDOWS}
 function WSAPoll(Items: Pointer; Count: DWord; Timeout: LongInt): LongInt; stdcall;
@@ -251,6 +258,14 @@ begin
   raise Exception.Create('bad handle');
 end;
 
+destructor TSlowHandle.Destroy;
+begin
+  InterlockedExchange(Going, 1);
+  while InterlockedExchangeAdd(MayGo, 0) = 0 do
+    Sleep(1);
+  inherited Destroy;
+end;
+
 { TEvents }
 
 procedure TEvents.Act(Event: TWhat; Socket: TLSocket);
@@ -304,9 +319,15 @@ var
 begin
   Inc(Received);
   if Socket.GetMessage(Part) > 0 then
+  begin
     Text := Text + Part;
+    if Pause then
+      Socket.IgnoreRead := True;
+  end;
   if Soft then
     Socket.Disconnect(False);
+  if Force then
+    Server.Disconnect(True);
   Act(evReceive, Socket);
 end;
 
@@ -1029,6 +1050,262 @@ begin
   FreeSocket(Raw);
   Settle;
   CheckEquals(1, Events.Gone, 'nobody hears of it anymore');
+end;
+
+{ One that is paused hears that the other end has gone as well. }
+procedure TestSoftPaused;
+var
+  Raw: THandle;
+begin
+  { In OnReceive, as a server that wants no more than one request }
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  Events.Pause := True;
+  Events.Soft := True;
+  fpSend(Raw, PChar('abc'), 3, 0);
+  WaitFor(Events.Received, 1);
+  Settle(20);
+  CheckEquals(0, Events.Gone, 'the other end is still there');
+  FreeSocket(Raw);
+  WaitFor(Events.Gone, 1, 1000);
+  Step;
+  CheckEquals(1, Events.Gone, 'it has gone');
+  CheckEquals(1, Eventer.Count, 'only the server is left');
+  { Outside of an event, with something that nobody has read }
+  Raw := RawClient(PortOf(Server.Socks[0].Handle));
+  WaitFor(Events.Accepted, 2);
+  Events.Pause := False;
+  Events.Soft := False;
+  Events.Text := '';
+  Server.Socks[1].IgnoreRead := True;
+  fpSend(Raw, PChar('def'), 3, 0);
+  Settle(20);
+  CheckEquals('', Events.Text, 'it is paused');
+  Server.Disconnect(False);
+  FreeSocket(Raw);
+  WaitFor(Events.Gone, 2, 1000);
+  Step;
+  CheckEquals('def', Events.Text, 'what was still there');
+  CheckEquals(2, Events.Gone, 'this one has gone as well');
+  CheckEquals(0, Eventer.Count, 'nothing is left');
+  CheckEquals(0, Events.Errors, 'no errors: ' + Events.Error);
+end;
+
+{ Disconnect(True) is also for those that still wait after Disconnect(False). }
+procedure TestSoftForced;
+var
+  Raw: THandle;
+begin
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  Server.Disconnect(False);
+  Step;
+  CheckEquals(1, Eventer.Count, 'one waits');
+  Server.Disconnect(True);
+  Step;
+  CheckEquals(0, Eventer.Count, 'none waits');
+  fpSend(Raw, PChar('abc'), 3, 0);
+  Settle;
+  CheckEquals(0, Events.Received + Events.Gone + Events.Errors, 'no events');
+  FreeSocket(Raw);
+  FreeAndNil(Server);
+  { In an event of the one that waits }
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 2);
+  Server.Disconnect(False);
+  Events.Force := True;
+  fpSend(Raw, PChar('abc'), 3, 0);
+  WaitFor(Events.Received, 1);
+  Step;
+  CheckEquals(0, Eventer.Count, 'none waits after the event');
+  Settle(20);
+  CheckEquals(1, Events.Received, 'one event');
+  CheckEquals(0, Events.Gone + Events.Errors, 'no others');
+  FreeSocket(Raw);
+end;
+
+{ They go on when the program connects again, or sends something without a connection. }
+procedure TestSoftAgain;
+var
+  Listener: THandle;
+  Ends: array[0..2] of THandle;
+  Address: TLSocketAddress;
+  I: Integer;
+begin
+  Listener := fpSocket(AF_INET, SOCK_STREAM, 0);
+  FillChar(Address, SizeOf(Address), 0);
+  FillAddressInfo(Address, AF_INET, '127.0.0.1', 0);
+  fpBind(Listener, @Address, SizeOf(Address.IPv4));
+  fpListen(Listener, 5);
+  Client := TLTcp.Create(nil);
+  Others.Use(Client);
+  for I := 0 to 2 do
+  begin
+    { The second time there is no connection, and the third time there is one. }
+    Client.Connect('127.0.0.1', PortOf(Listener));
+    WaitFor(Others.Connected, I + 1);
+    Ends[I] := fpAccept(Listener, nil, nil);
+    if I = 0 then
+      Client.Disconnect(False);
+  end;
+  Step;
+  CheckEquals(2, Eventer.Count, 'the first one still waits');
+  Client.Disconnect(False);
+  CheckEquals(0, Client.SendMessage('abc'), 'there is no connection');
+  CheckEquals(1, Others.Errors, 'which is an error');
+  Step;
+  CheckEquals(2, Eventer.Count, 'two wait');
+  for I := 0 to 2 do
+    FreeSocket(Ends[I]);
+  WaitFor(Others.Gone, 2, 1000);
+  Step;
+  CheckEquals(2, Others.Gone, 'both have gone');
+  CheckEquals(0, Eventer.Count, 'nobody waits anymore');
+  FreeSocket(Listener);
+end;
+
+{ The connection has another eventer by the time that it goes away. }
+procedure TestSoftMoved;
+var
+  Raw: THandle;
+  Moved: TLTcp;
+  Second: TLEventer;
+begin
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  Server.Disconnect(False);
+  Second := TLSelectEventer.Create;
+  Server.Eventer := Second;
+  Second.DeleteRef;
+  Moved := Server;
+  Server := nil; // now Step is for the first eventer
+  fpSend(Raw, PChar('abc'), 3, 0);
+  WaitFor(Events.Received, 1);
+  CheckEquals('abc', Events.Text, 'the first one still tells what comes');
+  Moved.Free;
+  CheckEquals(0, Eventer.Count, 'the first one has nothing left');
+  FreeSocket(Raw);
+  Settle;
+  CheckEquals(0, Events.Gone + Events.Errors, 'nobody hears of it anymore');
+end;
+
+{ ---- Waiting ---- }
+
+{$ifdef WINDOWS}
+{ How long this program has worked, in ms }
+function WorkTime: Int64;
+var
+  Start, Stop, Kernel, User: TFileTime;
+begin
+  GetProcessTimes(GetCurrentProcess, Start, Stop, Kernel, User);
+  Result := (Int64(Kernel) + Int64(User)) div 10000;
+end;
+{$endif}
+
+{ The eventer waits when there is nothing to do. }
+procedure CheckQuiet(Connection: TLConnection; const What: string);
+var
+  Start: QWord;
+  Count: Integer;
+  {$if defined(WITH_VCL) and defined(WINDOWS)}
+  Work: Int64;
+  None: THandle;
+  {$endif}
+begin
+  Settle(50);
+  Start := GetTickCount64;
+  {$ifdef WITH_VCL}
+  if Kind = TLVclEventer then
+  begin
+    {$ifdef WINDOWS}
+    { A timer looks for what has happened, and looks again for 10 of 15 ms while there is something. }
+    Work := WorkTime;
+    repeat
+      MsgWaitForMultipleObjects(0, None, False, 20, QS_ALLINPUT);
+      Application.ProcessMessages;
+    until GetTickCount64 - Start >= 400;
+    Work := WorkTime - Work;
+    Check(Work < 60, Format('%s: it has worked for %d of 400 ms', [What, Work]));
+    {$endif}
+    Exit;
+  end;
+  {$endif}
+  Count := 0;
+  repeat
+    Connection.Timeout := 20;
+    Connection.CallAction;
+    Inc(Count);
+  until GetTickCount64 - Start >= 100;
+  Check(Count < 20, Format('%s: %d turns in 100 ms', [What, Count]));
+end;
+
+{ Urgent data stays where it is. Nobody would take it. }
+procedure TestUrgent;
+const
+  Size = 1024 * 1024;
+var
+  Raw: THandle;
+  Text: string;
+  I: Integer;
+begin
+  {$ifdef WINDOWS}
+  if Kind = TOtherEventer then Exit; // it asks for urgent data itself
+  {$endif}
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  fpSend(Raw, PChar('ab'), 2, 0);
+  fpSend(Raw, PChar('u'), 1, MSG_OOB);
+  WaitFor(Events.Received, 1);
+  CheckEquals('ab', Events.Text, 'the text without it');
+  CheckQuiet(Server, 'nothing to do');
+  { While there is no space to send }
+  SetLength(Text, Size);
+  FillChar(Text[1], Size, 'a');
+  I := 0;
+  while (Server.Socks[1].Send(Text[1], Size) > 0) and (I < 100) do
+    Inc(I);
+  CheckQuiet(Server, 'no space');
+  Server.Disconnect(False);
+  CheckQuiet(Server, 'after Disconnect(False)');
+  CheckEquals(0, Events.Errors, 'no errors: ' + Events.Error);
+  FreeSocket(Raw);
+end;
+
+{ The only connection of an eventer is paused, so there is nothing to ask the system for. }
+procedure TestPaused;
+var
+  Own: TLEventer;
+begin
+  if Kind = TOtherEventer then Exit; // it does not wait then
+  Client := TLTcp.Create(nil);
+  Others.Use(Client);
+  {$ifdef WITH_VCL}
+  if Kind <> TLVclEventer then
+  {$endif}
+  begin
+    Own := Kind.Create;
+    Client.Eventer := Own;
+    Own.DeleteRef;
+  end;
+  Client.Timeout := 10;
+  Client.Connect('127.0.0.1', NewServer);
+  while (Others.Connected + Others.Errors = 0) or (Events.Accepted = 0) do
+  begin
+    Client.CallAction;
+    Step;
+  end;
+  Client.Iterator.IgnoreRead := True;
+  Server.Socks[1].SendMessage('abc');
+  CheckQuiet(Client, 'all are paused');
+  CheckEquals(0, Others.Received, 'nothing is read');
+  Client.Iterator.IgnoreRead := False;
+  while (Others.Received = 0) and (Others.Errors = 0) do
+  begin
+    Client.CallAction;
+    Step;
+  end;
+  CheckEquals('abc', Others.Text, 'now it is read');
+  CheckEquals(0, Others.Errors, 'no errors: ' + Others.Error);
 end;
 
 { Ends all connections outside of an event, while one visitor has gone without a word. A handler of
@@ -2316,6 +2593,38 @@ begin
   Check(Freed, 'others can free handles');
 end;
 
+{ ---- Multicast ---- }
+
+{ Every system has numbers of its own for this. }
+procedure TestMulticast;
+const
+  Group = '239.255.77.77';
+var
+  Udp: TLUdp;
+begin
+  {$ifdef UNIX}
+  CheckEquals(Sockets.IP_ADD_MEMBERSHIP, lCommon.IP_ADD_MEMBERSHIP, 'to join');
+  CheckEquals(Sockets.IP_DROP_MEMBERSHIP, lCommon.IP_DROP_MEMBERSHIP, 'to leave');
+  CheckEquals(Sockets.IP_MULTICAST_TTL, lCommon.IP_MULTICAST_TTL, 'how far');
+  CheckEquals(Sockets.IP_MULTICAST_LOOP, lCommon.IP_MULTICAST_LOOP, 'here as well');
+  CheckEquals(Sockets.IPV6_JOIN_GROUP, lCommon.IPV6_ADD_MEMBERSHIP, 'to join with IPv6');
+  CheckEquals(Sockets.IPV6_LEAVE_GROUP, lCommon.IPV6_DROP_MEMBERSHIP, 'to leave with IPv6');
+  CheckEquals(Sockets.IPV6_MULTICAST_HOPS, lCommon.IPV6_MULTICAST_HOPS, 'how far with IPv6');
+  CheckEquals(Sockets.IPV6_MULTICAST_LOOP, lCommon.IPV6_MULTICAST_LOOP, 'here as well with IPv6');
+  {$endif}
+  Udp := TLUdp.Create(nil);
+  try
+    Check(Udp.Listen(0), 'listens');
+    Check(Udp.SetMulticastTTL(1), 'not further than the next router');
+    Check(Udp.SetMulticastLoop(True), 'also on this computer');
+    Check(Udp.JoinMulticastGroup(Group, '127.0.0.1'), 'joins');
+    Check(Udp.LeaveMulticastGroup(Group, '127.0.0.1'), 'leaves');
+    Check(not Udp.LeaveMulticastGroup(Group, '127.0.0.1'), 'but not twice');
+  finally
+    Udp.Free;
+  end;
+end;
+
 { ---- TLThreadedEventer ---- }
 
 type
@@ -2534,6 +2843,168 @@ begin
   Listener.Free;
 end;
 
+type
+  { A server for many, whose visitors come to several threads }
+  TCrowd = class
+  public
+    Received, Gone, Errors: LongInt;
+    Error: string;
+    Tcp: TLTcp;
+    Threaded: TLThreadedEventer;
+    Port: Word;
+    constructor Create;
+    procedure Receive(Socket: TLSocket);
+    procedure Disconnect(Socket: TLSocket);
+    procedure ErrorCame(const Msg: string; Sender: TLEventer);
+  end;
+
+constructor TCrowd.Create;
+begin
+  Threaded := TLThreadedEventer.Create(3);
+  Threaded.OnError := ErrorCame;
+  Tcp := TLTcp.Create(nil);
+  Tcp.Eventer := Threaded;
+  Threaded.DeleteRef;
+  Tcp.ListenBacklog := 100;
+  Tcp.OnReceive := Receive;
+  Tcp.OnDisconnect := Disconnect;
+  Check(Tcp.Listen(0, '127.0.0.1'), 'listens');
+  Port := PortOf(Tcp.Iterator.Handle);
+end;
+
+procedure TCrowd.Receive(Socket: TLSocket);
+var
+  Text: string;
+begin
+  if Socket.GetMessage(Text) > 0 then
+    Socket.SendMessage('answer');
+  InterlockedIncrement(Received);
+end;
+
+procedure TCrowd.Disconnect(Socket: TLSocket);
+begin
+  InterlockedIncrement(Gone);
+end;
+
+{ The exceptions of the threads }
+procedure TCrowd.ErrorCame(const Msg: string; Sender: TLEventer);
+begin
+  Error := Msg;
+  InterlockedIncrement(Errors);
+end;
+
+function FreeSlowly(Data: Pointer): PtrInt;
+begin
+  TSlowHandle.Create.Free;
+  InterlockedExchange(Going, 0);
+  Result := 0;
+end;
+
+{ While one thread frees a socket, which then leaves the list of the server, no other one adds a visitor. }
+procedure TestThreadList;
+var
+  Crowd: TCrowd;
+  Raw: THandle;
+  Id: TThreadID;
+  Start: QWord;
+begin
+  if not Threads then Exit;
+  Crowd := TCrowd.Create;
+  Going := 0;
+  MayGo := 0;
+  BeginThread(@FreeSlowly, nil, Id);
+  while InterlockedExchangeAdd(Going, 0) = 0 do
+    Sleep(1);
+  Raw := RawClient(Crowd.Port);
+  Start := GetTickCount64;
+  while (Crowd.Tcp.Count = 1) and (GetTickCount64 - Start < 200) do
+    Sleep(1);
+  CheckEquals(1, Crowd.Tcp.Count, 'the visitor waits');
+  InterlockedExchange(MayGo, 1);
+  Start := GetTickCount64;
+  while ((Crowd.Tcp.Count = 1) or (InterlockedExchangeAdd(Going, 0) = 1)) and
+    (GetTickCount64 - Start < 5000) do
+    Sleep(1);
+  CheckEquals(2, Crowd.Tcp.Count, 'now it is there');
+  Crowd.Tcp.Free;
+  Crowd.Free;
+  FreeSocket(Raw);
+end;
+
+{ One thread accepts visitors while the others let go of theirs. }
+procedure TestThreadCrowd;
+const
+  Count = 3000;
+var
+  Crowd: TCrowd;
+  Raw: array[0..9] of THandle;
+  I: Integer;
+  Start: QWord;
+
+  { No more than that may be there, as others could not connect then. }
+  procedure WaitUntilGone(Limit: Integer);
+  begin
+    Start := GetTickCount64;
+    while (I - InterlockedExchangeAdd(Crowd.Gone, 0) > Limit) and (Crowd.Errors = 0) and
+      (GetTickCount64 - Start < 5000) do
+      Sleep(1);
+  end;
+
+begin
+  if not Threads then Exit;
+  Crowd := TCrowd.Create;
+  for I := 0 to Count + High(Raw) do
+  begin
+    if I > High(Raw) then
+      FreeSocket(Raw[I mod 10]);
+    if I >= Count then Continue;
+    Raw[I mod 10] := RawClient(Crowd.Port);
+    fpSend(Raw[I mod 10], PChar('abc'), 3, 0);
+    WaitUntilGone(70);
+    if Crowd.Errors > 0 then Break;
+  end;
+  I := Count;
+  WaitUntilGone(0);
+  CheckEquals(0, Crowd.Errors, 'no exceptions: ' + Crowd.Error);
+  CheckEquals(Count, Crowd.Gone, 'all have gone');
+  Start := GetTickCount64;
+  while (Crowd.Threaded.Count > 1) and (GetTickCount64 - Start < 5000) do
+    Sleep(1);
+  CheckEquals(1, Crowd.Threaded.Count, 'the threads have only the server');
+  CheckEquals(1, Crowd.Tcp.Count, 'and the server has only itself');
+  Crowd.Tcp.Free;
+  Crowd.Free;
+end;
+
+{ The server goes away while the threads work with its visitors. }
+procedure TestThreadFree;
+const
+  Count = 10;
+var
+  Crowd: TCrowd;
+  Raw: array[0..Count - 1] of THandle;
+  I, Round: Integer;
+  Start: QWord;
+begin
+  if not Threads then Exit;
+  for Round := 1 to 20 do
+  begin
+    Crowd := TCrowd.Create;
+    for I := 0 to Count - 1 do
+      Raw[I] := RawClient(Crowd.Port);
+    Start := GetTickCount64;
+    while (InterlockedExchangeAdd(Crowd.Received, 0) < 3 * Count) and (Crowd.Errors = 0) and
+      (GetTickCount64 - Start < 5000) do
+      for I := 0 to Count - 1 do
+        fpSend(Raw[I], PChar('abc'), 3, 0);
+    Crowd.Tcp.Free;
+    CheckEquals(0, Crowd.Errors, 'no exceptions: ' + Crowd.Error);
+    Crowd.Free;
+    for I := 0 to Count - 1 do
+      FreeSocket(Raw[I]);
+  end;
+end;
+
 {$ifdef UNIX}
 { A program that SpawnFCGIProcess has started has the socket as its standard input. }
 procedure ActAsChild;
@@ -2622,6 +3093,12 @@ begin
   RunAll('lost and freed', TestLostAndFreed);
   RunAll('soft', TestSoft);
   RunAll('soft lost', TestSoftLost);
+  RunAll('soft paused', TestSoftPaused);
+  RunAll('soft forced', TestSoftForced);
+  RunAll('soft again', TestSoftAgain);
+  RunAll('soft moved', TestSoftMoved);
+  RunAll('urgent', TestUrgent);
+  RunAll('paused', TestPaused);
   RunAll('free in events', TestFree);
   RunAll('free when lost', TestFreeLost);
   RunAll('free the socket', TestFreeSocket);
@@ -2655,6 +3132,7 @@ begin
   {$endif}
   RunOne('many handles', TestManyHandles);
   RunOne('empty', TestEmpty);
+  RunOne('multicast', TestMulticast);
   RunOne('lock', TestLock);
   RunOne('threads, no handles', TestNoHandles);
   RunOne('threads, handles', TestHandles);
@@ -2663,6 +3141,9 @@ begin
   RunOne('threads, error', TestThreadError);
   {$endif}
   RunOne('threads, server', TestThreadServer);
+  RunOne('threads, list', TestThreadList);
+  RunOne('threads, crowd', TestThreadCrowd);
+  RunOne('threads, free', TestThreadFree);
   Kind := BestEventerClass;
   RunOne('inherited', TestInherited);
   {$ifdef UNIX}

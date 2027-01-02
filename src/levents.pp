@@ -88,6 +88,7 @@ type
     constructor Create; virtual;
     destructor Destroy; override;
     procedure Free; virtual;          // this is a trick
+    function Connects: Boolean; virtual; // arti-studio: select has to look for errors, see TLSelectEventer.CallAction
     property Prev: TLHandle read FPrev write FPrev;
     property Next: TLHandle read FNext write FNext;
     property FreeNext: TLHandle read FFreeNext write FFreeNext;
@@ -195,6 +196,9 @@ type
     procedure Clear;
     procedure AddRef;
     procedure DeleteRef;
+    // arti-studio: no event comes from another thread anymore. Only an eventer that has threads does something here,
+    // and only when nobody else uses it.
+    procedure StopThreads; virtual;
     property Timeout: Integer read GetTimeout write SetTimeout;
     property OnError: TLEventerErrorEvent read FOnError write FOnError;
     property Count: Integer read GetCount;
@@ -225,6 +229,10 @@ type
 {$i sys/lafdeventerh.inc}
 
   function BestEventerClass: TLEventerClass;
+
+  // arti-studio: the lock that TLHandle.Free has. Nothing that calls an event may be done with it.
+  procedure LockHandles;
+  procedure UnlockHandles;
   
 implementation
 
@@ -234,6 +242,16 @@ uses
   
 var
   CS: TCriticalSection;
+
+procedure LockHandles;
+begin
+  CS.Enter;
+end;
+
+procedure UnlockHandles;
+begin
+  CS.Leave;
+end;
   
 { TLHandle }
 
@@ -280,6 +298,11 @@ end;
 function TLHandle.TellEnd: Boolean;
 begin
   Result := False;
+end;
+
+function TLHandle.Connects: Boolean;
+begin
+  Result := not FIgnoreWrite; // TLSocket knows better
 end;
 
 constructor TLHandle.Create;
@@ -699,6 +722,11 @@ begin
     Free;
 end;
 
+procedure TLEventer.StopThreads;
+begin
+
+end;
+
 { TLSelectEventer }
 
 constructor TLSelectEventer.Create;
@@ -781,7 +809,9 @@ begin
           fpFD_SET(Temp.FHandle, FWriteFDSet);
         if not Temp.IgnoreRead then
           fpFD_SET(Temp.FHandle, FReadFDSet);
-        if not Temp.IgnoreError then
+        // arti-studio: Windows tells only here that a connection was refused. But on all systems this is also the
+        // place for urgent data, which nobody takes, so select would return at once from now on.
+        if not Temp.IgnoreError and Temp.Connects then
           fpFD_SET(Temp.FHandle, FErrorFDSet);
         if Temp.FHandle > MaxHandle then
           MaxHandle := Temp.FHandle;
@@ -795,6 +825,13 @@ begin
     PTime := nil;
     if Limit >= 0 then
       PTime := @TempTime;
+    {$ifdef WINDOWS}
+    // arti-studio: without any socket, as when the only one is paused, select does not wait and gives an error there
+    if (FReadFDSet.fd_count = 0) and (FWriteFDSet.fd_count = 0) and (FErrorFDSet.fd_count = 0) then begin
+      n := 0;
+      Sleep(Cardinal(Limit)); // -1 is INFINITE
+    end else
+    {$endif}
     n := fpSelect(MaxHandle + 1, @FReadFDSet, @FWriteFDSet, @FErrorFDSet, PTime);
 
     if (n < 0) and not IsInterruptError(LSocketError) then
