@@ -24,6 +24,9 @@ type
   TSmtpServer = class(TPeer)
   protected
     FData: Boolean;
+    FWait: Integer;
+    FGreeted: Boolean;
+    procedure GoSecure;
     procedure Greet; override;
     procedure Line(const Text: string); override;
   public
@@ -32,8 +35,11 @@ type
     Banner: string;
     DataAnswer: string;
     LoginAnswer: string;
+    Refuse: Boolean;    // does not want STARTTLS
+    SplitEnd: Boolean;  // the last LF of the answer to STARTTLS comes later
     Mails: array of string;
     constructor Create(Session: TLSession = nil; SocketClass: TLSocketClass = nil);
+    procedure Step; override;
     function HasMails(Count: Integer): Boolean;
   end;
 
@@ -42,7 +48,7 @@ type
     function Idle: Boolean;
   end;
 
-  TDoing = (doNothing, doFree, doMail, doHello, doQuit);
+  TDoing = (doNothing, doFree, doMail, doHello, doQuit, doConnect);
 
   TMailer = class(TPlayer)
   protected
@@ -51,12 +57,14 @@ type
     procedure Failure(Socket: TLSocket; const Status: TLSMTPStatus);
     procedure Error(const Text: string; Socket: TLSocket);
     procedure Connect_(Socket: TLSocket);
+    procedure Happens(const Name: string);
   public
     Smtp: TOpenSmtp;
     Log, LastError, Got: string;
     Errors: Integer;
     Doing: TDoing;
     DoOn: string; // in the event with this name
+    Port: Word;   // for doConnect
     PieceSize: Integer; // for Get, 0: GetMessage
     constructor Create(Session: TLSession = nil);
     destructor Destroy; override;
@@ -109,11 +117,33 @@ begin
   Result := (Length(Mails) = Count) and not FData;
 end;
 
+procedure TSmtpServer.Step;
+begin
+  inherited Step;
+  if FWait > 0 then
+  begin
+    Dec(FWait);
+    if (FWait = 0) and Assigned(Socket) then
+    begin
+      Socket.SendMessage(#10);
+      GoSecure;
+    end;
+  end;
+end;
+
+{ After the handshake, the connection is accepted again. }
+procedure TSmtpServer.GoSecure;
+begin
+  FGreeted := True;
+  TLaterSocket(Socket).GoSecure;
+end;
+
 procedure TSmtpServer.Greet;
 begin
   FData := False;
-  if Lines.Count = 0 then // comes again after a handshake
+  if not FGreeted then
     Say(Banner);
+  FGreeted := False;
 end;
 
 procedure TSmtpServer.Line(const Text: string);
@@ -136,8 +166,18 @@ begin
     Say(Hello)
   else if Is_('STARTTLS') then
   begin
-    Socket.SendMessage('220 go ahead' + CRLF + Inject);
-    TLaterSocket(Socket).GoSecure;
+    if Refuse then
+      Say('454 not now' + CRLF)
+    else if SplitEnd then
+    begin
+      Socket.SendMessage('220 go ahead'#13);
+      FWait := 20;
+    end
+    else
+    begin
+      Socket.SendMessage('220 go ahead' + CRLF + Inject);
+      GoSecure;
+    end;
   end
   else if Is_('AUTH') then
     Say('334 ' + CRLF)
@@ -213,30 +253,29 @@ begin
   Got := Got + s;
 end;
 
+procedure TMailer.Happens(const Name: string);
+begin
+  Log := Log + Name + ' ';
+  if Name <> DoOn then
+    Exit;
+  DoOn := '';
+  case Doing of
+    doFree: FreeAndNil(Smtp);
+    doMail: Smtp.SendMail('from@a', 'to@b', 'second', 'from the event');
+    doHello: Smtp.Ehlo('secret');
+    doQuit: Smtp.Quit;
+    doConnect: Check(Smtp.Connect('127.0.0.1', Port), 'connects in the event');
+  end;
+end;
+
 procedure TMailer.Success(Socket: TLSocket; const Status: TLSMTPStatus);
 begin
-  Log := Log + NAMES[Status] + ' ';
-  if NAMES[Status] = DoOn then
-  begin
-    DoOn := '';
-    case Doing of
-      doFree: FreeAndNil(Smtp);
-      doMail: Smtp.SendMail('from@a', 'to@b', 'second', 'from the event');
-      doHello: Smtp.Ehlo('secret');
-      doQuit: Smtp.Quit;
-    end;
-  end;
+  Happens(NAMES[Status]);
 end;
 
 procedure TMailer.Failure(Socket: TLSocket; const Status: TLSMTPStatus);
 begin
-  Log := Log + 'no-' + NAMES[Status] + ' ';
-  if 'no-' + NAMES[Status] = DoOn then
-  begin
-    DoOn := '';
-    if Doing = doFree then
-      FreeAndNil(Smtp);
-  end;
+  Happens('no-' + NAMES[Status]);
 end;
 
 procedure TMailer.Error(const Text: string; Socket: TLSocket);
@@ -265,6 +304,7 @@ function NewMailer(Server: TSmtpServer; Session: TLSession): TMailer;
 begin
   Result := TMailer.Create(Session);
   Result.Smtp.Eventer := Server.Tcp.Eventer; // which stays when a test frees the client in an event
+  Result.Port := Server.Port;
   Check(Result.Smtp.Connect('127.0.0.1', Server.Port), 'connects');
   while Going(Result.Happened('con') or Server.Slow) do;
 end;
@@ -527,10 +567,41 @@ begin
   Server.Free;
 end;
 
+{ A stream that gives one byte with each Read }
+type
+  TSmallStream = class(TStringStream)
+  public
+    function Read(var Buffer; Count: Longint): Longint; override;
+  end;
+
+function TSmallStream.Read(var Buffer; Count: Longint): Longint;
+begin
+  Result := inherited Read(Buffer, Min(Count, 1));
+end;
+
+procedure TestSmallStream;
+var
+  Server: TSmtpServer;
+  Mailer: TMailer;
+  Stream: TSmallStream;
+begin
+  Server := TSmtpServer.Create;
+  Mailer := NewMailer(Server);
+  Stream := TSmallStream.Create(CRLF + 'hello' + CRLF + CRLF + '.' + CRLF + 'world'#13#13#10#10'end');
+  Mailer.Smtp.SendMail('a@b', 'c@d', 'x', Stream);
+  while Going(Server.HasMails(1)) do;
+  while Going(Mailer.Idle) do;
+  CheckEquals('hello'#10#10'.'#10'world'#10#10#10'end'#10, Content(Server.Mails[0]), 'the mail');
+  Mailer.Free;
+  Server.Free;
+  Stream.Free;
+end;
+
 procedure TestLongLines;
 var
   Server: TSmtpServer;
   Mailer: TMailer;
+  Stream: TSmallStream;
   Text, Mail: string;
   i: Integer;
 begin
@@ -548,6 +619,26 @@ begin
   Check(Pos(#$EA#10, Mail) + Pos(#$B0#10, Mail) = 0, 'no character is cut');
   Mail := Content(Server.Mails[1]);
   Check(StringReplace(Mail, #10, '', [rfReplaceAll]) = StringOfChar('.', 5000), 'nothing but dots');
+  { 998 bytes are allowed. }
+  for i := 988 to 1000 do
+  begin
+    Text := StringOfChar('a', i) + #10 + StringOfChar('.', i) + #10 + StringOfChar('b', i - 3) + #$EA#$B0#$80;
+    Stream := TSmallStream.Create(CRLF + Text);
+    Mailer.Smtp.SendMail('a@b', 'c@d', 'x', Text);
+    Mailer.Smtp.SendMail('a@b', 'c@d', 'x', Stream);
+    while Going(Server.HasMails((i - 987) * 2 + 2)) do;
+    while Going(Mailer.Idle) do;
+    Stream.Free;
+    Mail := Content(Server.Mails[High(Server.Mails)]);
+    Check(Mail = Content(Server.Mails[High(Server.Mails) - 1]), 'the same from a stream, ' + IntToStr(i));
+    if i <= 998 then
+      Check(Mail = Text + #10, 'lines of ' + IntToStr(i) + ' stay')
+    else
+    begin
+      Check(StringReplace(Mail, #10, '', [rfReplaceAll]) = StringReplace(Text, #10, '', [rfReplaceAll]), 'the text');
+      Check(Pos(#10#$EA#$B0#$80, Mail) > 0, 'the last character is whole, ' + IntToStr(i));
+    end;
+  end;
   Mailer.Free;
   Server.Free;
 end;
@@ -702,6 +793,125 @@ begin
   Once('mail', '250 good' + CRLF);
 end;
 
+{ The server has gone, a command finds out, and the program frees the client in the event of that error. }
+procedure TestFreeWhileSending;
+
+  procedure Once(Command: Integer; const Event: string);
+  var
+    Server: TSmtpServer;
+    Mailer: TMailer;
+  begin
+    Server := TSmtpServer.Create;
+    Mailer := NewMailer(Server);
+    Mailer.Smtp.PipeLine := True; // or the next command waits
+    Server.Deaf := True;
+    Mailer.Smtp.Ehlo('not read');
+    Settle(3);
+    Server.Socket.Disconnect(True); // resets the connection, as there is something to read
+    Mailer.Doing := doFree;
+    Mailer.DoOn := Event;
+    case Command of
+      0: Mailer.Smtp.Ehlo('me');
+      1: Mailer.Smtp.SendMail('a@b', 'c@d, e@f', 'x', 'y');
+      2: Mailer.Smtp.AuthLogin('user', 'secret');
+      3: Mailer.Smtp.Rset;
+      4: Mailer.Smtp.Quit;
+    end;
+    while Going(not Assigned(Mailer.Smtp)) do;
+    Settle(3);
+    Mailer.Free;
+    Server.Free;
+  end;
+
+var
+  i: Integer;
+begin
+  for i := 0 to 4 do
+  begin
+    Once(i, 'error');
+    Once(i, 'no-ehlo');
+  end;
+end;
+
+{ The server goes in the middle of a mail. }
+procedure TestFreeInMail;
+
+  procedure Once(const Event: string);
+  var
+    Server: TSmtpServer;
+    Mailer: TMailer;
+    Stream: TStringStream;
+  begin
+    Server := TSmtpServer.Create;
+    Mailer := NewMailer(Server);
+    Mailer.Doing := doFree;
+    Mailer.DoOn := Event;
+    Stream := TStringStream.Create(StringOfChar('x', 20000000));
+    Mailer.Smtp.SendMail('a@b', 'c@d', 'x', Stream);
+    while Going(Server.FData) do;
+    Server.Deaf := True;
+    Settle(10);
+    Server.Socket.Disconnect(True);
+    while Going(not Assigned(Mailer.Smtp)) do;
+    Settle(3);
+    Mailer.Free;
+    Server.Free;
+    Stream.Free;
+  end;
+
+begin
+  Once('error');
+  Once('no-data');
+end;
+
+{ A new connection that begins in an event stays. }
+procedure TestConnectInEvent;
+
+  procedure Once(const Event: string);
+  var
+    Server: TSmtpServer;
+    Mailer: TMailer;
+  begin
+    Server := TSmtpServer.Create;
+    if Event = 'no-con' then
+      Server.Banner := '554 no' + CRLF;
+    Mailer := TMailer.Create;
+    Mailer.Port := Server.Port;
+    Mailer.Doing := doConnect;
+    Mailer.DoOn := Event;
+    Mailer.Smtp.Connect('127.0.0.1', Server.Port);
+    while Going(Mailer.Happened('con') or Mailer.Happened('no-con')) do;
+    Server.Banner := '220 test' + CRLF;
+    if Event = 'quit' then
+      Mailer.Smtp.Quit
+    else if Event = 'no-ehlo' then
+    begin
+      { The second command finds out that the connection was reset. }
+      Server.Deaf := True;
+      Mailer.Smtp.Ehlo('not read');
+      Mailer.Smtp.Ehlo('lost');
+      Settle(3);
+      Server.Socket.SendMessage('250 good' + CRLF);
+      Server.Socket.Disconnect(True);
+    end;
+    while Going(Mailer.Happened(Event)) do;
+    Server.Deaf := False;
+    Mailer.Log := '';
+    Server.Lines.Clear;
+    while Going(Mailer.Happened('con')) do;
+    Mailer.Smtp.Ehlo('again');
+    while Going(Mailer.Happened('ehlo')) do;
+    CheckEquals('EHLO again', Server.AllLines, 'the commands after ' + Event);
+    Mailer.Free;
+    Server.Free;
+  end;
+
+begin
+  Once('no-con');
+  Once('quit');
+  Once('no-ehlo');
+end;
+
 { The client goes while a mail waits for its answer. }
 procedure TestFreeWithMail;
 var
@@ -735,6 +945,22 @@ begin
   while Going(Mailer.Idle) do;
   CheckEquals('connect con ehlo mail rcpt rcpt data ', Mailer.Log, 'the events');
   CheckEquals('text'#10, Content(Server.Mails[0]), 'the mail');
+
+  { What comes after the text of a mail or in a login is no part of it. }
+  Server.Lines.Clear;
+  Mailer.Log := '';
+  Mailer.Smtp.AuthLogin('user', 'secret');
+  Mailer.Smtp.SendMail('a@b', 'c@d', 'x', 'one');
+  Mailer.Smtp.SendMail('a@b', 'e@f', 'x', 'two');
+  Mailer.Smtp.Quit;
+  while Going(Mailer.Idle) do;
+  CheckEquals('login mail rcpt data mail rcpt data quit ', Mailer.Log, 'the events');
+  CheckEquals(3, Length(Server.Mails), 'mails');
+  if Length(Server.Mails) = 3 then
+  begin
+    CheckEquals('one'#10, Content(Server.Mails[1]), 'the first mail');
+    CheckEquals('two'#10, Content(Server.Mails[2]), 'the second mail');
+  end;
   Mailer.Free;
   Server.Free;
 end;
@@ -751,13 +977,17 @@ begin
   RunOne('smtp: endless answer', TestEndless);
   RunOne('smtp: streams', TestStreams);
   RunOne('smtp: line ends', TestTexts);
+  RunOne('smtp: small pieces of a stream', TestSmallStream);
   RunOne('smtp: long lines', TestLongLines);
   RunOne('smtp: big stream', TestBigStream);
   RunOne('smtp: injection', TestInjection);
   RunOne('smtp: subject', TestSubject);
   RunOne('smtp: connects again', TestReconnect);
   RunOne('smtp: freed in an event', TestFreeInEvent);
+  RunOne('smtp: freed while sending', TestFreeWhileSending);
+  RunOne('smtp: freed in a mail', TestFreeInMail);
   RunOne('smtp: freed with a mail', TestFreeWithMail);
+  RunOne('smtp: connects in an event', TestConnectInEvent);
 end;
 
 end.

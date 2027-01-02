@@ -381,7 +381,10 @@ begin
 end;
 
 { STARTTLS }
-procedure StartTls(Queue: Boolean);
+type
+  TStartTls = (stEvent, stQueue, stPipeLine, stSplitEnd, stSmallGet);
+
+procedure StartTls(Way: TStartTls);
 var
   Server: TSmtpServer;
   Mailer: TMailer;
@@ -395,10 +398,15 @@ begin
   Server := TSmtpServer.Create(Its, TLaterSocket);
   Server.Hello := '250-test' + CRLF + '250 STARTTLS' + CRLF;
   { Anybody on the way can add this. }
-  Server.Inject := '250-AUTH PLAIN' + CRLF + '250 CHEAP' + CRLF + '250 CHEAPER' + CRLF + '25';
+  if not (Way in [stSplitEnd, stSmallGet]) then // where TLS would begin before it was read, and fail
+    Server.Inject := '250-AUTH PLAIN' + CRLF + '250 CHEAP' + CRLF + '250 CHEAPER' + CRLF + '25';
+  Server.SplitEnd := Way = stSplitEnd;
   Mailer := NewMailer(Server, Mine);
+  Mailer.Smtp.PipeLine := Way = stPipeLine;
+  if Way = stSmallGet then
+    Mailer.PieceSize := 1;
   Mailer.Smtp.Ehlo('plain');
-  if Queue then
+  if Way <> stEvent then
   begin
     Mailer.Smtp.StartTLS;
     Mailer.Smtp.Ehlo('secret');
@@ -413,7 +421,7 @@ begin
     Mailer.Smtp.StartTLS;
   end;
   Server.Hello := '250-test' + CRLF + '250 EXPENSIVE' + CRLF;
-  if Queue then
+  if Way <> stEvent then
     while Going(Mailer.Idle or (Mailer.Errors > 0)) do
   else
     while Going((Server.Lines.Count = 3) and Mailer.Idle or (Mailer.Errors > 0)) do;
@@ -423,7 +431,7 @@ begin
     CheckEquals('EHLO secret', Server.Lines[2], 'the first command in TLS');
   Check(Mailer.Smtp.HasFeature('EXPENSIVE'), 'the features from TLS');
   Check(not Mailer.Smtp.HasFeature('CHEAP') and not Mailer.Smtp.HasFeature('AUTH'), 'and none from plain text');
-  if Queue then
+  if Way <> stEvent then
   begin
     CheckEquals('connect con ehlo tls ehlo mail rcpt data ', Mailer.Log, 'the events');
     CheckEquals(1, Length(Server.Mails), 'the mail');
@@ -438,12 +446,56 @@ end;
 
 procedure TestStartTls;
 begin
-  StartTls(False);
+  StartTls(stEvent);
 end;
 
 procedure TestStartTlsQueue;
 begin
-  StartTls(True);
+  StartTls(stQueue);
+  StartTls(stPipeLine);
+end;
+
+{ The LF after the answer is not the start of TLS. }
+procedure TestStartTlsPieces;
+begin
+  StartTls(stSplitEnd);
+  StartTls(stSmallGet);
+end;
+
+{ Without TLS, nothing that waits for it goes out in plain text. }
+procedure TestStartTlsRefused;
+var
+  Server: TSmtpServer;
+  Mailer: TMailer;
+  Mine: TLSSLSession;
+begin
+  Mine := TLSSLSession.Create(nil);
+  Mine.SSLActive := False;
+  Server := TSmtpServer.Create;
+  Server.Refuse := True;
+  Mailer := NewMailer(Server, Mine);
+  Mailer.Smtp.StartTLS;
+  Mailer.Smtp.Ehlo('me');
+  Mailer.Smtp.AuthPlain('user', 'secret');
+  Mailer.Smtp.SendMail('a@b', 'c@d', 'x', 'this is secret');
+  while Going(Mailer.Idle) do;
+  Settle;
+  CheckEquals('connect con no-tls no-ehlo no-plain no-mail no-rcpt no-data ', Mailer.Log, 'the events');
+  CheckEquals('STARTTLS', Server.AllLines, 'the commands');
+  { What the program decides in the event counts. }
+  Server.Lines.Clear;
+  Mailer.Log := '';
+  Mailer.DoOn := 'no-tls';
+  Mailer.Doing := doMail;
+  Mailer.Smtp.StartTLS;
+  Mailer.Smtp.AuthPlain('user', 'secret');
+  while Going(Mailer.Happened('data')) do;
+  CheckEquals('no-tls no-plain mail rcpt data ', Mailer.Log, 'the events');
+  CheckEquals('from the event'#10, Copy(Server.Mails[0], Pos('from the event', Server.Mails[0]), 14) + #10, 'its mail');
+  CheckEquals(0, Mailer.Errors, 'no error');
+  Mailer.Free;
+  Server.Free;
+  Mine.Free;
 end;
 
 procedure TestTls;
@@ -465,6 +517,8 @@ begin
   RunOne('tls: half closed', TestHalfClosed);
   RunOne('tls: starttls', TestStartTls);
   RunOne('tls: starttls in the queue', TestStartTlsQueue);
+  RunOne('tls: starttls in pieces', TestStartTlsPieces);
+  RunOne('tls: starttls refused', TestStartTlsRefused);
 end;
 
 end.
