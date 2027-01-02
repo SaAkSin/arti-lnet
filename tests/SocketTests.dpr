@@ -27,7 +27,7 @@ type
     { In this event }
     What: TWhat;
     Victim: TLConnection;
-    FreeSocket, Fail, Close, Soft, Again: Boolean;
+    FreeSocket, Fail, Close, Pause, Soft, Again: Boolean;
     Port: Word;
     Host: string;
     procedure Act(Event: TWhat; Socket: TLSocket);
@@ -304,7 +304,11 @@ var
 begin
   Inc(Received);
   if Socket.GetMessage(Part) > 0 then
+  begin
     Text := Text + Part;
+    if Pause then
+      Socket.IgnoreRead := True;
+  end;
   if Soft then
     Socket.Disconnect(False);
   Act(evReceive, Socket);
@@ -1029,6 +1033,45 @@ begin
   FreeSocket(Raw);
   Settle;
   CheckEquals(1, Events.Gone, 'nobody hears of it anymore');
+end;
+
+{ One that is paused hears that the other end has gone as well. }
+procedure TestSoftPaused;
+var
+  Raw: THandle;
+begin
+  { In OnReceive, as a server that wants no more than one request }
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  Events.Pause := True;
+  Events.Soft := True;
+  fpSend(Raw, PChar('abc'), 3, 0);
+  WaitFor(Events.Received, 1);
+  Settle(20);
+  CheckEquals(0, Events.Gone, 'the other end is still there');
+  FreeSocket(Raw);
+  WaitFor(Events.Gone, 1, 1000);
+  Step;
+  CheckEquals(1, Events.Gone, 'it has gone');
+  CheckEquals(1, Eventer.Count, 'only the server is left');
+  { Outside of an event, with something that nobody has read }
+  Raw := RawClient(PortOf(Server.Socks[0].Handle));
+  WaitFor(Events.Accepted, 2);
+  Events.Pause := False;
+  Events.Soft := False;
+  Events.Text := '';
+  Server.Socks[1].IgnoreRead := True;
+  fpSend(Raw, PChar('def'), 3, 0);
+  Settle(20);
+  CheckEquals('', Events.Text, 'it is paused');
+  Server.Disconnect(False);
+  FreeSocket(Raw);
+  WaitFor(Events.Gone, 2, 1000);
+  Step;
+  CheckEquals('def', Events.Text, 'what was still there');
+  CheckEquals(2, Events.Gone, 'this one has gone as well');
+  CheckEquals(0, Eventer.Count, 'nothing is left');
+  CheckEquals(0, Events.Errors, 'no errors: ' + Events.Error);
 end;
 
 { Ends all connections outside of an event, while one visitor has gone without a word. A handler of
@@ -2622,6 +2665,7 @@ begin
   RunAll('lost and freed', TestLostAndFreed);
   RunAll('soft', TestSoft);
   RunAll('soft lost', TestSoftLost);
+  RunAll('soft paused', TestSoftPaused);
   RunAll('free in events', TestFree);
   RunAll('free when lost', TestFreeLost);
   RunAll('free the socket', TestFreeSocket);

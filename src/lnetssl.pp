@@ -575,6 +575,7 @@ begin
     FSSLStatus := slShutdown; // arti-studio: see UsesSSL, and a handshake that has failed has not ended well
     if Soft then begin
       FConnectionStatus := scDisconnecting;
+      IgnoreRead := False; // arti-studio: as in TLSocket.SoftDisconnect
       EndSending;
     end else
       inherited Disconnect(True);

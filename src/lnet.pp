@@ -740,6 +740,7 @@ begin
     if  (FConnectionStatus = scConnected) and (not (ssServerSocket in FSocketState))
     and (FSocketType = SOCK_STREAM) then begin
       FConnectionStatus := scDisconnecting;
+      IgnoreRead := False; // arti-studio: or nobody would hear that the other side has closed as well
       // arti-studio: as in HardDisconnect. The eventer finds out that the other end has gone.
       if (fpShutDown(FHandle, SHUT_WR) <> 0) and (LSocketError <> EsockENOTCONN) then
         LogError('Shutdown error', LSocketError);
