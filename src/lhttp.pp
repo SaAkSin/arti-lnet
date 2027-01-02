@@ -416,6 +416,9 @@ type
   protected
     function HandleURI(ASocket: TLHTTPServerSocket): TOutputItem; virtual; abstract;
     procedure RegisterWithEventer(AEventer: TLEventer); virtual;
+    // arti-studio: whether this file in the folder ARoot is one that an address of this handler
+    // stands for
+    function TakesFile(const ARoot, AFileName: string): boolean; virtual;
   public
     constructor Create;
 
@@ -439,6 +442,10 @@ type
     constructor Create(AOwner: TComponent); override;
 
     procedure RegisterHandler(AHandler: TURIHandler);
+    // arti-studio: for a handler that gives out files: another one that is asked before it takes the
+    // usual address of this file, and may not want it to be seen
+    function FileIsTaken(AHandler: TURIHandler; ASocket: TLHTTPServerSocket;
+      const ARoot, AFileName: string): boolean;
 
     property ServerSoftware: string read FServerSoftware write FServerSoftware;
     property OnAccess: TLAccessEvent read FOnAccess write FOnAccess;
@@ -660,6 +667,11 @@ end;
 
 procedure TURIHandler.RegisterWithEventer(AEventer: TLEventer);
 begin
+end;
+
+function TURIHandler.TakesFile(const ARoot, AFileName: string): boolean;
+begin
+  Result := false;
 end;
 
 { TOutputItem }
@@ -2368,6 +2380,21 @@ begin
   FHandlerList := AHandler;
   if Eventer <> nil then
     AHandler.RegisterWithEventer(Eventer);
+end;
+
+function TLHTTPServer.FileIsTaken(AHandler: TURIHandler; ASocket: TLHTTPServerSocket;
+  const ARoot, AFileName: string): boolean;
+var
+  lHandler: TURIHandler;
+begin
+  Result := false;
+  lHandler := FHandlerList;
+  while (lHandler <> nil) and (lHandler <> AHandler) and not Result do
+  begin
+    Result := (ASocket.FRequestInfo.RequestType in lHandler.Methods)
+      and lHandler.TakesFile(ARoot, AFileName);
+    lHandler := lHandler.FNext;
+  end;
 end;
 
 procedure TLHTTPServer.RegisterWithEventer;

@@ -7,7 +7,7 @@ program HttpTests;
 {$APPTYPE CONSOLE}
 
 uses
-  {$ifdef UNIX} BaseUnix, {$endif}
+  {$ifdef UNIX} BaseUnix, {$endif} {$ifdef WINDOWS} Windows, {$endif}
   SysUtils, Classes, Math, Types, lCommon, Sockets, Testing, lEvents, lNet, lNetSSL, lHTTP, lHTTPUtil, lWebServer,
   lProcess, lFastCGI, FastCGI_Base, lStrBuffer, lSpawnFCGI;
 
@@ -1101,6 +1101,173 @@ begin
     Server.Free;
     Forms.Free;
     Done;
+  end;
+end;
+
+{ The folder of the scripts is in the one of the files. There are many ways to write the address of a script, and none
+  of them shows its source. }
+procedure TestScriptSource;
+const
+  Close = 'Connection: close' + CRLF;
+  Source = 'PASSWORD';
+var
+  Server: TServer;
+  Root, Folder: string;
+  {$ifdef WINDOWS}
+  Short: array[0..MAX_PATH] of Char;
+  {$endif}
+
+  function Get(const Path: string; const Method: string = 'GET'): string;
+  begin
+    Result := Server.Ask(Request(Method + ' ' + Path, Close));
+    CheckHas('HTTP/1.1 ', Result, Path + ' has an answer');
+  end;
+
+  { How it is run does not matter. Windows cannot. }
+  procedure Hidden(const Path: string);
+  begin
+    CheckEquals(0, Pos(Source, Get(Path)), Path + ' does not show the source');
+    { HEAD would tell the length of it. }
+    CheckEquals(0, Pos(Format('Content-Length: %d' + CRLF, [Length(Source)]), Get(Path, 'HEAD')), 'HEAD ' + Path);
+  end;
+
+  procedure Shown(const Path, Text: string);
+  begin
+    CheckEquals(Text, Body(Get(Path)), Path);
+  end;
+
+  procedure Scripts(const Prefix, CgiRoot: string);
+  begin
+    Server.Cgi.FScriptPathPrefix := Prefix;
+    Server.Cgi.FCGIRoot := CgiRoot;
+  end;
+
+begin
+  Root := Dir + 'root' + PathDelim;
+  Folder := Root + 'sub' + PathDelim + 'scripts-here' + PathDelim;
+  SaveText(Folder + 'run', Source);
+  SaveText(Folder + 'page.php', Source);
+  SaveText(Folder + 'more' + PathDelim + 'index.html', Source);
+  SaveText(Root + 'run-one', Source);
+  SaveText(Root + 'sub' + PathDelim + 'page.php', Source);
+  SaveText(Root + 'sub' + PathDelim + 'run', 'a file');
+  SaveText(Root + 'sub' + PathDelim + 'scripts-her', 'another file');
+  SaveText(Root + '.well-known' + PathDelim + 'x', 'well known');
+  SaveText(Root + '..two' + PathDelim + '.hidden', 'dots');
+  {$ifdef UNIX}
+  fpSymlink(PChar(ExcludeTrailingPathDelimiter(Folder)), PChar(Root + 'link'));
+  {$endif}
+  Fresh;
+  Server := TServer.Create;
+  try
+    { It would answer everything else. }
+    Server.Handler.Methods := [];
+    Server.Files.DirIndexList.Add('index.html');
+    Shown('/sub/run', 'a file');
+    { The one that is asked last would give out files that nobody else takes. }
+    Scripts('sub/scripts-here/', Folder);
+    Hidden('/sub/scripts-here/run');
+    Hidden('//sub/scripts-here//run');
+    Hidden('/./sub/scripts-here/run');
+    Hidden('/%2e/sub/scripts-here/run');
+    Hidden('/sub/./scripts-here/./run');
+    Hidden('/sub//scripts-here/run');
+    Hidden('/%2Fsub/scripts-here/run');
+    Hidden('/%2F./%5C.%5Csub/scripts-here/run');
+    Hidden('/sub\scripts-here\run');
+    Hidden('/sub%5Cscripts-here%5Crun');
+    Hidden('/sub%5Cscripts-here/run/and/more');
+    Hidden('/SUB/Scripts-Here/RUN');
+    Hidden('/sub/scripts-here%2E/run');
+    Hidden('/sub/scripts-here%20/run');
+    Hidden('/sub%5Cscripts-here/run%2E');
+    Hidden('/sub%5Cscripts-here/run%20');
+    Hidden('/sub%5Cscripts-here/run/.');
+    Hidden('/sub%5Cscripts-here/run::$DATA');
+    Hidden('/sub/scripts-here::$INDEX_ALLOCATION/run');
+    Hidden('/sub%5Cscripts-here/more/');
+    Hidden('/SUB/scripts-here/more/');
+    Hidden('/link/run');
+    Hidden('/link/more/');
+    {$ifdef WINDOWS}
+    if (GetShortPathName(PChar(Folder), @Short[0], MAX_PATH) > 0) and
+      not SameText(ExcludeTrailingPathDelimiter(Short), ExcludeTrailingPathDelimiter(Folder)) then
+      Hidden('/sub/' + ExtractFileName(ExcludeTrailingPathDelimiter(Short)) + '/run')
+    else
+      WriteLn('there are no short names here');
+    {$endif}
+    { A page of PHP is a script as well. }
+    Hidden('/sub%5Cscripts-here/page.php');
+    Hidden('/sub/page.php');
+    Hidden('/sub/page.php/');
+    Hidden('/sub/page.php/.');
+    Hidden('/sub/page.php/./more');
+    Hidden('/sub/page.php%5C.');
+    Hidden('/sub/page.php/%20');
+    Hidden('/sub/page.PHP');
+    Hidden('/sub/page.php%2E');
+    Hidden('/sub/page.php%20');
+    Hidden('/sub/page.php%20.');
+    Hidden('/sub/page.php::$DATA');
+    Hidden('/sub/page.ph%3F');
+    Hidden('/sub/page.ph*');
+    Hidden('/sub/page.php%00.txt');
+    { Files go on. }
+    Shown('/sub/run', 'a file');
+    Shown('/sub/scripts-her', 'another file');
+    Shown('/sub%5Crun', 'a file');
+    Shown('/.well-known/x', 'well known');
+    Shown('/..two/.hidden', 'dots');
+    {$ifdef UNIX}
+    Shown('/./sub/run', 'a file');
+    {$endif}
+    { Without the last slash, which a handler does not need }
+    Scripts('sub/scripts-here', ExcludeTrailingPathDelimiter(Folder));
+    Hidden('/sub/scripts-here/run');
+    Hidden('/./sub/scripts-here/run');
+    Hidden('/SUB/scripts-here/run');
+    Hidden('/link/run');
+    Shown('/sub/scripts-her', 'another file');
+    { One script }
+    Scripts('run-one', Root + 'run-one');
+    Hidden('/run-one');
+    Hidden('/./run-one');
+    Hidden('/%2Frun-one');
+    Hidden('/RUN-ONE');
+    Shown('/sub/run', 'a file');
+    { The beginning of a name }
+    Scripts('run-', Root + 'run-');
+    Hidden('/run-one');
+    Hidden('/.//run-one');
+    Hidden('/%2Frun-one');
+    Hidden('/RUN-one');
+    Shown('/sub/run', 'a file');
+    { The scripts are somewhere else, and the folder has files. Who is asked first has it. }
+    Scripts('sub/', Dir + 'cgi' + PathDelim);
+    CheckHas(' 404 ', Get('/sub/run'), 'the scripts first');
+    Server.Cgi.Methods := [hmPost];
+    Shown('/sub/run', 'a file');
+    CheckHas(' 403 ', Get('/sub/../run-one'), 'the folder above');
+  finally
+    Server.Free;
+    Done;
+    {$ifdef UNIX}
+    fpUnlink(PChar(Root + 'link'));
+    {$endif}
+    DeleteFile(Folder + 'run');
+    DeleteFile(Folder + 'page.php');
+    DeleteFile(Folder + 'more' + PathDelim + 'index.html');
+    RemoveDir(Folder + 'more');
+    RemoveDir(Folder);
+    DeleteFile(Root + 'run-one');
+    DeleteFile(Root + 'sub' + PathDelim + 'page.php');
+    DeleteFile(Root + 'sub' + PathDelim + 'run');
+    DeleteFile(Root + 'sub' + PathDelim + 'scripts-her');
+    RemoveDir(Root + 'sub');
+    DeleteFile(Root + '.well-known' + PathDelim + 'x');
+    RemoveDir(Root + '.well-known');
+    DeleteFile(Root + '..two' + PathDelim + '.hidden');
+    RemoveDir(Root + '..two');
   end;
 end;
 
@@ -3382,6 +3549,7 @@ begin
   Run('requests', TestRequests);
   Run('add', TestAdd);
   Run('forms', TestForms);
+  Run('the source of scripts', TestScriptSource);
   Run('an answer before the end of the request', TestEarlyAnswer);
   Run('status of an answer', TestStatus);
   Run('bodies of answers', TestBodies);

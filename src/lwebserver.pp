@@ -157,6 +157,7 @@ type
   TCGIHandler = class(TURIHandler)
   protected
     function HandleURI(ASocket: TLHTTPServerSocket): TOutputItem; override;
+    function TakesFile(const ARoot, AFileName: string): boolean; override;
   public
     FCGIRoot: string;
     FEnvPath: string;
@@ -375,6 +376,44 @@ begin
     Result := nil;
 end;
 
+// arti-studio: './cgi/a', 'cgi\a' and '%2Fcgi/a' do not begin with the prefix, and neither do 'CGI/a'
+// where that is the same, a link to the folder, or its short name on Windows. So the system is asked
+// which folder it is.
+function TCGIHandler.TakesFile(const ARoot, AFileName: string): boolean;
+var
+  lFolder, lName: string;
+  lFolderID, lPrefixID, lID: TFileID;
+  lHasPrefix: boolean;
+  I: integer;
+
+  function Same(const A, B: TFileID): boolean;
+  begin
+    Result := (A.Number = B.Number) and (A.Device = B.Device);
+  end;
+
+begin
+  Result := false;
+  lFolder := ARoot+FScriptPathPrefix;
+  DoDirSeparators(lFolder);
+  lHasPrefix := GetFileID(lFolder, lPrefixID);
+  { the prefix may end with the beginning of a name }
+  I := LastDelimiter(PathDelim, lFolder);
+  lName := Copy(lFolder, I+1, Length(lFolder));
+  SetLength(lFolder, I);
+  if not GetFileID(lFolder, lFolderID) then exit;
+  for I := Length(ARoot) to Length(AFileName) do
+    if (I = Length(AFileName)) or (AFileName[I] in AllowDirectorySeparators) then
+    begin
+      if not GetFileID(Copy(AFileName, 1, I), lID) then continue;
+      if lHasPrefix and Same(lID, lPrefixID) then
+        exit(true);
+      if Same(lID, lFolderID)
+        and ({$if defined(WINDOWS) or defined(DARWIN)}StrLIComp{$else}StrLComp{$endif}
+          (pchar(AFileName)+I, pchar(lName), Length(lName)) = 0) then
+        exit(true);
+    end;
+end;
+
 constructor TFileHandler.Create;
 begin
   inherited;
@@ -494,6 +533,10 @@ begin
     { requested a directory, but no source to show }
     if not lDirIndexFound then exit;
   end;
+  // arti-studio: another way to write the address of a script showed its source
+  if TLHTTPServer(ASocket.Creator).FileIsTaken(Self, ASocket,
+      IncludeTrailingPathDelimiter(DocumentRoot), lDocRequest.Document) then
+    exit;
 
   lHandler := FDocHandlerList;
   while lHandler <> nil do
