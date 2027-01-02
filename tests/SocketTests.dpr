@@ -27,7 +27,7 @@ type
     { In this event }
     What: TWhat;
     Victim: TLConnection;
-    FreeSocket, Fail, Close, Pause, Soft, Again: Boolean;
+    FreeSocket, Fail, Close, Pause, Soft, Force, Again: Boolean;
     Port: Word;
     Host: string;
     procedure Act(Event: TWhat; Socket: TLSocket);
@@ -326,6 +326,8 @@ begin
   end;
   if Soft then
     Socket.Disconnect(False);
+  if Force then
+    Server.Disconnect(True);
   Act(evReceive, Socket);
 end;
 
@@ -1087,6 +1089,104 @@ begin
   CheckEquals(2, Events.Gone, 'this one has gone as well');
   CheckEquals(0, Eventer.Count, 'nothing is left');
   CheckEquals(0, Events.Errors, 'no errors: ' + Events.Error);
+end;
+
+{ Disconnect(True) is also for those that still wait after Disconnect(False). }
+procedure TestSoftForced;
+var
+  Raw: THandle;
+begin
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  Server.Disconnect(False);
+  Step;
+  CheckEquals(1, Eventer.Count, 'one waits');
+  Server.Disconnect(True);
+  Step;
+  CheckEquals(0, Eventer.Count, 'none waits');
+  fpSend(Raw, PChar('abc'), 3, 0);
+  Settle;
+  CheckEquals(0, Events.Received + Events.Gone + Events.Errors, 'no events');
+  FreeSocket(Raw);
+  FreeAndNil(Server);
+  { In an event of the one that waits }
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 2);
+  Server.Disconnect(False);
+  Events.Force := True;
+  fpSend(Raw, PChar('abc'), 3, 0);
+  WaitFor(Events.Received, 1);
+  Step;
+  CheckEquals(0, Eventer.Count, 'none waits after the event');
+  Settle(20);
+  CheckEquals(1, Events.Received, 'one event');
+  CheckEquals(0, Events.Gone + Events.Errors, 'no others');
+  FreeSocket(Raw);
+end;
+
+{ They go on when the program connects again, or sends something without a connection. }
+procedure TestSoftAgain;
+var
+  Listener: THandle;
+  Ends: array[0..2] of THandle;
+  Address: TLSocketAddress;
+  I: Integer;
+begin
+  Listener := fpSocket(AF_INET, SOCK_STREAM, 0);
+  FillChar(Address, SizeOf(Address), 0);
+  FillAddressInfo(Address, AF_INET, '127.0.0.1', 0);
+  fpBind(Listener, @Address, SizeOf(Address.IPv4));
+  fpListen(Listener, 5);
+  Client := TLTcp.Create(nil);
+  Others.Use(Client);
+  for I := 0 to 2 do
+  begin
+    { The second time there is no connection, and the third time there is one. }
+    Client.Connect('127.0.0.1', PortOf(Listener));
+    WaitFor(Others.Connected, I + 1);
+    Ends[I] := fpAccept(Listener, nil, nil);
+    if I = 0 then
+      Client.Disconnect(False);
+  end;
+  Step;
+  CheckEquals(2, Eventer.Count, 'the first one still waits');
+  Client.Disconnect(False);
+  CheckEquals(0, Client.SendMessage('abc'), 'there is no connection');
+  CheckEquals(1, Others.Errors, 'which is an error');
+  Step;
+  CheckEquals(2, Eventer.Count, 'two wait');
+  for I := 0 to 2 do
+    FreeSocket(Ends[I]);
+  WaitFor(Others.Gone, 2, 1000);
+  Step;
+  CheckEquals(2, Others.Gone, 'both have gone');
+  CheckEquals(0, Eventer.Count, 'nobody waits anymore');
+  FreeSocket(Listener);
+end;
+
+{ The connection has another eventer by the time that it goes away. }
+procedure TestSoftMoved;
+var
+  Raw: THandle;
+  Moved: TLTcp;
+  Second: TLEventer;
+begin
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  Server.Disconnect(False);
+  Second := TLSelectEventer.Create;
+  Server.Eventer := Second;
+  Second.DeleteRef;
+  Moved := Server;
+  Server := nil; // now Step is for the first eventer
+  fpSend(Raw, PChar('abc'), 3, 0);
+  WaitFor(Events.Received, 1);
+  CheckEquals('abc', Events.Text, 'the first one still tells what comes');
+  Moved.Free;
+  CheckEquals(0, Eventer.Count, 'the first one has nothing left');
+  FreeSocket(Raw);
+  Settle;
+  CheckEquals(0, Events.Gone + Events.Errors, 'nobody hears of it anymore');
 end;
 
 { ---- Waiting ---- }
@@ -2962,6 +3062,9 @@ begin
   RunAll('soft', TestSoft);
   RunAll('soft lost', TestSoftLost);
   RunAll('soft paused', TestSoftPaused);
+  RunAll('soft forced', TestSoftForced);
+  RunAll('soft again', TestSoftAgain);
+  RunAll('soft moved', TestSoftMoved);
   RunAll('urgent', TestUrgent);
   RunAll('paused', TestPaused);
   RunAll('free in events', TestFree);

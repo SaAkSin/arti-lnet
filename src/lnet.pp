@@ -255,7 +255,7 @@ type
     FListenBacklog: Integer;
     FSession: TLSession;
     FHeldError: string; // arti-studio: see HoldErrors
-    FLeft: Boolean;     // arti-studio: FreeSocks has left sockets to the eventer, which know this one
+    FLeft: TLSocket;    // arti-studio: the first one that has left the list of FRootSock, but still waits to be freed
    protected
     function InitSocket(aSocket: TLSocket): TLSocket; virtual;
     
@@ -288,6 +288,10 @@ type
     procedure LeaveEventer;
     
     procedure FreeSocks(const Forced: Boolean); virtual;
+    procedure CloseSocks(aSocket: TLSocket; const Forced: Boolean);
+    procedure FreeLeft;
+    procedure AddLeft(aSocket: TLSocket);
+    procedure RemoveLeft(aSocket: TLSocket);
 
     procedure HoldError(aSocket: TLHandle; const msg: string);
     procedure HoldErrors(aSocket: TLSocket);
@@ -388,6 +392,7 @@ type
     FAcceptFailed: Boolean; // arti-studio: OnError has told it already
     FAcceptTime: QWord;     // arti-studio: of the last failure
     FLookup: TLHandle;      // arti-studio: while a thread looks up the address
+    FOnlyList: Boolean;     // arti-studio: see DisconnectList
     function InitSocket(aSocket: TLSocket): TLSocket; override;
 
     function GetConnected: Boolean; override;
@@ -410,6 +415,7 @@ type
 
     procedure SocketDisconnect(aSocket: TLSocket);
     procedure FreeSocks(const Forced: Boolean); override;
+    procedure DisconnectList;
 
     function StartLookup(aSocket: TLSocket; const Address: string; const APort: Word;
                          const AIntf: string): Boolean;
@@ -1143,33 +1149,21 @@ begin
 end;
 
 destructor TLConnection.Destroy;
-var
-  Sock: TLSocket;
-  Temp, Next: TLHandle;
-  Left: Boolean;
-begin
-  Left := FLeft;
-  // arti-studio: in an event, the eventer frees the sockets after this object has gone
-  Sock := FRootSock;
-  while Assigned(Sock) do begin
-    Sock.Forget;
-    Sock := Sock.NextSock;
-  end;
-  FreeSocks(True);
-  // arti-studio: those that still wait for the other end after Disconnect(False), or for the end of
-  // an event
-  if Left and Assigned(FEventer) then begin
-    Temp := FEventer.Root;
-    while Assigned(Temp) do begin
-      Next := Temp.Next;
-      if (Temp is TLSocket) and (TLSocket(Temp).FConnection = Self) then begin
-        TLSocket(Temp).Forget;
-        TLSocket(Temp).Disconnect(True);
-        Temp.Free;
-      end;
-      Temp := Next;
+
+  procedure ForgetAll(aSocket: TLSocket);
+  begin
+    while Assigned(aSocket) do begin
+      aSocket.Forget;
+      aSocket := aSocket.NextSock;
     end;
   end;
+
+begin
+  // arti-studio: in an event, the eventer frees the sockets after this object has gone
+  ForgetAll(FRootSock);
+  ForgetAll(FLeft);
+  FreeSocks(True);
+  FreeLeft;
   LeaveEventer;
   inherited Destroy;
 end;
@@ -1390,13 +1384,32 @@ end;
 
 procedure TLConnection.FreeSocks(const Forced: Boolean);
 var
-  Tmp, Tmp2: TLSocket;
-  Temp: TLHandleErrorEvent;
+  Tmp: TLSocket;
 begin
   Tmp := FRootSock;
   FRootSock := nil; // arti-studio: they leave the list all at once
   FIterator := nil;
   FHeldError := '';
+  CloseSocks(Tmp, Forced);
+end;
+
+// arti-studio: those that still wait for the other end after Disconnect(False), or for the end of an event. They may
+// be in another eventer than the one that this object has now.
+procedure TLConnection.FreeLeft;
+var
+  Tmp: TLSocket;
+begin
+  Tmp := FLeft;
+  FLeft := nil;
+  CloseSocks(Tmp, True);
+end;
+
+procedure TLConnection.CloseSocks(aSocket: TLSocket; const Forced: Boolean);
+var
+  Tmp, Tmp2: TLSocket;
+  Temp: TLHandleErrorEvent;
+begin
+  Tmp := aSocket;
   while Assigned(Tmp) do begin
     Tmp2 := Tmp;
     Tmp := Tmp.NextSock;
@@ -1408,10 +1421,37 @@ begin
     Tmp2.Disconnect(Forced);
     Tmp2.FOnError := Temp;
     if not Forced or (Assigned(Tmp2.Eventer) and Tmp2.Eventer.InLoop) then
-      FLeft := True;
+      AddLeft(Tmp2);
     if Forced then
       Tmp2.Free;
   end;
+end;
+
+// arti-studio: a socket leaves FLeft when it is freed, which may be in another thread
+procedure TLConnection.AddLeft(aSocket: TLSocket);
+begin
+  if aSocket.FConnection <> Self then // Destroy does not want to hear of it
+    Exit;
+  LockHandles;
+  aSocket.FOnFree := @RemoveLeft;
+  aSocket.FPrevSock := nil;
+  aSocket.FNextSock := FLeft;
+  if Assigned(FLeft) then
+    FLeft.FPrevSock := aSocket;
+  FLeft := aSocket;
+  UnlockHandles;
+end;
+
+procedure TLConnection.RemoveLeft(aSocket: TLSocket);
+begin
+  LockHandles;
+  if aSocket = FLeft then
+    FLeft := aSocket.FNextSock;
+  if Assigned(aSocket.FPrevSock) then
+    aSocket.FPrevSock.FNextSock := aSocket.FNextSock;
+  if Assigned(aSocket.FNextSock) then
+    aSocket.FNextSock.FPrevSock := aSocket.FPrevSock;
+  UnlockHandles;
 end;
 
 // arti-studio: the last thing that Disconnect does
@@ -1851,7 +1891,7 @@ begin
   Result := inherited Connect(Address, aPort, AIntf);
 
   if Assigned(FRootSock) then
-    Disconnect(True);
+    DisconnectList;
 
   Sock := InitSocket(SocketClass.Create);
   FRootSock := Sock;
@@ -1881,7 +1921,7 @@ var
   Sock: TLSocket;
 begin
   if Assigned(FRootSock) then
-    Disconnect(True);
+    DisconnectList;
   
   Sock := InitSocket(SocketClass.Create);
   FRootSock := Sock;
@@ -1907,7 +1947,7 @@ begin
 
   // arti-studio: the handler may connect again or free this object, so Disconnect comes first
   if not Assigned(aSocket) then
-    Disconnect(True);
+    DisconnectList;
 
   try
     TellError(aSocket, msg);
@@ -2059,9 +2099,23 @@ begin
 end;
 
 procedure TLTcp.Disconnect(const Forced: Boolean = True);
+var
+  OnlyList: Boolean;
 begin
+  OnlyList := FOnlyList;
+  FOnlyList := False;
+  if Forced and not OnlyList then
+    FreeLeft; // arti-studio: also those that still wait after Disconnect(False)
   FreeSocks(Forced);
   TellHeld;
+end;
+
+// arti-studio: to connect or to listen again, or without a socket to send with. What was said to the others before
+// Disconnect(False) still has to reach them, and OnDisconnect comes as ever.
+procedure TLTcp.DisconnectList;
+begin
+  FOnlyList := True;
+  Disconnect(True);
 end;
 
 procedure TLTcp.ConnectAction(aSocket: TLHandle);
