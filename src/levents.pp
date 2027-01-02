@@ -215,6 +215,7 @@ type
     procedure ClearSets;
    public
     constructor Create; override;
+    function AddHandle(aHandle: TLHandle): Boolean; override;
     function CallAction: Boolean; override;
   end;
   
@@ -730,6 +731,18 @@ begin
   fpFD_ZERO(FReadFDSet);
   fpFD_ZERO(FWriteFDSet);
   fpFD_ZERO(FErrorFDSet);
+end;
+
+// arti-studio: in an event, a new handle may get the number of one that was closed in this round.
+// What select has told about that one is not for the new one.
+function TLSelectEventer.AddHandle(aHandle: TLHandle): Boolean;
+begin
+  Result := inherited AddHandle(aHandle);
+  if Result and FInLoop then begin
+    fpFD_CLR(aHandle.FHandle, FReadFDSet);
+    fpFD_CLR(aHandle.FHandle, FWriteFDSet);
+    fpFD_CLR(aHandle.FHandle, FErrorFDSet);
+  end;
 end;
 
 function TLSelectEventer.CallAction: Boolean;

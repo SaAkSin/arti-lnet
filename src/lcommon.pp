@@ -163,6 +163,7 @@ type
                     const timeout: PTimeVal): Integer; inline;
   function fpFD_ISSET(const Socket: Integer; var FDSet: TFDSet): Integer; inline;
   procedure fpFD_SET(const Socket: Integer; var FDSet: TFDSet); inline;
+  procedure fpFD_CLR(const Socket: Integer; var FDSet: TFDSet); inline; // arti-studio
   procedure fpFD_ZERO(var FDSet: TFDSet); inline;
   {$ENDIF}
   { DNS }
@@ -315,6 +316,11 @@ end;
 procedure fpFD_SET(const Socket: Longint; var FDSet: TFDSet); inline;
 begin
   FD_SET(Socket, FDSet);
+end;
+
+procedure fpFD_CLR(const Socket: Longint; var FDSet: TFDSet); inline;
+begin
+  FD_CLR(Socket, FDSet);
 end;
 
 procedure fpFD_ZERO(var FDSet: TFDSet); inline;
