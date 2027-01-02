@@ -199,6 +199,7 @@ type
     property OnError: TLEventerErrorEvent read FOnError write FOnError;
     property Count: Integer read GetCount;
     property Root: TLHandle read FRoot; // arti-studio: the first handle
+    property InLoop: Boolean read FInLoop; // arti-studio: calls events, and frees handles later
   end;
   TLEventerClass = class of TLEventer;
   

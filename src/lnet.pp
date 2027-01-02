@@ -252,6 +252,7 @@ type
     FListenBacklog: Integer;
     FSession: TLSession;
     FHeldError: string; // arti-studio: see HoldErrors
+    FLeft: Boolean;     // arti-studio: FreeSocks has left sockets to the eventer, which know this one
    protected
     function InitSocket(aSocket: TLSocket): TLSocket; virtual;
     
@@ -1117,7 +1118,9 @@ destructor TLConnection.Destroy;
 var
   Sock: TLSocket;
   Temp, Next: TLHandle;
+  Left: Boolean;
 begin
+  Left := FLeft;
   // arti-studio: in an event, the eventer frees the sockets after this object has gone
   Sock := FRootSock;
   while Assigned(Sock) do begin
@@ -1125,8 +1128,9 @@ begin
     Sock := Sock.NextSock;
   end;
   FreeSocks(True);
-  // arti-studio: those that still wait for the other end after Disconnect(False)
-  if Assigned(FEventer) then begin
+  // arti-studio: those that still wait for the other end after Disconnect(False), or for the end of
+  // an event
+  if Left and Assigned(FEventer) then begin
     Temp := FEventer.Root;
     while Assigned(Temp) do begin
       Next := Temp.Next;
@@ -1367,6 +1371,8 @@ begin
       Tmp2.FOnError := @HoldError;
     Tmp2.Disconnect(Forced);
     Tmp2.FOnError := Temp;
+    if not Forced or (Assigned(Tmp2.Eventer) and Tmp2.Eventer.InLoop) then
+      FLeft := True;
     if Forced then
       Tmp2.Free;
   end;

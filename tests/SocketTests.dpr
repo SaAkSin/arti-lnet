@@ -2024,11 +2024,12 @@ begin
   Replacer.Free;
 end;
 
-{ Nobody searches all handles for the one that has ended. }
+{ Nobody searches all handles for the one that has ended, or for those of a connection. }
 procedure TestManyHandles;
 var
   Crowd: TLEventer;
   Handle: TLHandle;
+  Tcp: TLTcp;
   I, Round: Integer;
   Start, Time, Best: QWord;
 begin
@@ -2045,6 +2046,9 @@ begin
       Crowd.AddHandle(Handle);
       Handle.Dispose := True;
       Crowd.CheckHandles;
+      Tcp := TLTcp.Create(nil);
+      Tcp.Eventer := Crowd;
+      Tcp.Free;
     end;
     Time := GetTickCount64 - Start;
     if Time < Best then
