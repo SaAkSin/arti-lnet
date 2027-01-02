@@ -167,7 +167,7 @@ begin
   while Going(Client.Errors > 0) do;
   Settle(5);
   CheckEquals(1, Client.Errors, 'one error when it has closed');
-  CheckHas('SSL connect error: ', Client.LastError, 'the text');
+  CheckHas('SSL connect error', Client.LastError, 'the text'); // Windows resets the connection, which has a number
   Check(Pos('not permitted', Client.LastError) = 0, 'it is not about permissions: ' + Client.LastError);
   CheckEquals(0, Client.Connected + Client.Closed, 'no connection, and no end of it');
   Client.Free;
