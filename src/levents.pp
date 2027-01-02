@@ -77,7 +77,7 @@ type
     
     procedure SetIgnoreError(const aValue: Boolean);
     procedure SetIgnoreWrite(const aValue: Boolean);
-    procedure SetIgnoreRead(const aValue: Boolean);
+    procedure SetIgnoreRead(const aValue: Boolean); virtual; // arti-studio: TLS may have something that was read before
     procedure SetDispose(const aValue: Boolean);
     function Gone: Boolean; inline; // arti-studio: no event comes from it anymore
     // arti-studio: the last chance to tell something, before the eventer frees a handle with

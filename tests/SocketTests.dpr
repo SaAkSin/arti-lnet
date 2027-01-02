@@ -739,7 +739,7 @@ begin
   CheckEquals(0, Client.Count, 'no socket');
 end;
 
-{ Disconnect(False) in OnReceive, and then an exception in OnDisconnect }
+{ Disconnect(False) in OnReceive, and then an exception in OnDisconnect, which comes when the other end closes }
 procedure TestSoftException;
 var
   Raw: THandle;
@@ -750,9 +750,11 @@ begin
   Events.What := evDisconnect;
   Events.Fail := True;
   fpSend(Raw, PChar('abc'), 3, 0);
+  Settle;
+  CheckEquals(0, Events.Gone, 'the other end may still send');
+  FreeSocket(Raw);
   WaitFor(Events.Gone, 1);
   CheckEquals(1, Events.Gone, 'OnDisconnect');
-  FreeSocket(Raw);
   Settle;
   CheckEquals(1, Events.Raised, 'one exception');
   CheckEquals(1, Events.Gone, 'OnDisconnect comes only once');

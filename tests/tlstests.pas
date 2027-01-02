@@ -91,10 +91,12 @@ begin
   while Going(Length(Client.Got) >= 3000) do;
   Settle(10);
   CheckEquals(3000, Length(Client.Got), 'nothing while it pauses');
-  Client.Tcp.Iterator.IgnoreRead := False;
+  Client.Tcp.Iterator.IgnoreRead := False; // the other side sends nothing more
+  while Going(Length(Client.Got) >= 5000) do;
+  Check(Client.Got = Pattern(5000), 'all of it afterwards');
   Server.Say('more');
   while Going(Length(Client.Got) >= 5004) do;
-  Check(Client.Got = Pattern(5000) + 'more', 'all of it afterwards');
+  Check(Client.Got = Pattern(5000) + 'more', 'and what comes later');
   Client.Got := '';
   Client.CloseAt := Client.Reads + 2;
   Server.Say(Pattern(5000));
@@ -389,6 +391,17 @@ begin
   CheckEquals(0, Client.Errors, 'no error: ' + Client.LastError);
   ClosePair(Server, Client, Its, Mine);
 
+  { The same with the component, which does not list the socket any more }
+  OpenPair(Server, Client, Its, Mine);
+  Settle(5);
+  Client.ByTcp := True;
+  Client.Tcp.Disconnect(False);
+  Server.Socket.SendMessage('a last word');
+  while Going(Client.Closed > 0) do;
+  CheckEquals('a last word', Client.Got, 'without naming the socket');
+  CheckEquals(0, Client.Errors, 'no error: ' + Client.LastError);
+  ClosePair(Server, Client, Its, Mine);
+
   { The server closes without having read that TLS ends, which resets the connection. }
   OpenPair(Server, Client, Its, Mine);
   Settle(5);
@@ -399,6 +412,49 @@ begin
   while Going(Client.Closed > 0) do;
   CheckEquals(0, Client.Errors, 'no error: ' + Client.LastError);
   ClosePair(Server, Client, Its, Mine);
+end;
+
+{ The client sends, says that nothing more comes, and does not read what the server says. All of it arrives. }
+procedure TestLastWords;
+
+  procedure Once(Secure: Boolean);
+  var
+    Server: TPeer;
+    Client: TCaller;
+    Its, Mine: TLSSLSession;
+  begin
+    Its := nil;
+    Mine := nil;
+    if Secure then
+    begin
+      Its := TLSSLSession.Create(nil);
+      Its.KeyFile := KeyFile;
+      Mine := TLSSLSession.Create(nil);
+    end;
+    Server := TPeer.Create(Its);
+    Server.Deaf := True;
+    Client := TCaller.Create(Mine);
+    Client.Greeting := Pattern(10000000);
+    Client.Ends := True;
+    Client.Piece := -1;
+    Client.Call(Server.Port);
+    while Going((Client.Connected = 1) and (Server.Accepted = 1)) do;
+    Server.Say('welcome');
+    Settle;
+    Server.Deaf := False;
+    while Going(Server.Closed = 1) do;
+    Check(Client.Sent > 0, 'sends');
+    CheckEquals(Client.Sent, Length(Server.Got), 'everything arrives');
+    { A record that did not fit is cut off, and OpenSSL says so. What Send has taken is there. }
+    Check((Server.Errors = 0) or Secure, 'and a clean end: ' + Server.LastError);
+    while Going(Client.Closed = 1) do;
+    CheckEquals('', Client.LastError, 'no error');
+    ClosePair(Server, Client, Its, Mine);
+  end;
+
+begin
+  Once(False);
+  Once(True);
 end;
 
 { After Disconnect(False), TLS says that nothing more comes. When there is no room for that, it comes later. }
@@ -642,6 +698,7 @@ begin
   RunOne('tls: memory', TestMemory);
   RunOne('tls: status', TestStatus);
   RunOne('tls: half closed', TestHalfClosed);
+  RunOne('tls: last words', TestLastWords);
   RunOne('tls: no room at the end', TestFull);
   RunOne('tls: quit', TestQuit);
   RunOne('tls: starttls', TestStartTls);

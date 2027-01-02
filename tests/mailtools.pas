@@ -62,6 +62,7 @@ type
     Piece: Integer;       // reads only so much in an event, 0 is everything
     PauseAt: Integer;     // IgnoreRead after so many events
     Ends: Boolean;        // Disconnect(False) after the greeting
+    ByTcp: Boolean;       // reads without naming the socket
     Sent: Integer;        // of the greeting
     FreeAt: Integer;      // frees itself after so many events
     CloseAt: Integer;
@@ -347,7 +348,10 @@ begin
     n := Piece;
     if n = 0 then
       n := SizeOf(Buffer);
-    n := Socket.Get(Buffer, n);
+    if ByTcp then
+      n := Tcp.Get(Buffer, n)
+    else
+      n := Socket.Get(Buffer, n);
     Got := Got + Part(Buffer, n);
   end;
   if Reads = PauseAt then

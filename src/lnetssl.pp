@@ -59,6 +59,7 @@ type
     procedure AcceptSSL;
     procedure ShutdownSSL;
     procedure EndSending;
+    procedure SetIgnoreRead(const aValue: Boolean); override;
    public
     destructor Destroy; override;
     
@@ -551,6 +552,17 @@ begin
     fpShutDown(FHandle, SHUT_WR);
 end;
 
+{ arti-studio: OpenSSL may have the rest of a record, for which the socket has no event. TLSSLSession.SendEvent comes
+  at the next turn of the eventer, so that no handler is called in here. }
+procedure TLSSLSocket.SetIgnoreRead(const aValue: Boolean);
+begin
+  inherited SetIgnoreRead(aValue);
+  if not aValue and UsesSSL and Assigned(FSSL) and not InHandshake and (SslPending(FSSL) > 0) then begin
+    FGetWaits := True;
+    IgnoreWrite := False;
+  end;
+end;
+
 procedure TLSSLSocket.Disconnect(const Forced: Boolean = True);
 var
   Soft: Boolean;
@@ -809,7 +821,7 @@ begin
     aSocket.FGotSome := False;
     if aSocket.InHandshake then
       Handshake(aSocket) // it had to wait for room
-    else if aSocket.FGetWaits then begin
+    else if aSocket.FGetWaits and not aSocket.IgnoreRead then begin
       aSocket.FGetWaits := False;
       aSocket.SetState(ssCanReceive);
       CallReceiveEvent(aHandle);

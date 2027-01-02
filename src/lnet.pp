@@ -91,6 +91,7 @@ type
     FConnection: TLConnection;
     FRestWaits: Boolean;    // arti-studio: IgnoreWrite is False because Send took only a part
     FLost: Boolean;         // arti-studio: OnDisconnect has to come, see TellEnd
+    FHasRead: Boolean;      // arti-studio: the handler of this event has called Get
     FKeep: Boolean;         // arti-studio: DropSocket still needs it
     FAddressLater: Boolean; // arti-studio: see TLTcp.StartLookup
    protected
@@ -395,6 +396,8 @@ type
     procedure ConnectAction(aSocket: TLHandle); override;
     procedure AcceptAction(aSocket: TLHandle); override;
     procedure ReceiveAction(aSocket: TLHandle); override;
+    procedure DropInput(aSocket: TLSocket);
+    function SocketInEvent: TLSocket;
     procedure SendAction(aSocket: TLHandle); override;
     procedure ErrorAction(aSocket: TLHandle; const msg: string); override;
 
@@ -462,6 +465,9 @@ type
 implementation
 
 {$i sys/llookup.inc}
+
+threadvar
+  InEvent: TLSocket; // arti-studio: for which OnReceive is called in this thread
 
 //********************************TLSocket*************************************
 
@@ -764,6 +770,7 @@ begin
     raise Exception.Create('Invalid buffer size 0 in Get');
 
   if ReceivePossible then begin
+    FHasRead := True;
     Result := DoGet(aData, aSize);
 
     // arti-studio: an empty datagram is a message like any other
@@ -2092,21 +2099,57 @@ begin
   end;
 end;
 
+{ arti-studio: after Disconnect(False), what was sent before is still on its way, and the other side may still send.
+  Closing when something comes would cut off both, so this waits for the end of the other side. What the program does
+  not read is dropped, or the eventer would tell of it again and again. }
+procedure TLTcp.DropInput(aSocket: TLSocket);
+var
+  Buffer: array[0..16383] of Byte;
+  i: Integer;
+begin
+  i := 16; // the others wait
+  repeat
+    Dec(i);
+  until (aSocket.Get(Buffer, SizeOf(Buffer)) <= 0) or aSocket.Freeing or (i = 0);
+end;
+
+// arti-studio: what the program means with Get(aData, aSize) and GetMessage(msg) in OnReceive, when Disconnect(False)
+// has taken all sockets out of the list
+function TLTcp.SocketInEvent: TLSocket;
+begin
+  Result := GetValidSocket;
+  if not Assigned(Result) and Assigned(InEvent) and (InEvent.FConnection = Self) then
+    Result := InEvent;
+end;
+
 procedure TLTcp.ReceiveAction(aSocket: TLHandle);
+var
+  Outer: TLSocket;
 begin
   if (TLSocket(aSocket) = FRootSock) and (ssServerSocket in TLSocket(aSocket).SocketState) then
     AcceptAction(aSocket)
   else with TLSocket(aSocket) do begin
     if FConnectionStatus in [scConnected, scDisconnecting] then begin
       SetState(ssCanReceive);
-      if Assigned(FSession) then
-        FSession.ReceiveEvent(aSocket)
-      else
-        ReceiveEvent(aSocket);
+      FHasRead := False;
+      Outer := InEvent;
+      InEvent := TLSocket(aSocket);
+      try
+        if Assigned(FSession) then
+          FSession.ReceiveEvent(aSocket)
+        else
+          ReceiveEvent(aSocket);
+      finally
+        InEvent := Outer;
+      end;
 
       // arti-studio: the handler may have freed this connection with all its sockets
       if Freeing then Exit;
-      if not (FConnectionStatus = scConnected) then begin
+      if (FConnectionStatus = scDisconnecting) and not FHasRead then begin
+        DropInput(TLSocket(aSocket));
+        if Freeing then Exit;
+      end;
+      if not (FConnectionStatus in [scConnected, scDisconnecting]) then begin
         FLost := False;
         try
           DisconnectEvent(aSocket);
@@ -2197,7 +2240,7 @@ begin
   Result := 0;
 
   if not Assigned(aSocket) then
-    aSocket := GetValidSocket;
+    aSocket := SocketInEvent;
 
   if Assigned(aSocket) then
     Result := aSocket.Get(aData, aSize)
@@ -2210,7 +2253,7 @@ begin
   Result := 0;
 
   if not Assigned(aSocket) then
-    aSocket := GetValidSocket;
+    aSocket := SocketInEvent;
 
   if Assigned(aSocket) then
     Result := aSocket.GetMessage(msg)
