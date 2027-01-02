@@ -2571,6 +2571,7 @@ var
   App: TApp;
   Peers: array[0..5] of TEnd;
   I, First: Integer;
+  Start: QWord;
   Big: string;
 begin
   SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
@@ -2680,7 +2681,10 @@ begin
     Peers[0].Send(Request('GET /a.php?20000000'));
     Check(WaitFor(Peers[0], CRLF + CRLF), 'a big page');
     Peers[0].Pause(True);
+    { Until the page has filled all buffers up to the program }
     Settle(50);
+    Start := GetTickCount64;
+    while (Idle(20) > 2) and (GetTickCount64 - Start < MaxWait) do ;
     for I := 1 to 3 do
       Peers[I].Send(Request('GET /a.php?300'));
     for I := 1 to 3 do
