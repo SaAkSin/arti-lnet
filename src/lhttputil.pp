@@ -45,6 +45,11 @@ const
 type
   PSearchRec = ^TSearchRec;
 
+  // arti-studio: what the system knows a file or a folder by, whatever name leads to it
+  TFileID = record
+    Device, Number: qword;
+  end;
+
   function GMTToLocalTime(ADateTime: TDateTime): TDateTime;
   function LocalTimeToGMT(ADateTime: TDateTime): TDateTime;
   function HTTPFormatDateTime(const AFormat: string; ADateTime: TDateTime): string;
@@ -53,6 +58,7 @@ type
   function SeparatePath(var InPath: string; out ExtraPath: string; const Mode:Longint;
     ASearchRec: PSearchRec = nil): boolean;
   function CheckPermission(const ADocument: pchar): boolean;
+  function GetFileID(const AFileName: string; out AID: TFileID): boolean;
   function HTTPDecode(const AStr: string): string;
   function HTTPEncode(const AStr: string): string;
   function URLEncode(const aStr: string; const InQueryString: Boolean = False): string;
@@ -65,7 +71,7 @@ type
 implementation
 
 uses
-  lCommon, URIParser;
+  {$ifdef UNIX} BaseUnix, {$endif} {$ifdef WINDOWS} Windows, {$endif} lCommon, URIParser;
 
 const
   ShortDayNames: TWeekNameArray = ('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat');
@@ -287,22 +293,19 @@ end;
 
 function CheckPermission(const ADocument: pchar): boolean;
 var
-  lPos{$ifdef WINDOWS}, lStart{$endif}: pchar;
+  lPos: pchar;
 begin
   // arti-studio: '..' at the start was allowed, which opened the parent of the document root
   lPos := ADocument;
   repeat
     if (lPos[0] = '.') and (lPos[1] = '.') and (lPos[2] in ['/', '\', #0]) then
       exit(false);
-    {$ifdef WINDOWS}
-    lStart := lPos;
-    {$endif}
     while not (lPos^ in ['/', '\', #0]) do
     begin
       {$ifdef WINDOWS}
-      // arti-studio: Windows takes 'a.php.', 'a.php ' and 'a.php::$DATA' for 'a.php', which showed
-      // the source of a script
-      if (lPos^ = ':') or ((lPos^ in ['.', ' ']) and (lPos > lStart) and (lPos[1] in ['/', '\', #0])) then
+      // arti-studio: Windows takes 'a.php.', 'a.php ', 'a.php/.' and 'a.php::$DATA' for 'a.php',
+      // which showed the source of a script
+      if (lPos^ = ':') or ((lPos^ in ['.', ' ']) and (lPos[1] in ['/', '\', #0])) then
         exit(false);
       {$endif}
       inc(lPos);
@@ -311,6 +314,44 @@ begin
     inc(lPos);
   until false;
 end;
+
+// arti-studio: false when there is no such file, or when its file system has no numbers
+function GetFileID(const AFileName: string; out AID: TFileID): boolean;
+{$ifdef UNIX}
+var
+  lInfo: stat;
+begin
+  Result := fpStat(AFileName, lInfo) = 0;
+  if not Result then exit;
+  AID.Device := lInfo.st_dev;
+  AID.Number := lInfo.st_ino;
+  Result := AID.Number <> 0;
+end;
+{$else}
+{$ifdef WINDOWS}
+var
+  lHandle: THandle;
+  lInfo: BY_HANDLE_FILE_INFORMATION;
+begin
+  Result := false;
+  { a folder can only be opened with this flag }
+  lHandle := CreateFileW(pwidechar(unicodestring(AFileName)), 0, FILE_SHARE_READ or FILE_SHARE_WRITE
+    or FILE_SHARE_DELETE, nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+  if lHandle = INVALID_HANDLE_VALUE then exit;
+  if GetFileInformationByHandle(lHandle, lInfo) then
+  begin
+    AID.Device := lInfo.dwVolumeSerialNumber;
+    AID.Number := (qword(lInfo.nFileIndexHigh) shl 32) or lInfo.nFileIndexLow;
+    Result := AID.Number <> 0;
+  end;
+  CloseHandle(lHandle);
+end;
+{$else}
+begin
+  Result := false;
+end;
+{$endif}
+{$endif}
 
 function DecomposeURL(const URL: string; out Host, URI: string; out Port: Word): Boolean;
 var

@@ -128,8 +128,13 @@ type
     FWaitsFor: TPHPFastCGIHandler; // arti-studio: until it has a request for this one
     FNextWaiting: TFastCGIOutput;
     FInputDone: boolean;           // arti-studio: while it waited
+    FHandler: TPHPFastCGIHandler;  // arti-studio: nil when it has gone
+    FPrevOpen: TFastCGIOutput;
+    FNextOpen: TFastCGIOutput;
 
     procedure BeginRequest(ARequest: TLFastCGIRequest);
+    procedure DropRequest;
+    procedure HandlerGone;
     procedure AddEnvironment(const AName, AValue: string); override;
     procedure CGIOutputError; override;
     procedure DoneInput; override;
@@ -152,6 +157,7 @@ type
   TCGIHandler = class(TURIHandler)
   protected
     function HandleURI(ASocket: TLHTTPServerSocket): TOutputItem; override;
+    function TakesFile(const ARoot, AFileName: string): boolean; override;
   public
     FCGIRoot: string;
     FEnvPath: string;
@@ -224,9 +230,12 @@ type
     FWaitingCount: integer;
     FWaitingMax: integer;
     FBeginning: boolean;
+    FOpen: TFastCGIOutput; // arti-studio: the first of all pages, also of those that wait
 
+    procedure AddOpen(AOutput: TFastCGIOutput);
     procedure AddWaiting(AOutput: TFastCGIOutput);
     procedure PoolFree(Sender: TObject);
+    procedure RemoveOpen(AOutput: TFastCGIOutput);
     procedure RemoveWaiting(AOutput: TFastCGIOutput);
     function  GetAppEnv: string;
     function  GetAppName: string;
@@ -367,6 +376,44 @@ begin
     Result := nil;
 end;
 
+// arti-studio: './cgi/a', 'cgi\a' and '%2Fcgi/a' do not begin with the prefix, and neither do 'CGI/a'
+// where that is the same, a link to the folder, or its short name on Windows. So the system is asked
+// which folder it is.
+function TCGIHandler.TakesFile(const ARoot, AFileName: string): boolean;
+var
+  lFolder, lName: string;
+  lFolderID, lPrefixID, lID: TFileID;
+  lHasPrefix: boolean;
+  I: integer;
+
+  function Same(const A, B: TFileID): boolean;
+  begin
+    Result := (A.Number = B.Number) and (A.Device = B.Device);
+  end;
+
+begin
+  Result := false;
+  lFolder := ARoot+FScriptPathPrefix;
+  DoDirSeparators(lFolder);
+  lHasPrefix := GetFileID(lFolder, lPrefixID);
+  { the prefix may end with the beginning of a name }
+  I := LastDelimiter(PathDelim, lFolder);
+  lName := Copy(lFolder, I+1, Length(lFolder));
+  SetLength(lFolder, I);
+  if not GetFileID(lFolder, lFolderID) then exit;
+  for I := Length(ARoot) to Length(AFileName) do
+    if (I = Length(AFileName)) or (AFileName[I] in AllowDirectorySeparators) then
+    begin
+      if not GetFileID(Copy(AFileName, 1, I), lID) then continue;
+      if lHasPrefix and Same(lID, lPrefixID) then
+        exit(true);
+      if Same(lID, lFolderID)
+        and ({$if defined(WINDOWS) or defined(DARWIN)}StrLIComp{$else}StrLComp{$endif}
+          (pchar(AFileName)+I, pchar(lName), Length(lName)) = 0) then
+        exit(true);
+    end;
+end;
+
 constructor TFileHandler.Create;
 begin
   inherited;
@@ -486,6 +533,10 @@ begin
     { requested a directory, but no source to show }
     if not lDirIndexFound then exit;
   end;
+  // arti-studio: another way to write the address of a script showed its source
+  if TLHTTPServer(ASocket.Creator).FileIsTaken(Self, ASocket,
+      IncludeTrailingPathDelimiter(DocumentRoot), lDocRequest.Document) then
+    exit;
 
   lHandler := FDocHandlerList;
   while lHandler <> nil do
@@ -541,11 +592,42 @@ begin
 end;
 
 destructor TPHPFastCGIHandler.Destroy;
+var
+  lOutput: TFastCGIOutput;
 begin
   inherited;
   while FWaiting <> nil do
     RemoveWaiting(FWaiting);
+  // arti-studio: the pages went on with requests that are freed here
+  while FOpen <> nil do
+  begin
+    lOutput := FOpen;
+    RemoveOpen(lOutput);
+    lOutput.HandlerGone;
+  end;
   FPool.Free;
+end;
+
+procedure TPHPFastCGIHandler.AddOpen(AOutput: TFastCGIOutput);
+begin
+  AOutput.FHandler := Self;
+  AOutput.FNextOpen := FOpen;
+  if FOpen <> nil then
+    FOpen.FPrevOpen := AOutput;
+  FOpen := AOutput;
+end;
+
+procedure TPHPFastCGIHandler.RemoveOpen(AOutput: TFastCGIOutput);
+begin
+  if FOpen = AOutput then
+    FOpen := AOutput.FNextOpen
+  else
+    AOutput.FPrevOpen.FNextOpen := AOutput.FNextOpen;
+  if AOutput.FNextOpen <> nil then
+    AOutput.FNextOpen.FPrevOpen := AOutput.FPrevOpen;
+  AOutput.FPrevOpen := nil;
+  AOutput.FNextOpen := nil;
+  AOutput.FHandler := nil;
 end;
 
 procedure TPHPFastCGIHandler.AddWaiting(AOutput: TFastCGIOutput);
@@ -671,6 +753,7 @@ begin
     if (fcgiRequest <> nil) or (FWaitingCount < FWaitingMax) then
     begin
       lOutput := TFastCGIOutput.Create(ARequest.Socket);
+      AddOpen(lOutput);
       lOutput.FDocumentRoot := FFileHandler.DocumentRoot;
       lOutput.FScriptName := ARequest.URIPath;
       lOutput.FScriptFileName := ARequest.Document;
@@ -960,6 +1043,8 @@ end;
 
 procedure TCGIOutput.WriteCGIBlock;
 begin
+  // arti-studio: nobody waits for it, and the server may be gone as well
+  if not FSocket.Connected then exit;
   { CGI process has output pending, we can write a block to socket }
   if FParsingHeaders then
   begin
@@ -1155,15 +1240,38 @@ destructor TFastCGIOutput.Destroy;
 begin
   if FWaitsFor <> nil then
     FWaitsFor.RemoveWaiting(Self);
-  if FRequest <> nil then
-  begin
-    FRequest.OnInput := nil;
-    FRequest.OnOutput := nil;
-    FRequest.OnStderr := nil;
-    FRequest.OnEndRequest := nil;
-    FRequest.AbortRequest;
-  end;
+  if FHandler <> nil then
+    FHandler.RemoveOpen(Self);
+  DropRequest;
   inherited;
+end;
+
+procedure TFastCGIOutput.DropRequest;
+var
+  lRequest: TLFastCGIRequest;
+begin
+  if FRequest = nil then exit;
+  lRequest := FRequest;
+  FRequest := nil;
+  lRequest.OnInput := nil;
+  lRequest.OnOutput := nil;
+  lRequest.OnStderr := nil;
+  lRequest.OnEndRequest := nil;
+  lRequest.AbortRequest;
+end;
+
+// arti-studio: nobody answers anymore, and a part of the page must not look like the whole one. The
+// connection ends, as the next request could be one for the same handler.
+procedure TFastCGIOutput.HandlerGone;
+begin
+  EnterEvent;
+  try
+    DropRequest;
+    if FSocket.Connected then
+      FSocket.Disconnect;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TFastCGIOutput.AddEnvironment(const AName, AValue: string);

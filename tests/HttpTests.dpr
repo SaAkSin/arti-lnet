@@ -7,7 +7,7 @@ program HttpTests;
 {$APPTYPE CONSOLE}
 
 uses
-  {$ifdef UNIX} BaseUnix, {$endif}
+  {$ifdef UNIX} BaseUnix, {$endif} {$ifdef WINDOWS} Windows, {$endif}
   SysUtils, Classes, Math, Types, lCommon, Sockets, Testing, lEvents, lNet, lNetSSL, lHTTP, lHTTPUtil, lWebServer,
   lProcess, lFastCGI, FastCGI_Base, lStrBuffer, lSpawnFCGI;
 
@@ -17,6 +17,7 @@ const
 
 type
   TLHTTPStatusArray = array of TLHTTPStatus;
+  TTestTLS = procedure(Mine, Its: TLSession);
 
   { One end of a connection that sends and gets bytes as they are }
   TEnd = class
@@ -60,6 +61,7 @@ type
     Next: string;       // asks for this when an answer is done
     Take: Integer;      // so many bytes at most at a time, 0 for all
     Stops: Boolean;     // closes the connection when a part of the answer comes
+    Quits: Boolean;     // the same when an answer is done
     Failed: TLHTTPClientError;
     Status: TLHTTPStatus;
     constructor Create(APort: Word);
@@ -81,6 +83,8 @@ type
     procedure DoneInput; override;
     function HandleInput(ABuffer: PChar; ASize: Integer): Integer; override;
     function FillBuffer: TWriteBlockStatus; override;
+  public
+    procedure Answer;
   end;
 
   TForm = class(TFormOutput)
@@ -89,6 +93,7 @@ type
   end;
 
 var
+  Later: TPage;       // has not answered yet
   Loop: TLEventer;
   Dir: string;        // with a folder root for the server
   KeyFile: string;
@@ -266,6 +271,7 @@ var
 begin
   Log := Log + 'done' + IntToStr(Socket.ResponseStatusCode) + ' ';
   Status := Socket.ResponseStatus;
+  if Quits then Http.Disconnect;
   if Next = '' then Exit;
   URI := Next;
   Next := '';
@@ -281,6 +287,8 @@ end;
 procedure TClient.Error(const Text: string; Socket: TLSocket);
 begin
   Log := Log + 'error ';
+  if Socket <> nil then
+    Failed := TLHTTPClientSocket(Socket).Error;
 end;
 
 { The common things }
@@ -460,11 +468,17 @@ type
     Handler: THandler;
     Port: Word;
     Errors: string;
+    Closes: Integer;
+    Act: string;          // what OnAccess does once: soft for Disconnect(False), server for freeing the
+                          // server, all for freeing what belongs to it as well
     Cgi: TCGIHandler;
     Php: TPHPCGIHandler;
     constructor Create(Session: TLSession = nil);
     destructor Destroy; override;
     procedure Error(const Text: string; Socket: TLSocket);
+    procedure Disconnected(Socket: TLSocket);
+    procedure Access(Text: string);
+    procedure FreeHandlers; virtual;
     function Ask(const Text: string; const Until_: string = ''): string;
   end;
 
@@ -475,6 +489,8 @@ begin
   if Session <> nil then
     Http.Session := Session;
   Http.OnError := Error;
+  Http.OnDisconnect := Disconnected;
+  Http.OnAccess := Access;
   { The one that came last is asked first. }
   Handler := THandler.Create;
   Http.RegisterHandler(Handler);
@@ -496,16 +512,42 @@ end;
 destructor TServer.Destroy;
 begin
   Http.Free;
-  Files.Free;
-  Php.Free;
-  Cgi.Free;
-  Handler.Free;
+  FreeHandlers;
   inherited Destroy;
+end;
+
+procedure TServer.FreeHandlers;
+begin
+  FreeAndNil(Files);
+  FreeAndNil(Php);
+  FreeAndNil(Cgi);
+  FreeAndNil(Handler);
 end;
 
 procedure TServer.Error(const Text: string; Socket: TLSocket);
 begin
   Errors := Errors + Text + '; ';
+end;
+
+procedure TServer.Disconnected(Socket: TLSocket);
+begin
+  Inc(Closes);
+end;
+
+procedure TServer.Access(Text: string);
+var
+  What: string;
+begin
+  What := Act;
+  Act := '';
+  if What = 'soft' then
+    Http.Disconnect(False)
+  else if What <> '' then
+  begin
+    FreeAndNil(Http);
+    if What = 'all' then
+      FreeHandlers;
+  end;
 end;
 
 { What the server answers to this on a new connection, until this text comes or it closes }
@@ -558,6 +600,14 @@ begin
 end;
 
 procedure TPage.DoneInput;
+begin
+  if What = 'later' then
+    Later := Self
+  else
+    Answer;
+end;
+
+procedure TPage.Answer;
 begin
   TLHTTPServerSocket(Socket).StartResponse(Self);
 end;
@@ -1058,6 +1108,260 @@ begin
   end;
 end;
 
+{ The folder of the scripts is in the one of the files. There are many ways to write the address of a script, and none
+  of them shows its source. }
+procedure TestScriptSource;
+const
+  Close = 'Connection: close' + CRLF;
+  Source = 'PASSWORD';
+var
+  Server: TServer;
+  Root, Folder: string;
+  {$ifdef WINDOWS}
+  Short: array[0..MAX_PATH] of Char;
+  {$endif}
+
+  function Get(const Path: string; const Method: string = 'GET'): string;
+  begin
+    Result := Server.Ask(Request(Method + ' ' + Path, Close));
+    CheckHas('HTTP/1.1 ', Result, Path + ' has an answer');
+  end;
+
+  { How it is run does not matter. Windows cannot. }
+  procedure Hidden(const Path: string);
+  begin
+    CheckEquals(0, Pos(Source, Get(Path)), Path + ' does not show the source');
+    { HEAD would tell the length of it. }
+    CheckEquals(0, Pos(Format('Content-Length: %d' + CRLF, [Length(Source)]), Get(Path, 'HEAD')), 'HEAD ' + Path);
+  end;
+
+  procedure Shown(const Path, Text: string);
+  begin
+    CheckEquals(Text, Body(Get(Path)), Path);
+  end;
+
+  procedure Scripts(const Prefix, CgiRoot: string);
+  begin
+    Server.Cgi.FScriptPathPrefix := Prefix;
+    Server.Cgi.FCGIRoot := CgiRoot;
+  end;
+
+begin
+  Root := Dir + 'root' + PathDelim;
+  Folder := Root + 'sub' + PathDelim + 'scripts-here' + PathDelim;
+  SaveText(Folder + 'run', Source);
+  SaveText(Folder + 'page.php', Source);
+  SaveText(Folder + 'more' + PathDelim + 'index.html', Source);
+  SaveText(Root + 'run-one', Source);
+  SaveText(Root + 'sub' + PathDelim + 'page.php', Source);
+  SaveText(Root + 'sub' + PathDelim + 'run', 'a file');
+  SaveText(Root + 'sub' + PathDelim + 'scripts-her', 'another file');
+  SaveText(Root + '.well-known' + PathDelim + 'x', 'well known');
+  SaveText(Root + '..two' + PathDelim + '.hidden', 'dots');
+  {$ifdef UNIX}
+  fpSymlink(PChar(ExcludeTrailingPathDelimiter(Folder)), PChar(Root + 'link'));
+  {$endif}
+  Fresh;
+  Server := TServer.Create;
+  try
+    { It would answer everything else. }
+    Server.Handler.Methods := [];
+    Server.Files.DirIndexList.Add('index.html');
+    Shown('/sub/run', 'a file');
+    { The one that is asked last would give out files that nobody else takes. }
+    Scripts('sub/scripts-here/', Folder);
+    Hidden('/sub/scripts-here/run');
+    Hidden('//sub/scripts-here//run');
+    Hidden('/./sub/scripts-here/run');
+    Hidden('/%2e/sub/scripts-here/run');
+    Hidden('/sub/./scripts-here/./run');
+    Hidden('/sub//scripts-here/run');
+    Hidden('/%2Fsub/scripts-here/run');
+    Hidden('/%2F./%5C.%5Csub/scripts-here/run');
+    Hidden('/sub\scripts-here\run');
+    Hidden('/sub%5Cscripts-here%5Crun');
+    Hidden('/sub%5Cscripts-here/run/and/more');
+    Hidden('/SUB/Scripts-Here/RUN');
+    Hidden('/sub/scripts-here%2E/run');
+    Hidden('/sub/scripts-here%20/run');
+    Hidden('/sub%5Cscripts-here/run%2E');
+    Hidden('/sub%5Cscripts-here/run%20');
+    Hidden('/sub%5Cscripts-here/run/.');
+    Hidden('/sub%5Cscripts-here/run::$DATA');
+    Hidden('/sub/scripts-here::$INDEX_ALLOCATION/run');
+    Hidden('/sub%5Cscripts-here/more/');
+    Hidden('/SUB/scripts-here/more/');
+    Hidden('/link/run');
+    Hidden('/link/more/');
+    {$ifdef WINDOWS}
+    if (GetShortPathName(PChar(Folder), @Short[0], MAX_PATH) > 0) and
+      not SameText(ExcludeTrailingPathDelimiter(Short), ExcludeTrailingPathDelimiter(Folder)) then
+      Hidden('/sub/' + ExtractFileName(ExcludeTrailingPathDelimiter(Short)) + '/run')
+    else
+      WriteLn('there are no short names here');
+    {$endif}
+    { A page of PHP is a script as well. }
+    Hidden('/sub%5Cscripts-here/page.php');
+    Hidden('/sub/page.php');
+    Hidden('/sub/page.php/');
+    Hidden('/sub/page.php/.');
+    Hidden('/sub/page.php/./more');
+    Hidden('/sub/page.php%5C.');
+    Hidden('/sub/page.php/%20');
+    Hidden('/sub/page.PHP');
+    Hidden('/sub/page.php%2E');
+    Hidden('/sub/page.php%20');
+    Hidden('/sub/page.php%20.');
+    Hidden('/sub/page.php::$DATA');
+    Hidden('/sub/page.ph%3F');
+    Hidden('/sub/page.ph*');
+    Hidden('/sub/page.php%00.txt');
+    { Files go on. }
+    Shown('/sub/run', 'a file');
+    Shown('/sub/scripts-her', 'another file');
+    Shown('/sub%5Crun', 'a file');
+    Shown('/.well-known/x', 'well known');
+    Shown('/..two/.hidden', 'dots');
+    {$ifdef UNIX}
+    Shown('/./sub/run', 'a file');
+    {$endif}
+    { Without the last slash, which a handler does not need }
+    Scripts('sub/scripts-here', ExcludeTrailingPathDelimiter(Folder));
+    Hidden('/sub/scripts-here/run');
+    Hidden('/./sub/scripts-here/run');
+    Hidden('/SUB/scripts-here/run');
+    Hidden('/link/run');
+    Shown('/sub/scripts-her', 'another file');
+    { One script }
+    Scripts('run-one', Root + 'run-one');
+    Hidden('/run-one');
+    Hidden('/./run-one');
+    Hidden('/%2Frun-one');
+    Hidden('/RUN-ONE');
+    Shown('/sub/run', 'a file');
+    { The beginning of a name }
+    Scripts('run-', Root + 'run-');
+    Hidden('/run-one');
+    Hidden('/.//run-one');
+    Hidden('/%2Frun-one');
+    Hidden('/RUN-one');
+    Shown('/sub/run', 'a file');
+    { The scripts are somewhere else, and the folder has files. Who is asked first has it. }
+    Scripts('sub/', Dir + 'cgi' + PathDelim);
+    CheckHas(' 404 ', Get('/sub/run'), 'the scripts first');
+    Server.Cgi.Methods := [hmPost];
+    Shown('/sub/run', 'a file');
+    CheckHas(' 403 ', Get('/sub/../run-one'), 'the folder above');
+  finally
+    Server.Free;
+    Done;
+    {$ifdef UNIX}
+    fpUnlink(PChar(Root + 'link'));
+    {$endif}
+    DeleteFile(Folder + 'run');
+    DeleteFile(Folder + 'page.php');
+    DeleteFile(Folder + 'more' + PathDelim + 'index.html');
+    RemoveDir(Folder + 'more');
+    RemoveDir(Folder);
+    DeleteFile(Root + 'run-one');
+    DeleteFile(Root + 'sub' + PathDelim + 'page.php');
+    DeleteFile(Root + 'sub' + PathDelim + 'run');
+    DeleteFile(Root + 'sub' + PathDelim + 'scripts-her');
+    RemoveDir(Root + 'sub');
+    DeleteFile(Root + '.well-known' + PathDelim + 'x');
+    RemoveDir(Root + '.well-known');
+    DeleteFile(Root + '..two' + PathDelim + '.hidden');
+    RemoveDir(Root + '..two');
+  end;
+end;
+
+{ The server closes the connection after its answer while the visitor still sends. He gets all of it, also when he
+  reads slowly. A system that closes a socket with unread input tells the other side to forget what is on its way. }
+procedure EarlyAnswer(Mine, Its: TLSession);
+const
+  Size = 3000000;
+var
+  Server: TServer;
+  Peer: TEnd;
+  Input, Text: string;
+  Count: Integer;
+  Start: QWord;
+  Kind: string;
+begin
+  Input := LongText(Size);
+  SaveText(Dir + 'root' + PathDelim + 'big.txt', Input);
+  Fresh;
+  Server := TServer.Create(Its);
+  Peer := nil;
+  try
+    Count := Server.Http.Count;
+    for Kind in TStringDynArray.Create('/big.txt HTTP/1.1', '/big.txt HTTP/1.0', '/..\a HTTP/1.1') do
+    begin
+      FreeAndNil(Peer);
+      Peer := TEnd.Connect(Server.Port, Mine);
+      Settle(20);
+      Peer.Send('GET ' + Kind + CRLF + 'Host: a' + CRLF + 'Connection: close' + CRLF +
+        'Content-Length: 30000000' + CRLF + CRLF + Input);
+      { He has more to send as long as the connection is there, and reads a bit now and then. }
+      Start := GetTickCount64;
+      while (Peer.Closes = 0) and (GetTickCount64 - Start < MaxWait) do
+      begin
+        Peer.Pause(True);
+        Settle(0);
+        Settle(0);
+        if Peer.Closes > 0 then Break;
+        Peer.Pause(False);
+        Settle(0);
+      end;
+      Text := Peer.Got;
+      Check(Peer.Closes > 0, Kind + ': the server closes');
+      if Kind[2] = 'b' then
+        CheckSame(Input, Body(Text), Kind + ': the page')
+      else
+        CheckHas('</html>', Text, Kind + ': an error');
+      CheckEquals('', Peer.Errors, Kind + ': errors of the visitor');
+      Start := GetTickCount64;
+      while (Server.Http.Count > Count) and (GetTickCount64 - Start < MaxWait) do
+        Loop.CallAction;
+      CheckEquals(Count, Server.Http.Count, Kind + ': connections');
+    end;
+    CheckEquals('', Server.Errors, 'errors of the server');
+  finally
+    Peer.Free;
+    Server.Free;
+    Done;
+    DeleteFile(Dir + 'root' + PathDelim + 'big.txt');
+  end;
+end;
+
+procedure TestEarlyAnswer;
+begin
+  EarlyAnswer(nil, nil);
+end;
+
+{ With a session for the visitors and one for the server }
+procedure WithTLS(Test: TTestTLS);
+var
+  Mine, Its: TLSSLSession;
+begin
+  Its := TLSSLSession.Create(nil);
+  Mine := TLSSLSession.Create(nil);
+  try
+    Its.KeyFile := KeyFile;
+    Its.SSLActive := True;
+    Mine.SSLActive := True;
+    Test(Mine, Its);
+  finally
+    Mine.Free;
+    Its.Free;
+  end;
+end;
+
+procedure TestEarlyAnswerTLS;
+begin
+  WithTLS(EarlyAnswer);
+end;
+
 { The client }
 
 { The client of the library asks once, and gets this as the answer }
@@ -1317,6 +1621,63 @@ begin
     WaitLog(Client, 'disconnect');
     CheckEquals('headers done200 error disconnect ', Client.Log, 'one of two');
     Check(Client.Failed = ceIncompleteResponse, 'the other one is missing');
+  finally
+    Client.Free;
+    Web.Free;
+  end;
+  { The same when OnDoneInput asks for another one, which opens a new connection. At first the server says that it
+    closes, and then it only closes. }
+  for I := 1 to 2 do
+  begin
+    Web := TEnd.Listen;
+    Client := TClient.Create(Web.Port);
+    try
+      Client.Ask('/1');
+      Check(WaitFor(Web, '/1'), 'one');
+      Client.Ask('/2');
+      Check(WaitFor(Web, '/2'), 'two');
+      Client.Next := '/3';
+      if I = 1 then
+        Web.Send(Ok + 'Connection: close' + CRLF + Two)
+      else
+        Web.SendAndClose(Ok + CRLF + 'up to the end');
+      Check(WaitFor(Web, '/3'), 'three');
+      CheckEquals('headers done200 error ', Client.Log, 'the one in between is lost');
+      Check(Client.Failed = ceIncompleteResponse, 'why');
+      CheckEquals(1, Client.Http.PendingResponses, 'the new one is missing');
+      Web.Send(Ok + Two);
+      Check(WaitLog(Client, 'error headers done200'), 'the answer to the new one');
+      CheckEquals(0, Client.Http.PendingResponses, 'none is missing at the end');
+    finally
+      Client.Free;
+      Web.Free;
+    end;
+  end;
+  { It is no error when the program does not want the others anymore. }
+  Web := TEnd.Listen;
+  Client := TClient.Create(Web.Port);
+  try
+    Client.Ask('/1');
+    Check(WaitFor(Web, '/1'), 'one');
+    Client.Ask('/2');
+    Check(WaitFor(Web, '/2'), 'two');
+    Client.Quits := True;
+    Web.Send(Ok + 'Connection: close' + CRLF + Two);
+    Check(WaitLog(Client, 'done200'), 'the first answer');
+    Settle;
+    CheckEquals('headers done200 ', Client.Log, 'the program has ended it in OnDoneInput');
+    { It ends the connection, but waits for the other side. }
+    Client.Quits := False;
+    Client.Log := '';
+    Web.Got := '';
+    Web.Closes := 0;
+    Client.Ask('/4');
+    Check(WaitFor(Web, '/4'), 'a request on a new connection');
+    Client.Http.Disconnect(False);
+    Web.Send(Ok + Two + Ok + Two);
+    Check(WaitClosed(Web), 'the server notices it');
+    Settle;
+    CheckEquals('disconnect ', Client.Log, 'the program has ended it with Disconnect(False)');
   finally
     Client.Free;
     Web.Free;
@@ -2144,14 +2505,15 @@ type
   TAppServer = class(TServer)
     App: TApp;
     Fcgi: TPHPFastCGIHandler;
-    constructor Create;
+    constructor Create(Session: TLSession = nil);
     destructor Destroy; override;
+    procedure FreeHandlers; override;
   end;
 
-constructor TAppServer.Create;
+constructor TAppServer.Create(Session: TLSession);
 begin
   App := TApp.Create;
-  inherited Create;
+  inherited Create(Session);
   Files.Methods := Files.Methods + [hmPost];
   Fcgi := TPHPFastCGIHandler.Create;
   Files.RegisterHandler(Fcgi);
@@ -2163,8 +2525,13 @@ end;
 destructor TAppServer.Destroy;
 begin
   inherited Destroy;
-  Fcgi.Free;
   App.Free;
+end;
+
+procedure TAppServer.FreeHandlers;
+begin
+  inherited FreeHandlers;
+  FreeAndNil(Fcgi);
 end;
 
 function WaitRequests(App: TApp; Count: Integer): Boolean;
@@ -2570,6 +2937,7 @@ var
   Server: TAppServer;
   App: TApp;
   Peers: array[0..5] of TEnd;
+  Odd: TEnd;
   I, First: Integer;
   Start: QWord;
   Big: string;
@@ -2580,6 +2948,7 @@ begin
   Fresh;
   Server := TAppServer.Create;
   App := Server.App;
+  Odd := nil;
   FillChar(Peers, SizeOf(Peers), 0);
   try
     for I := 0 to 5 do
@@ -2630,6 +2999,14 @@ begin
     CheckEquals(2, HowOften(' 200 OK', Peers[0].Got), 'two answers');
     Delete(Peers[0].Got, 1, Pos('HTTP/1.1 ', Peers[0].Got, 2) - 1);
     CheckEquals(LongText(300), Unchunk(Peers[0].Got), 'the page of GET');
+    { The next request is wrong. The program does not get the body of it. }
+    Odd := TEnd.Connect(Server.Port);
+    Odd.Send(Request('HEAD /a.php?300') + Request('POST /a.php', 'Content-Length: +3' + CRLF) + 'abc' +
+      Request('GET /small.txt'));
+    Check(WaitFor(Odd, ' 400 '), 'HEAD and a wrong request at once');
+    CheckHas(' 200 OK', Odd.Got, 'the answer to HEAD');
+    Settle(20);
+    CheckEquals('', App.Errors, 'what the program complains about after HEAD');
     { A visitor who has gone is noticed while the program says nothing. }
     App.Manual := True;
     First := Length(App.Requests);
@@ -2660,6 +3037,7 @@ begin
         Check(WaitFor(Peers[I], ' 500 '), 'an answer without the program');
     CheckEquals('', App.Errors, 'what the program complains about');
   finally
+    Odd.Free;
     for I := 0 to 5 do
       Peers[I].Free;
     Server.Free;
@@ -2700,6 +3078,214 @@ begin
     Server.Free;
     Done;
   end;
+end;
+
+{ Visitors in all states: the first one waits for a page of the program, the second one has got a part of one, the
+  third one still sends, and the fourth one waits for his turn. The fifth one waits for a script, and the sixth one
+  reads nothing for now, but has sent another request already. The last one waits for a page of this program. None of
+  them sees that the server closes. }
+type
+  TPeers = array[0..6] of TEnd;
+
+procedure Visit(Server: TAppServer; Session: TLSession; out Peers: TPeers; Clients: Integer);
+var
+  I: Integer;
+begin
+  Server.App.Manual := True;
+  Server.Fcgi.Pool.ClientsMax := Clients;
+  Server.App.Values := Pair('FCGI_MPXS_CONNS', '0') + Pair('FCGI_MAX_REQS', '1') +
+    Pair('FCGI_MAX_CONNS', IntToStr(Clients));
+  for I := 0 to High(Peers) do
+  begin
+    Peers[I] := TEnd.Connect(Server.Port, Session);
+    Settle(10);
+  end;
+  Peers[0].Send(Request('GET /a.php?0'));
+  Check(WaitRequests(Server.App, 1), 'the first one');
+  Peers[1].Send(Request('GET /a.php?1') + Request('GET /small.txt'));
+  if Clients > 1 then
+  begin
+    Check(WaitRequests(Server.App, 2), 'the second one');
+    Server.App.Say(1, FcgiText + LongText(300000));
+    Check(WaitFor(Peers[1], ' 300 '), 'a part of his page');
+  end;
+  Peers[2].Send(Request('POST /a.php?2', 'Content-Length: 100000' + CRLF) + LongText(50000));
+  Settle(10);
+  Peers[3].Send(Request('GET /a.php?3'));
+  {$ifdef UNIX}
+  DeleteFile(Dir + 'cgi' + PathDelim + 'go');
+  SaveScript('late', WaitGo + Header + 'echo late');
+  Peers[4].Send(Request('GET /cgi/late'));
+  {$else}
+  Peers[4].Send(Request('GET /a.php?4'));
+  {$endif}
+  Peers[6].Send(Request('GET /later/5'));
+  Peers[5].Pause(True);
+  Peers[5].Send(Request('GET /add/20000000'));
+  Settle;
+  Peers[5].Send(Request('GET /small.txt'));
+  Settle;
+  for I := 0 to High(Peers) do
+    Check(Peers[I].Ready, 'he is still there');
+  for I := 0 to High(Peers) do
+    Peers[I].Pause(True);
+end;
+
+procedure Soft(Mine, Its: TLSession);
+var
+  Server: TAppServer;
+  Peers: TPeers;
+  Last: TEnd;
+  I, Round: Integer;
+  Start: QWord;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  SaveText(Dir + 'root' + PathDelim + 'small.txt', 'small');
+  for Round := 1 to 4 do
+  begin
+    Fresh;
+    Server := TAppServer.Create(Its);
+    Last := nil;
+    FillChar(Peers, SizeOf(Peers), 0);
+    try
+      Visit(Server, Mine, Peers, Round);
+      if Round mod 2 = 1 then
+        Server.Http.Disconnect(False)
+      else
+      begin
+        Server.Act := 'soft';
+        Last := TEnd.Connect(Server.Port, Mine);
+        Last.Send(Request('GET /small.txt'));
+        Check(WaitFor(Last, 'small'), 'a page before the end');
+      end;
+      { Now the programs answer. }
+      Later.Answer;
+      for I := 0 to High(Server.App.Requests) do
+      begin
+        Server.App.Say(I, FcgiText + 'late');
+        Server.App.Finish(I);
+      end;
+      {$ifdef UNIX}
+      SaveText(Dir + 'cgi' + PathDelim + 'go', '');
+      {$endif}
+      Settle;
+      Check(Idle < 20, 'the server has nothing to do');
+      for I := 0 to High(Peers) do
+      begin
+        { One goes without reading anything. }
+        if I = 3 then
+          FreeAndNil(Peers[I])
+        else
+        begin
+          Peers[I].Pause(False);
+          Check(WaitClosed(Peers[I]), 'he sees the end');
+        end;
+      end;
+      Start := GetTickCount64;
+      while (Server.Closes < Length(Peers) + Ord(Last <> nil)) and (GetTickCount64 - Start < MaxWait) do
+        Loop.CallAction;
+      CheckEquals(Length(Peers) + Ord(Last <> nil), Server.Closes, 'the server notices that all have gone');
+      CheckEquals('', Server.Errors, 'errors');
+    finally
+      for I := 0 to High(Peers) do
+        Peers[I].Free;
+      Last.Free;
+      Server.Free;
+      Done;
+    end;
+  end;
+  {$ifdef UNIX}
+  DeleteScripts;
+  {$endif}
+end;
+
+{ The program frees the server and what belongs to it while there are visitors, in any order, also in an event. }
+procedure FreeAll(Mine, Its: TLSession);
+var
+  Server: TAppServer;
+  Peers: TPeers;
+  Last: TEnd;
+  I, Round: Integer;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  SaveText(Dir + 'root' + PathDelim + 'small.txt', 'small');
+  for Round := 1 to 12 do
+  begin
+    Fresh;
+    Server := TAppServer.Create(Its);
+    Last := nil;
+    FillChar(Peers, SizeOf(Peers), 0);
+    try
+      Visit(Server, Mine, Peers, 1 + Round mod 3);
+      case (Round - 1) div 3 of
+        0: FreeAndNil(Server.Http);
+        1:
+        begin
+          Server.FreeHandlers;
+          { The pages of the program end, although the server goes on. }
+          for I := 0 to 3 do
+          begin
+            Peers[I].Pause(False);
+            Check(WaitClosed(Peers[I]), 'his page ends with the handler');
+          end;
+        end;
+      else
+        Last := TEnd.Connect(Server.Port, Mine);
+        Settle(20);
+        Server.Act := 'all';
+        if Round > 9 then
+          Server.Act := 'server';
+        Last.Send(Request('GET /small.txt'));
+        { What the programs answer comes at the same time. }
+        for I := 0 to High(Server.App.Requests) do
+          Server.App.Say(I, FcgiText + 'late');
+        {$ifdef UNIX}
+        SaveText(Dir + 'cgi' + PathDelim + 'go', '');
+        Sleep(50);
+        {$endif}
+        WaitClosed(Last);
+        Check(Server.Http = nil, 'it was freed in an event');
+      end;
+      Server.FreeHandlers;
+      FreeAndNil(Server.Http);
+      for I := 0 to High(Peers) do
+      begin
+        if Peers[I].Ready then
+          Peers[I].Pause(False);
+        Check(WaitClosed(Peers[I]), 'he sees the end');
+      end;
+      CheckEquals('', Server.App.Errors, 'what the program complains about');
+    finally
+      for I := 0 to High(Peers) do
+        Peers[I].Free;
+      Last.Free;
+      Server.Free;
+      Done;
+    end;
+  end;
+  {$ifdef UNIX}
+  DeleteScripts;
+  {$endif}
+end;
+
+procedure TestSoft;
+begin
+  Soft(nil, nil);
+end;
+
+procedure TestSoftTLS;
+begin
+  WithTLS(Soft);
+end;
+
+procedure TestFree;
+begin
+  FreeAll(nil, nil);
+end;
+
+procedure TestFreeTLS;
+begin
+  WithTLS(FreeAll);
 end;
 
 { PHP ends the connection after it has answered what it can do. Other programs may end it at once, or
@@ -3035,13 +3621,18 @@ begin
   Run('requests', TestRequests);
   Run('add', TestAdd);
   Run('forms', TestForms);
+  Run('the source of scripts', TestScriptSource);
+  Run('an answer before the end of the request', TestEarlyAnswer);
   Run('status of an answer', TestStatus);
   Run('bodies of answers', TestBodies);
   Run('requests one after another', TestPipeline);
   Run('an upload', TestUpload);
   Run('the rest', TestRest);
   if (KeyFile <> '') and (KeyFile <> '-') then
+  begin
     Run('TLS', TestTLS);
+    Run('TLS and an early answer', TestEarlyAnswerTLS);
+  end;
   {$ifdef UNIX}
   Run('scripts', TestCGI);
   {$endif}
@@ -3049,6 +3640,13 @@ begin
   Run('FastCGI with one connection', TestFastCGIKept);
   Run('FastCGI with two uploads at once', TestFastCGITwoUploads);
   Run('FastCGI with many visitors', TestFastCGIWaiting);
+  Run('Disconnect(False)', TestSoft);
+  Run('the end of the server', TestFree);
+  if (KeyFile <> '') and (KeyFile <> '-') then
+  begin
+    Run('TLS and Disconnect(False)', TestSoftTLS);
+    Run('TLS and the end of the server', TestFreeTLS);
+  end;
   Run('FastCGI like PHP', TestFastCGIPhp);
   Run('FastCGI and orders', TestFastCGITwice);
   Run('FastCGI without a program', TestFastCGINone);

@@ -416,6 +416,9 @@ type
   protected
     function HandleURI(ASocket: TLHTTPServerSocket): TOutputItem; virtual; abstract;
     procedure RegisterWithEventer(AEventer: TLEventer); virtual;
+    // arti-studio: whether this file in the folder ARoot is one that an address of this handler
+    // stands for
+    function TakesFile(const ARoot, AFileName: string): boolean; virtual;
   public
     constructor Create;
 
@@ -439,6 +442,10 @@ type
     constructor Create(AOwner: TComponent); override;
 
     procedure RegisterHandler(AHandler: TURIHandler);
+    // arti-studio: for a handler that gives out files: another one that is asked before it takes the
+    // usual address of this file, and may not want it to be seen
+    function FileIsTaken(AHandler: TURIHandler; ASocket: TLHTTPServerSocket;
+      const ARoot, AFileName: string): boolean;
 
     property ServerSoftware: string read FServerSoftware write FServerSoftware;
     property OnAccess: TLAccessEvent read FOnAccess write FOnAccess;
@@ -660,6 +667,11 @@ end;
 
 procedure TURIHandler.RegisterWithEventer(AEventer: TLEventer);
 begin
+end;
+
+function TURIHandler.TakesFile(const ARoot, AFileName: string): boolean;
+begin
+  Result := false;
 end;
 
 { TOutputItem }
@@ -1147,6 +1159,9 @@ procedure TLHTTPSocket.Disconnect(const Forced: Boolean = True);
 begin
   inherited Disconnect(Forced);
   DropItems;
+  // arti-studio: nobody would notice that the other side has closed the connection
+  if FConnectionStatus = scDisconnecting then
+    IgnoreRead := false;
 end;
 
 // arti-studio: an item that finds out while it sends was freed under its feet
@@ -1192,8 +1207,9 @@ begin
     exit;
   end;
   try
-    // arti-studio: lost while something was sent. A program behind an item need not go on.
-    if FConnectionStatus = scNone then
+    // arti-studio: lost while something was sent. A program behind an item need not go on. After
+    // Disconnect(False) its answer may have put the item, which is freed below, into the output again.
+    if FConnectionStatus <> scConnected then
       DropItems;
     FreeDelayFreeItems;
     if FInputLost then
@@ -1312,7 +1328,8 @@ end;
 function TLHTTPSocket.DoGet(out aData; const aSize: integer): integer;
 begin
   Result := inherited DoGet(aData, aSize);
-  if Result = 0 then
+  // arti-studio: after Disconnect(False) this is what the program has waited for
+  if (Result = 0) and (FConnectionStatus = scConnected) then
     FInputEnded := true;
 end;
 
@@ -1328,6 +1345,8 @@ var
 begin
   // arti-studio: WriteBlock comes back to here
   if FReceiving then exit;
+  // arti-studio: nobody wants it after Disconnect(False). TLTcp.ReceiveAction drops what comes.
+  if FConnectionStatus = scDisconnecting then exit;
   if FRequestInputDone then
   begin
     // arti-studio: nobody noticed that the visitor had gone while a program said nothing. What he
@@ -1756,6 +1775,9 @@ begin
   FRequestInputDone := false;
   FRequestHeaderDone := false;
   FOutputDone := false;
+  // arti-studio: after HEAD it is not freed yet, and got the body of a next request that is wrong
+  DelayFree(FCurrentInput);
+  FCurrentInput := nil;
   FRequestPos := FBufferPos;
   FlushRequest;
   { rewind buffer pointers if at end of buffer anyway }
@@ -1771,7 +1793,9 @@ begin
 
   if not FKeepAlive then
   begin
-    Disconnect;
+    // arti-studio: a system that closes a socket with unread input tells the other side to forget
+    // what is still on its way, and the end of the page was lost
+    Disconnect(FRequestInputDone);
     exit;
   end;
 
@@ -2362,6 +2386,21 @@ begin
     AHandler.RegisterWithEventer(Eventer);
 end;
 
+function TLHTTPServer.FileIsTaken(AHandler: TURIHandler; ASocket: TLHTTPServerSocket;
+  const ARoot, AFileName: string): boolean;
+var
+  lHandler: TURIHandler;
+begin
+  Result := false;
+  lHandler := FHandlerList;
+  while (lHandler <> nil) and (lHandler <> AHandler) and not Result do
+  begin
+    Result := (ASocket.FRequestInfo.RequestType in lHandler.Methods)
+      and lHandler.TakesFile(ARoot, AFileName);
+    lHandler := lHandler.FNext;
+  end;
+end;
+
 procedure TLHTTPServer.RegisterWithEventer;
 var
   lHandler: TURIHandler;
@@ -2466,6 +2505,15 @@ begin
     Disconnect;
   end;
   TLHTTPClient(FCreator).DoDoneInput(Self);
+  // arti-studio: SendRequest has opened another connection in the event, so DisconnectEvent does
+  // not come anymore. It does not tell of the other requests of this one.
+  if Freeing and (FClosed or FInputEnded) and (Length(FMethods) > 0)
+    and (FConnection <> nil) and (FConnection.Iterator <> nil) then
+  begin
+    FMethods := nil;
+    FError := ceIncompleteResponse;
+    LogError(HTTPClientErrorTexts[FError], 0);
+  end;
 end;
 
 function TLHTTPClientSocket.NextInput: boolean;
