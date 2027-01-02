@@ -591,7 +591,7 @@ end;
 function TLSocket.Complain(const msg: string): Boolean;
 begin
   Result := False;
-  if Assigned(FConnection) and (FConnectionStatus = scConnecting) then
+  if Assigned(FConnection) and (ConnectionStatus = scConnecting) then
     FConnection.TellError(Self, msg)
   else
     LogError(msg, -1);
@@ -606,7 +606,7 @@ begin
   if not (ssCanSend in FSocketState) then begin
     if not Assigned(FConnection)
     or not Assigned(FConnection.FOnCanSend) then
-      LogError('Send buffer full, try again later', -1);
+      Complain('Send buffer full, try again later'); // arti-studio: TLS may still connect
     Exit(False);
   end;
 
