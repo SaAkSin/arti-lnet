@@ -559,6 +559,7 @@ begin
   inherited SetIgnoreRead(aValue);
   if not aValue and UsesSSL and Assigned(FSSL) and not InHandshake and (SslPending(FSSL) > 0) then begin
     FGetWaits := True;
+    FRestWaits := False; // or the next whole Send would take this event away
     IgnoreWrite := False;
   end;
 end;

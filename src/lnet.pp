@@ -2174,12 +2174,19 @@ begin
 end;
 
 procedure TLTcp.SendAction(aSocket: TLHandle);
+var
+  Outer: TLSocket;
 begin
-  with TLSocket(aSocket) do begin
-    if FConnectionStatus = scConnecting then
-      ConnectAction(aSocket)
-    else
-      inherited;
+  if TLSocket(aSocket).FConnectionStatus = scConnecting then
+    ConnectAction(aSocket)
+  else begin
+    Outer := InEvent;
+    InEvent := TLSocket(aSocket); // arti-studio: with TLS, OnReceive can come from here as well
+    try
+      inherited SendAction(aSocket);
+    finally
+      InEvent := Outer;
+    end;
   end;
 end;
 

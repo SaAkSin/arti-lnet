@@ -112,6 +112,50 @@ begin
   ClosePair(Server, nil, Its, Mine);
 end;
 
+{ Goes on with the rest of a record after a pause. There is no event of the socket for it. }
+procedure TestGoesOn;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+  Socket: TLSocket;
+  Text: string;
+  n: Integer;
+  Closes: Boolean;
+begin
+  for Closes := False to True do
+  begin
+    OpenPair(Server, Client, Its, Mine);
+    Client.Piece := 1000;
+    Client.PauseAt := 3;
+    Client.ByTcp := Closes;
+    Socket := Client.Tcp.Iterator;
+    Server.Say(Pattern(5000));
+    while Going(Client.Reads = 3) do;
+    Settle(5);
+    if Closes then
+    begin
+      { The component has no socket any more, and the event still has one. }
+      Client.Tcp.Disconnect(False);
+      Socket.IgnoreRead := False;
+    end
+    else
+    begin
+      { Send takes one record. Then it does not need OnCanSend any more, but the rest still needs the event. }
+      Text := Pattern(20000);
+      n := Socket.SendMessage(Text);
+      Check((n > 0) and (n < Length(Text)), 'a part of the text goes out');
+      Socket.IgnoreRead := False;
+      CheckEquals(Length(Text) - n, Socket.SendMessage(Copy(Text, n + 1, MaxInt)), 'and then the rest');
+    end;
+    while Going((Length(Client.Got) >= 5000) or (Client.Errors > 0)) do;
+    Settle(5);
+    Check(Client.Got = Pattern(5000), 'the record, got ' + IntToStr(Length(Client.Got)));
+    CheckEquals('', Client.LastError, 'no error');
+    ClosePair(Server, Client, Its, Mine);
+  end;
+end;
+
 { One error that says what is wrong, and no connection }
 procedure TestRubbish;
 var
@@ -690,6 +734,7 @@ begin
   end;
   RunOne('tls: rest of a record', TestRest);
   RunOne('tls: handlers', TestHandlers);
+  RunOne('tls: goes on', TestGoesOn);
   RunOne('tls: rubbish', TestRubbish);
   RunOne('tls: a stranger', TestStranger);
   RunOne('tls: sigpipe', TestPipe);
