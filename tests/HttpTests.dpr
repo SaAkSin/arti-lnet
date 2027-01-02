@@ -1373,6 +1373,73 @@ begin
   end;
 end;
 
+{ One record of TLS is up to 16 KB. What is left of it in OpenSSL comes without another event. }
+procedure TestTLS;
+var
+  Mine, Its: TLSSLSession;
+  Server: TServer;
+  Peer, Web: TEnd;
+  Client: TClient;
+  Big: string;
+begin
+  Fresh;
+  Its := TLSSLSession.Create(nil);
+  Its.KeyFile := KeyFile;
+  Its.SSLActive := True;
+  Mine := TLSSLSession.Create(nil);
+  Mine.SSLActive := True;
+  try
+    Big := LongText(15000);
+    Server := TServer.Create(Its);
+    try
+      Peer := TEnd.Connect(Server.Port, Mine);
+      try
+        Peer.Send(Request('POST /echo/', 'Content-Length: 15000' + CRLF) + Big);
+        Check(WaitFor(Peer, ' echo/'), 'a request in one record');
+        CheckSame('15000 ' + Big + ' echo/', Unchunk(Peer.Got), 'its body');
+        { Several requests in one record, the first ones with a long answer }
+        Peer.Got := '';
+        Peer.Send(Request('GET /add/3000000') + Request('GET /add/300000', 'X: ' + Copy(Big, 1, 2500) + CRLF) +
+          Request('GET /add/5', 'X: ' + Copy(Big, 1, 3000) + CRLF) + Request('POST /echo/',
+          'Connection: close' + CRLF + 'Content-Length: 5000' + CRLF) + Copy(Big, 1, 5000));
+        Check(WaitClosed(Peer), 'the last one closes');
+        CheckEquals(4, HowOften('HTTP/1.1 200 OK', Peer.Got), 'answers to requests in one record');
+        CheckHas(CRLF + '5000 1 2 3', Peer.Got, 'the last answer');
+      finally
+        Peer.Free;
+      end;
+    finally
+      Server.Free;
+    end;
+    Web := TEnd.Listen(Its);
+    Client := TClient.Create(Web.Port);
+    try
+      Client.Http.Session := Mine;
+      Client.Ask('/');
+      Check(WaitFor(Web, CRLF + CRLF), 'the client asks');
+      Web.Send(Ok + 'Content-Length: 15000' + CRLF + CRLF + Big);
+      Check(WaitLog(Client, 'done200'), 'an answer in one record');
+      CheckSame(Big, Client.Got, 'the body');
+      { Until the end }
+      Client.Got := '';
+      Client.Log := '';
+      Client.Ask('/');
+      Settle(20);
+      Web.SendAndClose(Ok + CRLF + Big);
+      Check(WaitLog(Client, 'disconnect'), 'an answer until the end');
+      CheckEquals('headers done200 disconnect ', Client.Log, 'what it told');
+      CheckSame(Big, Client.Got, 'the body of it');
+    finally
+      Client.Free;
+      Web.Free;
+    end;
+  finally
+    Mine.Free;
+    Its.Free;
+    Done;
+  end;
+end;
+
 begin
   Dir := IncludeTrailingPathDelimiter(GetTempDir) + 'arti-http-' + IntToStr(GetProcessID) + PathDelim;
   ForceDirectories(Dir + 'root');
@@ -1388,6 +1455,8 @@ begin
   Run('bodies of answers', TestBodies);
   Run('requests one after another', TestPipeline);
   Run('an upload', TestUpload);
+  if KeyFile <> '' then
+    Run('TLS', TestTLS);
   RemoveDir(Dir + 'root');
   RemoveDir(Dir + 'cgi');
   RemoveDir(Dir);

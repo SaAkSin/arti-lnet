@@ -1089,7 +1089,8 @@ begin
       setlength(strName, sep-varname);
       move(varname[0], strName[1], sep-varname);
       setlength(strValue, next-sep-1);
-      move(sep[1], strValue[1], next-sep-1);
+      if next > sep+1 then
+        move(sep[1], strValue[1], next-sep-1);
       i := FRequestVars.Add(strName);
       tmpObj := nil;
       string(tmpObj) := strValue;
