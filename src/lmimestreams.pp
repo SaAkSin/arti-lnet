@@ -72,14 +72,52 @@ type
 implementation
 
 uses
-  Math;
+  Math, Base64;
 
 type
   TByteArray = array of Byte;
 
+{ arti-studio: a text in the head of a mail has no line ends, which would begin another line of the head,
+  and only ASCII. The rest is written as RFC 2047 says, in words that are short enough for a line and have whole
+  characters. A text that is not UTF-8 stays as it is, as nobody knows what it is. }
 function EncodeMimeHeaderText(const s: string): string;
+const
+  MAX_WORD = 39;
+var
+  i, n, Start: Integer;
+  Plain: Boolean = True;
+  Text: string;
 begin
-  Result := s;
+  Text := s;
+  for i := 1 to Length(Text) do
+    if Text[i] in [#0..#31, #127] then
+      Text[i] := ' '
+    else if Text[i] > #127 then
+      Plain := False;
+  Result := Text;
+  if Plain then
+    Exit;
+
+  i := 1;
+  while i <= Length(Text) do begin
+    n := Utf8CodePointLen(@Text[i], Length(Text) - i + 1, False);
+    if n <= 0 then
+      Exit;
+    Inc(i, n);
+  end;
+
+  Result := '';
+  Start := 1;
+  while Start <= Length(Text) do begin
+    n := Min(MAX_WORD, Length(Text) - Start + 1);
+    if Start + n <= Length(Text) then
+      while Ord(Text[Start + n]) and $C0 = $80 do
+        Dec(n);
+    if Start > 1 then
+      Result := Result + CRLF + ' ';
+    Result := Result + '=?UTF-8?B?' + EncodeStringBase64(Copy(Text, Start, n)) + '?=';
+    Inc(Start, n);
+  end;
 end;
 
 { TMimeOutputStream }
@@ -146,6 +184,9 @@ function TMimeOutputStream.Write(const Buffer; Count: Longint): Longint;
 var
   s: string;
 begin
+  if Count <= 0 then
+    Exit(0);
+
   SetLength(s, Count);
   Move(Buffer, s[1], Count);
   AddInputData(s);
@@ -178,6 +219,8 @@ end;
 function TBogusStream.Read(var Buffer; Count: Longint): Longint;
 begin
   Result := Min(Count, Length(FData));
+  if Result <= 0 then
+    Exit(0);
   
   Move(FData[1], Buffer, Result);
   Delete(FData, 1, Result);
@@ -187,6 +230,9 @@ function TBogusStream.Write(const Buffer; Count: Longint): Longint;
 var
   l: Integer;
 begin
+  if Count <= 0 then
+    Exit(0);
+
   l := Length(FData);
   Result := Count;
   SetLength(FData, l + Count);
