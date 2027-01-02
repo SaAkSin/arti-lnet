@@ -747,12 +747,34 @@ begin
   Server.Free;
 end;
 
-{ A subject that is not ASCII }
+{ A subject that is not ASCII, or too long for a line }
 procedure TestSubject;
+
+  function Decoded(const Mail: string): string;
+  var
+    s: string;
+    i: Integer;
+  begin
+    s := Body(Mail);
+    CheckHas(#10'Subject: =?UTF-8?B?', s, 'encoded');
+    Delete(s, 1, Pos('Subject: ', s) + 8);
+    s := Copy(s, 1, Pos(#10'To:', s) - 1);
+    Result := '';
+    while s <> '' do
+    begin
+      i := Pos(#10' ', s + #10' ');
+      Check(i <= 76, 'a short line');
+      CheckEquals('=?UTF-8?B?', Copy(s, 1, 10), 'the start of a word');
+      CheckEquals('?=', Copy(s, i - 2, 2), 'the end of a word');
+      Result := Result + DecodeStringBase64(Copy(s, 11, i - 13));
+      Delete(s, 1, i + 1);
+    end;
+  end;
+
 var
   Server: TSmtpServer;
   Mailer: TMailer;
-  Subject, s, Decoded: string;
+  Subject, Long: string;
   i: Integer;
 begin
   Server := TSmtpServer.Create;
@@ -762,23 +784,51 @@ begin
     Subject := Subject + #$ED#$8E#$B8#$EC#$A7#$80' ';
   Mailer.Smtp.SendMail('a@b', 'c@d', Subject, 'y');
   Mailer.Smtp.SendMail('a@b', 'c@d', 'plain = ? text', 'y');
-  while Going(Server.HasMails(2)) do;
-  s := Body(Server.Mails[0]);
-  CheckHas(#10'Subject: =?UTF-8?B?', s, 'encoded');
-  Delete(s, 1, Pos('Subject: ', s) + 8);
-  s := Copy(s, 1, Pos(#10'To:', s) - 1);
-  Decoded := '';
-  while s <> '' do
-  begin
-    i := Pos(#10' ', s + #10' ');
-    Check(i <= 76, 'a short line');
-    CheckEquals('=?UTF-8?B?', Copy(s, 1, 10), 'the start of a word');
-    CheckEquals('?=', Copy(s, i - 2, 2), 'the end of a word');
-    Decoded := Decoded + DecodeStringBase64(Copy(s, 11, i - 13));
-    Delete(s, 1, i + 1);
-  end;
-  CheckEquals(Subject, Decoded, 'the subject');
+  Long := StringOfChar('a', 989) + 'Bcc: evil@x';
+  Mailer.Smtp.SendMail('a@b', 'c@d', Long, 'y');
+  while Going(Server.HasMails(3)) do;
+  CheckEquals(Subject, Decoded(Server.Mails[0]), 'the subject');
   CheckHas(#10'Subject: plain = ? text'#10, Body(Server.Mails[1]), 'ASCII stays');
+  Check(Decoded(Server.Mails[2]) = Long, 'the long subject');
+  Mailer.Free;
+  Server.Free;
+end;
+
+{ Nothing that is too long for a line of the head begins another header in the next one. }
+procedure TestLongHeaders;
+var
+  Server: TSmtpServer;
+  Mailer: TMailer;
+  Lines: TStringList;
+  Mail, Words: string;
+  i: Integer;
+begin
+  Server := TSmtpServer.Create;
+  Mailer := NewMailer(Server);
+  Words := #$C4'n'; // Latin 1
+  for i := 1 to 400 do
+    Words := Words + ' word' + IntToStr(i);
+  Mailer.Smtp.SendMail('a@b', 'c@d', Words, 'y');
+  Mailer.Smtp.SendMail('a@b', 'c@d', #$C4 + StringOfChar('n', 988) + 'Bcc: evil@x', 'y');
+  Mailer.Smtp.SendMail(StringOfChar('a', 992) + 'Bcc: evil@x', 'c@d', 'x', 'y');
+  Mailer.Smtp.SendMail('a@b', 'c@d, "' + StringOfChar('a', 997) + 'Bcc: evil@x"', 'x', 'y');
+  while Going(Server.HasMails(4)) do;
+  Lines := TStringList.Create;
+  for i := 0 to 3 do
+  begin
+    Mail := Body(Server.Mails[i]);
+    Lines.Text := Copy(Mail, 1, Pos(#10#10, Mail));
+    while Lines.Count > 0 do
+    begin
+      if (Pos('From:', Lines[0]) <> 1) and (Pos('Subject:', Lines[0]) <> 1) and (Pos('To:', Lines[0]) <> 1) and
+        (Pos(' ', Lines[0]) <> 1) then
+        Check(False, 'mail ' + IntToStr(i) + ' has the header ' + Copy(Lines[0], 1, 30));
+      Lines.Delete(0);
+    end;
+  end;
+  Lines.Free;
+  Mail := StringReplace(Body(Server.Mails[0]), #10' ', ' ', [rfReplaceAll]);
+  Check(Pos(#10'Subject: ' + Words + #10'To: ', Mail) > 0, 'the words are the same');
   Mailer.Free;
   Server.Free;
 end;
@@ -1172,6 +1222,7 @@ begin
   RunOne('smtp: big stream', TestBigStream);
   RunOne('smtp: injection', TestInjection);
   RunOne('smtp: subject', TestSubject);
+  RunOne('smtp: long headers', TestLongHeaders);
   RunOne('smtp: connects again', TestReconnect);
   RunOne('smtp: freed in an event', TestFreeInEvent);
   RunOne('smtp: freed while sending', TestFreeWhileSending);

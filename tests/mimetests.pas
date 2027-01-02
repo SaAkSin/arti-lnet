@@ -6,7 +6,7 @@ unit MimeTests;
 interface
 
 uses
-  SysUtils, Classes, Base64, Testing, MailTools, lMimeWrapper, lMimeStreams;
+  SysUtils, Classes, Math, Base64, Testing, MailTools, lMimeWrapper, lMimeStreams;
 
 procedure TestMime;
 
@@ -124,6 +124,8 @@ procedure TestNames;
 var
   Mime: TMimeStream;
   Mail, Name: string;
+  Lines: TStringList;
+  i, Longest: Integer;
 begin
   Name := 'a name.txt';
   {$IFDEF UNIX}
@@ -140,6 +142,18 @@ begin
   {$IFDEF UNIX}
   CheckHas('; filename="a\"; x=\"b Evil: yes .txt"' + CRLF, Mail, 'the name');
   {$ENDIF}
+  Mime.Free;
+  { A long one has no line that SMTP would have to break. }
+  Mime := TMimeStream.Create;
+  Mime.AddTextSection('hello');
+  Mime[0].Description := StringOfChar('a', 2000);
+  Lines := TStringList.Create;
+  Lines.Text := ReadAll(Mime, 1000, MaxInt);
+  Longest := 0;
+  for i := 0 to Lines.Count - 1 do
+    Longest := Max(Longest, Length(Lines[i]));
+  Check(Longest <= 998, 'no line of ' + IntToStr(Longest) + ' bytes');
+  Lines.Free;
   Mime.Free;
   { Another file for the section }
   Mime := TMimeStream.Create;

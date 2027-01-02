@@ -1021,7 +1021,7 @@ begin
       CheckArgument(lList[i]); // arti-studio: before the first command goes out
       if i > 0 then
         lTo := lTo + ',' + CRLF + ' '; // arti-studio: one line for each, or the header becomes too long
-      lTo := lTo + lList[i];
+      lTo := lTo + FoldMimeHeaderText(lList[i]);
     end;
     Mail(From);
     // arti-studio: in the event of an error the program may free this, or connect again. The new connection gets
@@ -1030,7 +1030,7 @@ begin
       if not Gone and not FDropInput then
         Rcpt(lList[i]);
     if not Gone and not FDropInput then
-      StartData('From: ' + From + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
+      StartData('From: ' + FoldMimeHeaderText(From) + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
   finally
     lList.Free;
     if not Gone then begin

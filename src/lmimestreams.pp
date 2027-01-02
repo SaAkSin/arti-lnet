@@ -68,6 +68,7 @@ type
   end;
   
   function EncodeMimeHeaderText(const s: string): string;
+  function FoldMimeHeaderText(const s: string): string;
   
 implementation
 
@@ -77,9 +78,36 @@ uses
 type
   TByteArray = array of Byte;
 
+const
+  // arti-studio: 998 are allowed, with the name of the header. After them TLSMTPClient begins a new line, which would
+  // be a header of its own.
+  MAX_HEADER_LINE = 900;
+
+{ arti-studio: a text that is too long for a line of the head goes on in the next one, which begins with a space.
+  That is one of the text, unless it has none in so many bytes. }
+function FoldMimeHeaderText(const s: string): string;
+var
+  n, Start: Integer;
+begin
+  Result := s;
+  Start := 1;
+  while Length(Result) - Start >= MAX_HEADER_LINE do begin
+    n := MAX_HEADER_LINE;
+    while (n > 1) and (Result[Start + n] <> ' ') do
+      Dec(n);
+    if n = 1 then begin
+      n := MAX_HEADER_LINE;
+      Insert(' ', Result, Start + n);
+    end;
+    Insert(CRLF, Result, Start + n);
+    Inc(Start, n + Length(CRLF));
+  end;
+end;
+
 { arti-studio: a text in the head of a mail has no line ends, which would begin another line of the head,
   and only ASCII. The rest is written as RFC 2047 says, in words that are short enough for a line and have whole
-  characters. A text that is not UTF-8 stays as it is, as nobody knows what it is. }
+  characters. So is a text that is too long for a line. One that is not UTF-8 stays as it is, as nobody knows what it
+  is, and is only folded. }
 function EncodeMimeHeaderText(const s: string): string;
 const
   MAX_WORD = 39;
@@ -94,8 +122,8 @@ begin
       Text[i] := ' '
     else if Text[i] > #127 then
       Plain := False;
-  Result := Text;
-  if Plain then
+  Result := FoldMimeHeaderText(Text);
+  if Plain and (Length(Text) <= MAX_HEADER_LINE) then
     Exit;
 
   i := 1;
