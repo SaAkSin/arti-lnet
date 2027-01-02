@@ -1,0 +1,916 @@
+{ FTP and Telnet: a server that answers as a test needs it, and what both ends get }
+unit FtpTests;
+
+{$mode delphi}{$H+}
+
+interface
+
+uses
+  SysUtils, Classes, Math, Testing, MailTools, lNet, lFTP, lTelnet;
+
+type
+  TWork = (woNothing, woSend, woReceive);
+
+  TFtpServer = class(TPeer)
+  protected
+    FWork: TWork;
+    FClosed, FWait: Integer;
+    FPort: Word; // of PORT
+    procedure Greet; override;
+    procedure Line(const Text: string); override;
+    function DataOpen: Boolean;
+  public
+    Data: TPeer;         // for PASV
+    Caller: TCaller;     // for PORT
+    Banner, Pasv, Before, After, Name: string;
+    Early: Boolean;      // says that all has been sent, and sends it later
+    Refuse: Boolean;     // does not want the file
+    Files: TStringList;  // what it has got
+    constructor Create;
+    destructor Destroy; override;
+    procedure Step; override;
+  end;
+
+  TOpenFtp = class(TLFTPClient)
+  public
+    function Idle: Boolean;
+  end;
+
+  TLoader = class(TPlayer)
+  protected
+    procedure Control(Socket: TLSocket);
+    procedure Receive(Socket: TLSocket);
+    procedure Success(Socket: TLSocket; const Status: TLFTPStatus);
+    procedure Failure(Socket: TLSocket; const Status: TLFTPStatus);
+    procedure Error(const Text: string; Socket: TLSocket);
+    procedure Sent(Socket: TLSocket; const Bytes: Integer);
+  public
+    Ftp: TOpenFtp;
+    Log, LastError, AllErrors, Got, Text, FreeOn: string;
+    Errors, Bytes: Integer;
+    PieceSize: Integer;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Step; override;
+    function Happened(const Name: string): Boolean;
+    function Idle: Boolean;
+  end;
+
+procedure TestFtp;
+
+implementation
+
+const
+  NAMES: array[TLFTPStatus] of string = ('none', 'con', 'user', 'pass', 'pasv', 'port', 'list', 'retr', 'stor', 'type',
+    'cwd', 'mkd', 'rmd', 'del', 'rnfr', 'rnto', 'sys', 'feat', 'pwd', 'help', 'quit', 'last');
+
+{ TFtpServer }
+
+constructor TFtpServer.Create;
+begin
+  inherited Create;
+  Data := TPeer.Create;
+  Files := TStringList.Create;
+  Banner := '220 test' + CRLF;
+  Before := '150 here it comes' + CRLF;
+  After := '226 done' + CRLF;
+  Pasv := '227 Entering Passive Mode (127,0,0,1,' + IntToStr(Data.Port div 256) + ',' + IntToStr(Data.Port mod 256) +
+    ').' + CRLF;
+end;
+
+destructor TFtpServer.Destroy;
+begin
+  Data.Free;
+  Caller.Free;
+  Files.Free;
+  inherited Destroy;
+end;
+
+procedure TFtpServer.Greet;
+begin
+  Say(Banner);
+end;
+
+function TFtpServer.DataOpen: Boolean;
+begin
+  if Assigned(Caller) then
+    Result := Caller.Connected > 0
+  else
+    Result := Assigned(Data.Socket);
+end;
+
+{ The file with the name "three" has the word three in many lines. }
+procedure TFtpServer.Step;
+var
+  s: string;
+  i: Integer;
+begin
+  inherited Step;
+  if FWait > 0 then
+    Dec(FWait)
+  else if (FWork = woSend) and DataOpen then
+  begin
+    FWork := woNothing;
+    s := '';
+    for i := 1 to 1000 do
+      s := s + Name + CRLF;
+    if Assigned(Caller) then
+    begin
+      Caller.Tcp.SendMessage(s);
+      Caller.Tcp.Disconnect(False);
+    end
+    else
+    begin
+      Data.Socket.SendMessage(s);
+      Data.Socket.Disconnect(False);
+    end;
+    if not Early then
+      Say(After);
+  end
+  else if FWork = woReceive then
+    if Assigned(Caller) then
+    begin
+      if Caller.Closed > 0 then
+      begin
+        FWork := woNothing;
+        Files.Add(Caller.Got);
+        Say(After);
+      end;
+    end
+    else if Data.Closed > FClosed then
+    begin
+      FWork := woNothing;
+      Files.Add(Data.Got);
+      Say(After);
+    end;
+end;
+
+procedure TFtpServer.Line(const Text: string);
+const
+  ANSWERS: array[0..7] of string = ('USER ', '331 and the password?', 'PASS ', '230 welcome', 'TYPE ', '200 fine',
+    'SYST', '215 UNIX');
+var
+  Command: string;
+  i: Integer;
+  Parts: TStringList;
+begin
+  Command := Copy(Text + '    ', 1, 4);
+  Name := Copy(Text, 6, MaxInt);
+  for i := 0 to 3 do
+    if Pos(ANSWERS[i * 2], Text) = 1 then
+      Say(ANSWERS[i * 2 + 1] + CRLF);
+  if Command = 'PASV' then
+    Say(Pasv)
+  else if Command = 'PORT' then
+  begin
+    Parts := TStringList.Create;
+    Parts.CommaText := Name;
+    Check(Parts.Count = 6, 'PORT with six numbers: ' + Text);
+    FPort := StrToInt(Parts[4]) * 256 + StrToInt(Parts[5]);
+    Parts.Free;
+    FreeAndNil(Caller);
+    Caller := TCaller.Create;
+    Say('200 good' + CRLF);
+  end
+  else if (Command = 'RETR') or (Command = 'LIST') or (Command = 'NLST') then
+  begin
+    FWork := woSend;
+    FWait := 0;
+    Say(Before);
+    if Early then
+    begin
+      Say(After);
+      FWait := 20;
+    end;
+    if Assigned(Caller) then
+      Caller.Call(FPort);
+  end
+  else if Command = 'STOR' then
+  begin
+    if Refuse then
+      Say('553 no' + CRLF)
+    else
+    begin
+      FWork := woReceive;
+      FClosed := Data.Closed;
+      Data.Got := '';
+      Say(Before);
+      if Assigned(Caller) then
+        Caller.Call(FPort);
+    end;
+  end
+  else if Command = 'FEAT' then
+    Say('211-Features:' + CRLF + ' SIZE' + CRLF + ' MDTM' + CRLF + '211 End' + CRLF)
+  else if Command = 'PWD ' then
+    Say('257 "/home/me" is here' + CRLF)
+  else if (Command = 'CWD ') or (Command = 'DELE') then
+    Say('250 good' + CRLF)
+  else if Command = 'QUIT' then
+    Say('221 bye' + CRLF);
+end;
+
+{ TLoader }
+
+function TOpenFtp.Idle: Boolean;
+begin
+  Result := FStatus.Empty and FCommandFront.Empty;
+end;
+
+constructor TLoader.Create;
+begin
+  inherited Create;
+  Ftp := TOpenFtp.Create(nil);
+  Ftp.Timeout := 0;
+  Ftp.OnControl := Control;
+  Ftp.OnReceive := Receive;
+  Ftp.OnSuccess := Success;
+  Ftp.OnFailure := Failure;
+  Ftp.OnError := Error;
+  Ftp.OnSent := Sent;
+end;
+
+destructor TLoader.Destroy;
+begin
+  Ftp.Free;
+  inherited Destroy;
+end;
+
+procedure TLoader.Step;
+begin
+  if Assigned(Ftp) then
+    Ftp.CallAction;
+end;
+
+procedure TLoader.Control(Socket: TLSocket);
+var
+  s: string;
+  Buffer: array[0..9999] of Char;
+  n: Integer;
+begin
+  if PieceSize = 0 then
+  begin
+    Ftp.GetMessage(s);
+    Text := Text + s;
+  end
+  else
+    repeat
+      n := Ftp.Get(Buffer, PieceSize);
+      Text := Text + Copy(Buffer, 1, n);
+    until n <= 0;
+end;
+
+procedure TLoader.Receive(Socket: TLSocket);
+begin
+  Got := Got + Ftp.GetDataMessage;
+end;
+
+procedure TLoader.Success(Socket: TLSocket; const Status: TLFTPStatus);
+begin
+  Log := Log + NAMES[Status] + ' ';
+  if NAMES[Status] = FreeOn then
+    FreeAndNil(Ftp);
+end;
+
+procedure TLoader.Failure(Socket: TLSocket; const Status: TLFTPStatus);
+begin
+  Log := Log + 'no-' + NAMES[Status] + ' ';
+  if 'no-' + NAMES[Status] = FreeOn then
+    FreeAndNil(Ftp);
+end;
+
+procedure TLoader.Error(const Text: string; Socket: TLSocket);
+begin
+  Inc(Errors);
+  LastError := Text;
+  AllErrors := AllErrors + Text + '|';
+  if FreeOn = 'error' then
+    FreeAndNil(Ftp);
+end;
+
+procedure TLoader.Sent(Socket: TLSocket; const Bytes: Integer);
+begin
+  Inc(Self.Bytes, Bytes);
+  if FreeOn = 'sent' then
+    FreeAndNil(Ftp);
+end;
+
+function TLoader.Happened(const Name: string): Boolean;
+begin
+  Result := Pos(' ' + Name + ' ', ' ' + Log) > 0;
+end;
+
+function TLoader.Idle: Boolean;
+begin
+  Result := not Assigned(Ftp) or Ftp.Idle;
+end;
+
+function NewLoader(Server: TFtpServer): TLoader;
+begin
+  Result := TLoader.Create;
+  Result.Ftp.ControlConnection.Connection.Eventer := Server.Tcp.Eventer; // stays when the client is freed in an event
+  Check(Result.Ftp.Connect('127.0.0.1', Server.Port), 'connects');
+  while Going(Result.Happened('con') or (Result.Errors > 0)) do;
+end;
+
+{ What the server sends for a name }
+function FileOf(const Name: string): string;
+var
+  i: Integer;
+begin
+  Result := '';
+  for i := 1 to 1000 do
+    Result := Result + Name + CRLF;
+end;
+
+{ All commands at once wait for their turn, and each gets its own answer. }
+procedure TestQueue;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Loader.Ftp.Authenticate('me', 'secret');
+  Loader.Ftp.SystemInfo;
+  Loader.Ftp.PresentWorkingDirectory;
+  Loader.Ftp.ListFeatures;
+  Loader.Ftp.Nlst('*.txt');
+  Loader.Ftp.List('there');
+  Loader.Ftp.ChangeDirectory('sub');
+  Loader.Ftp.Quit;
+  while Going(Loader.Idle) do;
+  CheckEquals('USER me|PASS secret|SYST|PWD|FEAT|PASV|NLST *.txt|PASV|LIST there|CWD sub|QUIT', Server.AllLines,
+    'the commands');
+  CheckEquals('con pass sys pwd feat list list cwd quit ', Loader.Log, 'the events');
+  CheckEquals('/home/me', Loader.Ftp.PresentWorkingDirectoryString, 'the directory');
+  CheckEquals(2, Loader.Ftp.FeatureList.Count, 'the features');
+  Check(Loader.Got = FileOf('*.txt') + FileOf('there'), 'both lists');
+  CheckHas('215 UNIX', Loader.Text, 'the text of the answers');
+  Loader.Free;
+  Server.Free;
+end;
+
+procedure Pieces(PieceSize: Integer);
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.Slow := PieceSize = 0;
+  { 230 and 550 in the lines between are not the answer. }
+  Server.Banner := '220-hello' + CRLF + '230 users' + CRLF + '550 is what you get later' + CRLF + '220 test' + CRLF;
+  Loader := TLoader.Create;
+  Loader.PieceSize := PieceSize;
+  Loader.Ftp.Connect('127.0.0.1', Server.Port);
+  while Going(Loader.Idle) do;
+  Loader.Ftp.Authenticate('me', 'secret');
+  Loader.Ftp.ListFeatures;
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  Settle;
+  CheckEquals('con pass feat pwd ', Loader.Log, 'the events');
+  CheckEquals(2, Loader.Ftp.FeatureList.Count, 'the features');
+  CheckEquals(StringReplace(Server.Banner + '331 and the password?' + CRLF + '230 welcome' + CRLF + '211-Features:' +
+    CRLF + ' SIZE' + CRLF + ' MDTM' + CRLF + '211 End' + CRLF + '257 "/home/me" is here' + CRLF, CRLF, #10,
+    [rfReplaceAll]), StringReplace(Loader.Text, CRLF, #10, [rfReplaceAll]), 'the text');
+  Loader.Free;
+  Server.Free;
+end;
+
+procedure TestPieces;
+begin
+  Pieces(0);
+end;
+
+procedure TestGet;
+begin
+  Pieces(7);
+end;
+
+{ The address of the data connection }
+procedure TestPasv;
+var
+  Server: TFtpServer;
+
+  procedure Try_(const Answer: string; Good: Boolean);
+  var
+    Loader: TLoader;
+    s: string;
+  begin
+    s := IntToStr(Server.Data.Port div 256) + ',' + IntToStr(Server.Data.Port mod 256);
+    Server.Pasv := Format(Answer, [s]) + CRLF;
+    if Good then
+      Server.Before := '150 here it comes' + CRLF
+    else
+      Server.Before := '425 no connection' + CRLF;
+    Loader := NewLoader(Server);
+    Loader.Ftp.Retrieve('one');
+    while Going(Loader.Idle) do;
+    if Good then
+    begin
+      while Going(Length(Loader.Got) = 5000) do;
+      Check(Loader.Got = FileOf('one'), 'the file after ' + Server.Pasv);
+      CheckEquals('con retr ', Loader.Log, 'the events after ' + Server.Pasv);
+    end
+    else
+    begin
+      CheckEquals('con no-retr ', Loader.Log, 'the events after ' + Server.Pasv);
+      CheckEquals(1, Loader.Errors, 'an error after ' + Server.Pasv);
+    end;
+    Server.FWork := woNothing;
+    Loader.Free;
+    Settle(3);
+  end;
+
+begin
+  Server := TFtpServer.Create;
+  Try_('227 Entering Passive Mode (127,0,0,1,%s).', True);
+  Try_('227 Entering Passive Mode. 127,0,0,1,%s', True);
+  Try_('227 =127,0,0,1,%s', True);
+  Try_('227 in 3 steps, 2 of them at 10,20 (127,0,0,1,%s)', True);
+  { Nobody listens there. The connection goes to the server all the same. }
+  Try_('227 Entering Passive Mode (127,0,0,99,%s).', True);
+  Try_('227', False);
+  Try_('227 nothing', False);
+  Try_('227 nothing but a long text, and more, and more, and more', False);
+  Try_('227 (127,0,0,1,5)', False);
+  Try_('227 (1,2,3,4,5)))))))))))))))))', False);
+  Try_('227 (127,0,0,1,999,999)', False);
+  Try_('227 (127,0,0,1,0,0)', False);
+  Try_('227 ,,,,,,,,,,,,,,,,,', False);
+  Try_('227 99999999999999999999,1,1,1,1,1', False);
+  Server.Free;
+end;
+
+{ A server without PASV }
+procedure TestNoPasv;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.Pasv := '200 what?' + CRLF;
+  Server.Before := '425 no connection' + CRLF;
+  Loader := NewLoader(Server);
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  CheckEquals('con no-retr pwd ', Loader.Log, 'the events');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ The answer that all has been sent may come long before the last byte. }
+procedure TestEarly;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.Early := True;
+  Loader := NewLoader(Server);
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.Retrieve('two');
+  Loader.Ftp.List('three');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  Settle;
+  Check(Loader.Got = FileOf('one') + FileOf('two') + FileOf('three'), 'all files, got ' + IntToStr(Length(Loader.Got)));
+  CheckEquals('con retr retr list pwd ', Loader.Log, 'the events');
+  CheckEquals(0, Loader.Errors, 'no error');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ 250 is as good as 226. }
+procedure Test250;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.After := '250 done' + CRLF;
+  SaveText(Dir + 'small.txt', 'small');
+  Loader := NewLoader(Server);
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.Put(Dir + 'small.txt');
+  Loader.Ftp.List;
+  while Going(Loader.Idle) do;
+  CheckEquals('con retr stor list ', Loader.Log, 'the events');
+  Loader.Free;
+  Server.Free;
+end;
+
+procedure Uploads(Method: TLFTPTransferMethod);
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  Big: string;
+  i: Integer;
+begin
+  Big := '';
+  for i := 1 to 100000 do
+    Big := Big + IntToStr(i) + #10;
+  SaveText(Dir + 'big.txt', Big);
+  SaveText(Dir + 'small.txt', 'small');
+  SaveText(Dir + 'empty.txt', '');
+  SaveText(Dir + 'gone.txt', 'gone');
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Loader.Ftp.TransferMethod := Method;
+  if Method = ftActive then
+  begin
+    { A port that is free at this moment }
+    i := Server.Data.Port + 1 + Random(50);
+    Loader.Ftp.StartPort := i;
+    Loader.Ftp.Disconnect(True);
+    Loader.Log := '';
+    Loader.Ftp.Connect('127.0.0.1', Server.Port);
+    while Going(Loader.Happened('con')) do;
+  end;
+  Loader.Ftp.Put(Dir + 'big.txt');
+  Loader.Ftp.Put(Dir + 'gone.txt');
+  Loader.Ftp.Put(Dir + 'empty.txt');
+  Loader.Ftp.Put(Dir + 'small.txt');
+  Loader.Ftp.Retrieve('one');
+  DeleteFile(Dir + 'gone.txt');
+  while Going(Loader.Idle) do;
+  CheckEquals(3, Server.Files.Count, 'files: ' + Server.AllLines + ' ' + Loader.Log + Loader.LastError);
+  if Server.Files.Count = 3 then
+  begin
+    Check(Server.Files[0] = Big, 'the big file, ' + IntToStr(Length(Server.Files[0])));
+    CheckEquals('', Server.Files[1], 'the empty file');
+    CheckEquals('small', Server.Files[2], 'the small file');
+  end;
+  while Going(Length(Loader.Got) >= 5000) do;
+  Check(Loader.Got = FileOf('one'), 'a file the other way');
+  if Method = ftPassive then
+    CheckEquals('con stor no-stor stor stor retr ', Loader.Log, 'the events')
+  else
+    CheckEquals('con port stor no-stor port stor port stor port retr ', Loader.Log, 'the events');
+  CheckEquals(0, Loader.Errors, 'no error: ' + Loader.LastError);
+  Loader.Free;
+  Server.Free;
+end;
+
+procedure TestPut;
+begin
+  Uploads(ftPassive);
+end;
+
+procedure TestActive;
+begin
+  Uploads(ftActive);
+end;
+
+{ Servers that do not play by the rules when they get a file }
+procedure TestBadPut;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  Stream: TFileStream;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Check(not Loader.Ftp.Put(Dir + 'nothing.txt'), 'no file');
+  Settle(5);
+  CheckEquals('', Server.AllLines, 'and no command');
+  { It asks for the file again and again. }
+  Server.Before := '150 come on' + CRLF + '150 come on' + CRLF + '125 come on' + CRLF;
+  Loader.Ftp.Put(Dir + 'small.txt');
+  while Going(Loader.Idle) do;
+  CheckEquals('con stor ', Loader.Log, 'the events');
+  CheckEquals('small', Server.Files[0], 'the file once');
+  { It does not want it. The file is closed, so that it can be opened for writing. }
+  Server.Refuse := True;
+  Loader.Ftp.Put(Dir + 'small.txt');
+  while Going(Loader.Idle) do;
+  CheckEquals('con stor no-stor ', Loader.Log, 'the events');
+  Stream := nil;
+  try
+    Stream := TFileStream.Create(Dir + 'small.txt', fmOpenReadWrite or fmShareExclusive);
+  except
+    on E: Exception do
+      Check(False, 'the file is still open: ' + E.Message);
+  end;
+  Stream.Free;
+  { Nobody listens where the file should go, but it asks for it. }
+  Server.Refuse := False;
+  Server.Pasv := '227 (127,0,0,1,0,1)' + CRLF;
+  Loader.Ftp.Put(Dir + 'small.txt');
+  while Going(Loader.Errors > 0) do;
+  Settle;
+  Loader.Free;
+  Server.Free;
+end;
+
+{ No argument can have a command of its own. }
+procedure TestInjection;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  i: Integer;
+  Raised: Boolean;
+const
+  EVIL = 'x'#13#10'DELE important';
+begin
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  for i := 0 to 9 do
+  begin
+    Raised := False;
+    try
+      case i of
+        0: Loader.Ftp.Authenticate(EVIL, 'x');
+        1: Loader.Ftp.Authenticate('x', EVIL);
+        2: Loader.Ftp.Retrieve(EVIL);
+        3: Loader.Ftp.List(EVIL);
+        4: Loader.Ftp.Nlst('x'#10'DELE important');
+        5: Loader.Ftp.ChangeDirectory(EVIL);
+        6: Loader.Ftp.MakeDirectory(EVIL);
+        7: Loader.Ftp.DeleteFile(EVIL);
+        8: Loader.Ftp.Rename('x', EVIL);
+        9: Loader.Ftp.Help(EVIL);
+      end;
+    except
+      Raised := True;
+    end;
+    Check(Raised, 'an exception for command ' + IntToStr(i));
+  end;
+  Settle;
+  CheckEquals('', Server.AllLines, 'no command');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ Nothing of a connection is left for the next one. }
+procedure TestReconnect;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Server.Say('230-half an answer' + CRLF + '2');
+  while Going(Pos('half an answer', Loader.Text) > 0) do;
+  Settle(3);
+  Loader.Ftp.SystemInfo;
+  Loader.Ftp.DeleteFile('old');
+  while Going(Server.Lines.Count = 1) do;
+  Loader.Log := '';
+  Server.Lines.Clear;
+  Check(Loader.Ftp.Connect('127.0.0.1', Server.Port), 'connects again');
+  while Going(Loader.Happened('con')) do;
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  CheckEquals('con pwd ', Loader.Log, 'the events');
+  CheckEquals('PWD', Server.AllLines, 'the commands');
+  Loader.Free;
+  Server.Free;
+end;
+
+procedure TestEndless;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  Count: Integer;
+begin
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Count := 0;
+  while (Loader.Errors = 0) and (Count < 2000) do
+  begin
+    Inc(Count);
+    Server.Say(StringOfChar('2', 1000));
+    Pump;
+  end;
+  CheckHas('no end', Loader.AllErrors, 'the error');
+  Settle;
+  Check(not Loader.Ftp.Connected, 'the connection is closed');
+  Loader.Free;
+  Server.Free;
+end;
+
+procedure TestFreeInEvent;
+
+  procedure Once(const Event, After: string);
+  var
+    Server: TFtpServer;
+    Loader: TLoader;
+  begin
+    SaveText(Dir + 'small.txt', StringOfChar('x', 100000));
+    Server := TFtpServer.Create;
+    Server.After := After;
+    Loader := NewLoader(Server);
+    Loader.FreeOn := Event;
+    Loader.Ftp.PresentWorkingDirectory;
+    Loader.Ftp.Retrieve('one');
+    Loader.Ftp.Put(Dir + 'small.txt');
+    Loader.Ftp.PresentWorkingDirectory;
+    Loader.Ftp.SystemInfo;
+    while Going(not Assigned(Loader.Ftp)) do;
+    Settle(5);
+    Loader.Free;
+    Server.Free;
+  end;
+
+begin
+  Once('pwd', '226 done' + CRLF + '226 done' + CRLF);
+  Once('retr', '226 done' + CRLF + '226 done' + CRLF);
+  Once('sent', '226 done' + CRLF);
+  Once('stor', '226 done' + CRLF);
+  Once('no-retr', '500 no' + CRLF + '500 no' + CRLF);
+  Once('error', StringOfChar('2', 20000));
+end;
+
+{ Telnet }
+
+type
+  TTelnet = class(TPlayer)
+  protected
+    procedure Receive(Socket: TLSocket);
+    procedure Error(const Text: string; Socket: TLSocket);
+  public
+    Telnet: TLTelnetClient;
+    Got: string;
+    Reads: Integer;
+    PieceSize: Integer; // 0: GetMessage, less than 0: nothing
+    constructor Create(Server: TPeer);
+    destructor Destroy; override;
+    procedure Step; override;
+  end;
+
+constructor TTelnet.Create(Server: TPeer);
+begin
+  inherited Create;
+  Telnet := TLTelnetClient.Create(nil);
+  Telnet.Timeout := 0;
+  Telnet.OnReceive := Receive;
+  Telnet.OnError := Error; // or the errors are in the text
+  Check(Telnet.Connect('127.0.0.1', Server.Port), 'connects');
+  while Going(Telnet.Connected and Assigned(Server.Socket)) do;
+end;
+
+destructor TTelnet.Destroy;
+begin
+  Telnet.Free;
+  inherited Destroy;
+end;
+
+procedure TTelnet.Step;
+begin
+  Telnet.CallAction;
+end;
+
+procedure TTelnet.Error(const Text: string; Socket: TLSocket);
+begin
+end;
+
+procedure TTelnet.Receive(Socket: TLSocket);
+var
+  s: string;
+  Buffer: array[0..999] of Char;
+  n: Integer;
+begin
+  Inc(Reads);
+  if PieceSize = 0 then
+  begin
+    Telnet.GetMessage(s);
+    Got := Got + s;
+  end
+  else if PieceSize > 0 then
+  begin
+    n := Telnet.Get(Buffer, PieceSize);
+    Got := Got + Copy(Buffer, 1, n);
+  end;
+end;
+
+{ A part of the text, and the rest later }
+procedure TestTelnetGet;
+var
+  Server: TPeer;
+  Client: TTelnet;
+  Buffer: array[0..999] of Char;
+  n: Integer;
+begin
+  Server := TPeer.Create;
+  Client := TTelnet.Create(Server);
+  Client.PieceSize := 4;
+  Server.Say('0123456789');
+  while Going(Client.Reads = 1) do;
+  CheckEquals('0123', Client.Got, 'the first part');
+  Server.Say('abc');
+  while Going(Client.Reads = 2) do;
+  CheckEquals('01234567', Client.Got, 'the second part');
+  n := Client.Telnet.Get(Buffer, 100);
+  CheckEquals('89abc', Copy(Buffer, 1, n), 'the rest');
+  CheckEquals(0, Client.Telnet.Get(Buffer, 100), 'no more');
+  Server.Say('new');
+  while Going(Client.Reads = 3) do;
+  CheckEquals('01234567new', Client.Got, 'after everything was read');
+  Client.Free;
+  Server.Free;
+end;
+
+{ Commands and the byte 255 in the text, in pieces of any size }
+procedure TestTelnetCommands;
+
+  procedure Try_(const Sent, Wanted, Answer: string; Slow: Boolean);
+  var
+    Server: TPeer;
+    Client: TTelnet;
+  begin
+    Server := TPeer.Create;
+    Server.Slow := Slow;
+    Client := TTelnet.Create(Server);
+    Server.Say(Sent);
+    while Going((Length(Client.Got) >= Length(Wanted)) and (Length(Server.Got) >= Length(Answer))) do;
+    Settle(5);
+    CheckEquals(Wanted, Client.Got, 'the text');
+    CheckEquals(Answer, Server.Got, 'the answer');
+    Client.Free;
+    Server.Free;
+  end;
+
+var
+  i: Integer;
+begin
+  for i := 0 to 1 do
+  begin
+    Try_('a'#255#255, 'a'#255, '', i = 1);
+    Try_('a'#255#255'b', 'a'#255'b', '', i = 1);
+    Try_(#255#255#255#255#255#255'b', #255#255#255'b', '', i = 1);
+    Try_('a'#255#241'b'#255#249'c', 'abc', '', i = 1);
+    Try_('a'#249'b', 'a'#249'b', '', i = 1);
+    Try_('a'#255#253#1'b'#255#253#99'c', 'abc', #255#251#1#255#252#99, i = 1);
+    Try_('a'#255#255#255#253#1'c', 'a'#255'c', #255#251#1, i = 1);
+  end;
+end;
+
+procedure TestTelnetSend;
+var
+  Server: TPeer;
+  Client: TTelnet;
+  s: string;
+begin
+  Server := TPeer.Create;
+  Client := TTelnet.Create(Server);
+  Client.Telnet.LocalEcho := True;
+  Client.Telnet.SendMessage('a'#255'b'#255#255#255'c'#255);
+  while Going(Length(Server.Got) >= 13) do;
+  CheckEquals('a'#255#255'b'#255#255#255#255#255#255'c'#255#255, Server.Got, 'every 255 twice');
+  Client.Telnet.GetMessage(s);
+  CheckEquals('a'#255'b'#255#255#255'c'#255, s, 'the echo');
+  Client.Free;
+  Server.Free;
+end;
+
+{ What did not reach a server does not go to the next one. }
+procedure TestTelnetReconnect;
+var
+  Server, Other: TPeer;
+  Client: TTelnet;
+begin
+  Server := TPeer.Create;
+  Other := TPeer.Create;
+  Client := TTelnet.Create(Server);
+  Server.Say(#255);
+  Settle(5);
+  Client.Telnet.Disconnect(True);
+  Client.Telnet.SendMessage('secret');
+  Check(Client.Telnet.Connect('127.0.0.1', Other.Port), 'connects again');
+  while Going(Assigned(Other.Socket) and Client.Telnet.Connected) do;
+  Client.Telnet.SendMessage('hello');
+  Other.Say(#253#1);
+  while Going((Length(Other.Got) >= 5) and (Length(Client.Got) >= 2)) do;
+  CheckEquals('hello', Other.Got, 'only what was for it');
+  CheckEquals(#253#1, Client.Got, 'no half command');
+  Client.Free;
+  Other.Free;
+  Server.Free;
+end;
+
+procedure TestFtp;
+begin
+  RunOne('ftp: commands at once', TestQueue);
+  RunOne('ftp: answers in pieces', TestPieces);
+  RunOne('ftp: small reads', TestGet);
+  RunOne('ftp: pasv', TestPasv);
+  RunOne('ftp: no pasv', TestNoPasv);
+  RunOne('ftp: early end', TestEarly);
+  RunOne('ftp: 250', Test250);
+  RunOne('ftp: put', TestPut);
+  RunOne('ftp: active', TestActive);
+  RunOne('ftp: bad server', TestBadPut);
+  RunOne('ftp: injection', TestInjection);
+  RunOne('ftp: connects again', TestReconnect);
+  RunOne('ftp: endless answer', TestEndless);
+  RunOne('ftp: freed in an event', TestFreeInEvent);
+  RunOne('telnet: get', TestTelnetGet);
+  RunOne('telnet: commands', TestTelnetCommands);
+  RunOne('telnet: send', TestTelnetSend);
+  RunOne('telnet: connects again', TestTelnetReconnect);
+end;
+
+end.

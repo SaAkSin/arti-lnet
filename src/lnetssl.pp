@@ -216,8 +216,9 @@ begin
   Result := '';
   Code := ErrGetError;
   if Code <> 0 then begin
-    ErrErrorString(Code, Result, 256);
-    Result := ': ' + Result;
+    SetLength(Result, 256); // arti-studio: in Free Pascal 3.2.4 it only fills what is there
+    ErrErrorString(Code, Result, Length(Result));
+    Result := ': ' + PChar(Result);
   end else if (aError = SSL_ERROR_SYSCALL) and (FSystemError <> 0) then
     Result := LStrError(FSystemError)
   else
