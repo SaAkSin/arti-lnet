@@ -721,9 +721,28 @@ begin
   Stream.Free;
 end;
 
+{ With PipeLine nothing waits for an answer but the text. }
+procedure TestPipeLine;
+var
+  Server: TSmtpServer;
+  Mailer: TMailer;
+begin
+  Server := TSmtpServer.Create;
+  Mailer := NewMailer(Server);
+  Mailer.Smtp.PipeLine := True;
+  Mailer.Smtp.Ehlo('me');
+  Mailer.Smtp.SendMail('a@b', 'c@d, e@f', 'x', 'text');
+  while Going(Mailer.Idle) do;
+  CheckEquals('connect con ehlo mail rcpt rcpt data ', Mailer.Log, 'the events');
+  CheckEquals('text'#10, Content(Server.Mails[0]), 'the mail');
+  Mailer.Free;
+  Server.Free;
+end;
+
 procedure TestSmtp;
 begin
   RunOne('smtp: commands at once', TestQueue);
+  RunOne('smtp: pipeline', TestPipeLine);
   RunOne('smtp: auth plain', TestAuthPlain);
   RunOne('smtp: auth again', TestAuthAgain);
   RunOne('smtp: 200 recipients', TestManyRecipients);

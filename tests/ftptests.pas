@@ -16,13 +16,14 @@ type
     FWork: TWork;
     FClosed, FWait: Integer;
     FPort: Word; // of PORT
+    FFile: string;
     procedure Greet; override;
     procedure Line(const Text: string); override;
     function DataOpen: Boolean;
   public
     Data: TPeer;         // for PASV
     Caller: TCaller;     // for PORT
-    Banner, Pasv, Before, After, Name: string;
+    Banner, Pasv, Before, After: string;
     Early: Boolean;      // says that all has been sent, and sends it later
     Refuse: Boolean;     // does not want the file
     Files: TStringList;  // what it has got
@@ -114,7 +115,7 @@ begin
     FWork := woNothing;
     s := '';
     for i := 1 to 1000 do
-      s := s + Name + CRLF;
+      s := s + FFile + CRLF;
     if Assigned(Caller) then
     begin
       Caller.Tcp.SendMessage(s);
@@ -151,7 +152,7 @@ const
   ANSWERS: array[0..7] of string = ('USER ', '331 and the password?', 'PASS ', '230 welcome', 'TYPE ', '200 fine',
     'SYST', '215 UNIX');
 var
-  Command: string;
+  Command, Name: string;
   i: Integer;
   Parts: TStringList;
 begin
@@ -176,6 +177,7 @@ begin
   else if (Command = 'RETR') or (Command = 'LIST') or (Command = 'NLST') then
   begin
     FWork := woSend;
+    FFile := Name;
     FWait := 0;
     Say(Before);
     if Early then
@@ -347,6 +349,28 @@ begin
   CheckEquals(2, Loader.Ftp.FeatureList.Count, 'the features');
   Check(Loader.Got = FileOf('*.txt') + FileOf('there'), 'both lists');
   CheckHas('215 UNIX', Loader.Text, 'the text of the answers');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ With PipeLine nothing waits, and each command still gets its own answer. }
+procedure TestPipeLine;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.Early := True;
+  Loader := NewLoader(Server);
+  Loader.Ftp.PipeLine := True;
+  Loader.Ftp.SystemInfo;
+  Loader.Ftp.PresentWorkingDirectory;
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.ListFeatures;
+  Loader.Ftp.ChangeDirectory('x');
+  while Going(Loader.Idle and (Length(Loader.Got) >= 5000)) do;
+  CheckEquals('con sys pwd retr feat cwd ', Loader.Log, 'the events');
+  Check(Loader.Got = FileOf('one'), 'the file');
   Loader.Free;
   Server.Free;
 end;
@@ -894,6 +918,7 @@ end;
 procedure TestFtp;
 begin
   RunOne('ftp: commands at once', TestQueue);
+  RunOne('ftp: pipeline', TestPipeLine);
   RunOne('ftp: answers in pieces', TestPieces);
   RunOne('ftp: small reads', TestGet);
   RunOne('ftp: pasv', TestPasv);
