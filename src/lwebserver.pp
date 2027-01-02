@@ -49,6 +49,7 @@ const
 type
   TDocumentHandler = class;
   TFileHandler = class;
+  TPHPFastCGIHandler = class;
 
   TFileOutput = class(TBufferOutput)
   protected
@@ -124,7 +125,11 @@ type
   TFastCGIOutput = class(TCGIOutput)
   protected
     FRequest: TLFastCGIRequest;
+    FWaitsFor: TPHPFastCGIHandler; // arti-studio: until it has a request for this one
+    FNextWaiting: TFastCGIOutput;
+    FInputDone: boolean;           // arti-studio: while it waited
 
+    procedure BeginRequest(ARequest: TLFastCGIRequest);
     procedure AddEnvironment(const AName, AValue: string); override;
     procedure CGIOutputError; override;
     procedure DoneInput; override;
@@ -215,7 +220,14 @@ type
   protected
     FPool: TLFastCGIPool;
     FEnvPath: string;
+    FWaiting: TFastCGIOutput; // arti-studio: the first of those that wait for a request
+    FWaitingCount: integer;
+    FWaitingMax: integer;
+    FBeginning: boolean;
 
+    procedure AddWaiting(AOutput: TFastCGIOutput);
+    procedure PoolFree(Sender: TObject);
+    procedure RemoveWaiting(AOutput: TFastCGIOutput);
     function  GetAppEnv: string;
     function  GetAppName: string;
     function  GetHost: string;
@@ -237,6 +249,9 @@ type
     property Host: string read GetHost write SetHost;
     property Pool: TLFastCGIPool read FPool;
     property Port: integer read GetPort write SetPort;
+    // arti-studio: so many visitors wait at most while all connections are busy. The next one gets
+    // the status 500.
+    property WaitingMax: integer read FWaitingMax write FWaitingMax;
   end;
 
   { Forms }
@@ -521,12 +536,78 @@ constructor TPHPFastCGIHandler.Create;
 begin
   inherited;
   FPool := TLFastCGIPool.Create;
+  FPool.OnFree := @PoolFree;
+  FWaitingMax := 100;
 end;
 
 destructor TPHPFastCGIHandler.Destroy;
 begin
   inherited;
+  while FWaiting <> nil do
+    RemoveWaiting(FWaiting);
   FPool.Free;
+end;
+
+procedure TPHPFastCGIHandler.AddWaiting(AOutput: TFastCGIOutput);
+var
+  lLast: TFastCGIOutput;
+begin
+  AOutput.FWaitsFor := Self;
+  Inc(FWaitingCount);
+  if FWaiting = nil then
+    FWaiting := AOutput
+  else begin
+    lLast := FWaiting;
+    while lLast.FNextWaiting <> nil do
+      lLast := lLast.FNextWaiting;
+    lLast.FNextWaiting := AOutput;
+  end;
+end;
+
+procedure TPHPFastCGIHandler.RemoveWaiting(AOutput: TFastCGIOutput);
+var
+  lPrev: TFastCGIOutput;
+begin
+  if FWaiting = AOutput then
+    FWaiting := AOutput.FNextWaiting
+  else begin
+    lPrev := FWaiting;
+    while lPrev.FNextWaiting <> AOutput do
+      lPrev := lPrev.FNextWaiting;
+    lPrev.FNextWaiting := AOutput.FNextWaiting;
+  end;
+  Dec(FWaitingCount);
+  AOutput.FNextWaiting := nil;
+  AOutput.FWaitsFor := nil;
+end;
+
+// arti-studio: a request has ended, and the one that has waited longest begins
+procedure TPHPFastCGIHandler.PoolFree(Sender: TObject);
+var
+  lOutput: TFastCGIOutput;
+  lRequest: TLFastCGIRequest;
+begin
+  { what begins here may end at once, and comes back }
+  if FBeginning then exit;
+  FBeginning := true;
+  try
+    while FWaiting <> nil do
+    begin
+      lOutput := FWaiting;
+      { the visitor has gone, and the output goes soon }
+      if not lOutput.Socket.Connected then
+      begin
+        RemoveWaiting(lOutput);
+        continue;
+      end;
+      lRequest := FPool.BeginRequest(FCGI_RESPONDER);
+      if lRequest = nil then break;
+      RemoveWaiting(lOutput);
+      lOutput.BeginRequest(lRequest);
+    end;
+  finally
+    FBeginning := false;
+  end;
 end;
 
 function  TPHPFastCGIHandler.GetAppEnv: string;
@@ -582,8 +663,12 @@ begin
   // arti-studio: where 'a.PHP' is the same file, it showed the source of the script
   if SameText(ExtractFileExt(ARequest.Document), '.php') then
   begin
-    fcgiRequest := FPool.BeginRequest(FCGI_RESPONDER);
-    if fcgiRequest <> nil then
+    fcgiRequest := nil;
+    if FWaiting = nil then
+      fcgiRequest := FPool.BeginRequest(FCGI_RESPONDER);
+    // arti-studio: who came while all connections were busy got an error. With a program that makes
+    // one page at a time that was every second visitor.
+    if (fcgiRequest <> nil) or (FWaitingCount < FWaitingMax) then
     begin
       lOutput := TFastCGIOutput.Create(ARequest.Socket);
       lOutput.FDocumentRoot := FFileHandler.DocumentRoot;
@@ -591,9 +676,13 @@ begin
       lOutput.FScriptFileName := ARequest.Document;
       lOutput.FExtraPath := ARequest.ExtraPath;
       lOutput.FEnvPath := FEnvPath;
-      lOutput.Request := fcgiRequest;
       ARequest.Socket.SetupEncoding(lOutput);
-      lOutput.StartRequest;
+      if fcgiRequest <> nil then
+      begin
+        lOutput.Request := fcgiRequest;
+        lOutput.StartRequest;
+      end else
+        AddWaiting(lOutput);
       Result := lOutput;
     end else begin
       // arti-studio: StartResponse was called here as well, which gave two responses
@@ -666,6 +755,7 @@ end;
 constructor TCGIOutput.Create(ASocket: TLHTTPSocket);
 begin
   inherited;
+  FOfProgram := true;
 end;
 
 destructor TCGIOutput.Destroy;
@@ -1063,6 +1153,8 @@ end;
 
 destructor TFastCGIOutput.Destroy;
 begin
+  if FWaitsFor <> nil then
+    FWaitsFor.RemoveWaiting(Self);
   if FRequest <> nil then
   begin
     FRequest.OnInput := nil;
@@ -1086,8 +1178,25 @@ end;
 
 procedure TFastCGIOutput.DoneInput;
 begin
+  FInputDone := true;
   if FRequest <> nil then
     FRequest.DoneInput;
+end;
+
+// arti-studio: after it has waited. The request of the visitor is still in the buffer.
+procedure TFastCGIOutput.BeginRequest(ARequest: TLFastCGIRequest);
+begin
+  EnterEvent;
+  try
+    FRequest := ARequest;
+    StartRequest;
+    if FInputDone then
+      FRequest.DoneInput
+    else
+      ContinueInput;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TFastCGIOutput.RequestEnd(ARequest: TLFastCGIRequest);
@@ -1144,6 +1253,11 @@ end;
 
 function  TFastCGIOutput.HandleInput(ABuffer: pchar; ASize: integer): integer;
 begin
+  if FWaitsFor <> nil then
+  begin
+    FInputPaused := true;
+    exit(0);
+  end;
   // arti-studio: the program may have ended the request already
   if FRequest = nil then exit(ASize);
   Result := FRequest.SendInput(ABuffer, ASize);

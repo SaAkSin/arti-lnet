@@ -1484,9 +1484,9 @@ const
 procedure TestCGI;
 var
   Server: TServer;
-  Peer, Other: TEnd;
+  Peer, Other, Silent: TEnd;
   Text, Big: string;
-  I: Integer;
+  I, Count: Integer;
   Code: cint;
 begin
   Fresh;
@@ -1570,8 +1570,37 @@ begin
     Check(WaitFor(Other, '0' + CRLF + CRLF), 'the end of the input');
     CheckEquals('1234567890', Unchunk(Other.Got), 'what came in two parts');
     CheckEquals(0, Pos('end', Peer.Got), 'the slow one is not ready');
+    { A visitor who goes while a script says nothing is noticed. What one who stays sends for his next
+      requests is not lost. }
+    SaveScript('silent', WaitGo + Header + 'echo at last');
+    Count := Server.Http.Count;
+    Silent := TEnd.Connect(Server.Port);
+    try
+      Silent.Send(Request('GET /cgi/silent'));
+      Settle(30);
+      CheckEquals(Count + 1, Server.Http.Count, 'another connection');
+    finally
+      Silent.Free;
+    end;
+    Settle(30);
+    CheckEquals(Count, Server.Http.Count, 'connections after the visitor has gone');
+    Big := 'X: ' + StringOfChar('x', 1000) + CRLF;
+    for I := 1 to 10 do
+    begin
+      Peer.Send(Request('GET /small.txt', Big));
+      Settle(3);
+    end;
+    CheckEquals(0, Pos('small', Peer.Got), 'their answers wait');
+    Check(Idle < 20, 'the server has nothing to do again');
     SaveText(Dir + 'cgi' + PathDelim + 'go', '');
     Check(WaitFor(Peer, 'end'), 'the slow one ends');
+    I := 0;
+    while (HowOften('small', Peer.Got) < 10) and (I < 500) do
+    begin
+      Settle(2);
+      Inc(I);
+    end;
+    CheckEquals(10, HowOften('small', Peer.Got), 'answers after the slow one');
     { Much in both directions at once }
     Big := LongText(1000000);
     Other.Got := '';
@@ -2341,6 +2370,7 @@ begin
     App.Manual := True;
     First := Length(App.Requests);
     Big := LongText(200000);
+    Server.Fcgi.WaitingMax := 0;
     for I := 0 to 3 do
     begin
       Peers[I].Got := '';
@@ -2495,6 +2525,142 @@ begin
         'the input of one visitor');
   finally
     for I := 0 to 1 do
+      Peers[I].Free;
+    Server.Free;
+    Done;
+  end;
+end;
+
+{ More visitors than the program can serve at once wait for their turn. }
+procedure TestFastCGIWaiting;
+const
+  Chunked_End = CRLF + '0' + CRLF + CRLF;
+var
+  Server: TAppServer;
+  App: TApp;
+  Peers: array[0..5] of TEnd;
+  I, First: Integer;
+  Big: string;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  SaveText(Dir + 'root' + PathDelim + 'small.txt', 'small');
+  Big := LongText(300000);
+  Fresh;
+  Server := TAppServer.Create;
+  App := Server.App;
+  FillChar(Peers, SizeOf(Peers), 0);
+  try
+    for I := 0 to 5 do
+      Peers[I] := TEnd.Connect(Server.Port);
+    Settle(20);
+    App.Manual := True;
+    Server.Fcgi.WaitingMax := 4;
+    for I := 0 to 5 do
+    begin
+      if I = 2 then
+        Peers[I].Send(Request('POST /a.php?2', 'Content-Length: 300000' + CRLF) + Big)
+      else
+        Peers[I].Send(Request(Format('GET /a.php?%d', [I])));
+      if I = 0 then
+        Check(WaitRequests(App, 1), 'the first one')
+      else
+        Settle(10);
+    end;
+    Check(WaitFor(Peers[5], ' 500 '), 'this is one too many');
+    CheckEquals(1, Length(App.Requests), 'the others wait');
+    Check(Idle < 20, 'and the server has nothing to do');
+    { One of them gives up. }
+    FreeAndNil(Peers[3]);
+    for I := 0 to 3 do
+    begin
+      First := I + Ord(I = 3);
+      if not WaitRequests(App, I + 1) then
+      begin
+        Check(False, 'the next one');
+        Exit;
+      end;
+      CheckEquals(IntToStr(First), App.Param(I, 'QUERY_STRING'), 'one after the other');
+      if I = 2 then
+        CheckSame(Big, App.Requests[I].Input, 'what had to wait');
+      App.Say(I, FcgiText + 'page ' + IntToStr(First));
+      App.Finish(I);
+      Check(WaitFor(Peers[First], Chunked_End), 'its page');
+      CheckEquals('page ' + IntToStr(First), Unchunk(Peers[First].Got), 'the text of it');
+    end;
+    CheckEquals(4, App.Accepts, 'connections');
+    Settle(20);
+    CheckEquals(4, Length(App.Requests), 'nobody has asked for the one who has gone');
+    { The page of HEAD is not needed anymore when the next request of the same visitor comes. }
+    App.Manual := False;
+    Peers[0].Got := '';
+    Peers[0].Send(Request('HEAD /a.php?300000') + Request('GET /a.php?300'));
+    Check(WaitFor(Peers[0], Chunked_End), 'HEAD and GET at once');
+    CheckEquals(2, HowOften(' 200 OK', Peers[0].Got), 'two answers');
+    Delete(Peers[0].Got, 1, Pos('HTTP/1.1 ', Peers[0].Got, 2) - 1);
+    CheckEquals(LongText(300), Unchunk(Peers[0].Got), 'the page of GET');
+    { A visitor who has gone is noticed while the program says nothing. }
+    App.Manual := True;
+    First := Length(App.Requests);
+    Peers[0].Got := '';
+    Peers[0].Send(Request('GET /a.php') + Request('GET /small.txt'));
+    Check(WaitRequests(App, First + 1), 'a request');
+    Peers[1].Got := '';
+    Peers[1].Send(Request('GET /a.php'));
+    Settle(20);
+    CheckEquals(First + 1, Length(App.Requests), 'the next one waits');
+    FreeAndNil(Peers[0]);
+    Check(WaitRequests(App, First + 2), 'it begins when the first visitor has gone');
+    App.Say(First + 1, FcgiText + 'next');
+    App.Finish(First + 1);
+    Check(WaitFor(Peers[1], Chunked_End), 'its page');
+    { The program ends, and nobody waits for ever. }
+    for I := 1 to 4 do
+      if Peers[I] <> nil then
+      begin
+        Peers[I].Got := '';
+        Peers[I].Send(Request('GET /a.php'));
+      end;
+    Check(WaitRequests(App, First + 3), 'the last one that the program gets');
+    Settle(20);
+    App.Tcp.Disconnect;
+    for I := 1 to 4 do
+      if Peers[I] <> nil then
+        Check(WaitFor(Peers[I], ' 500 '), 'an answer without the program');
+    CheckEquals('', App.Errors, 'what the program complains about');
+  finally
+    for I := 0 to 5 do
+      Peers[I].Free;
+    Server.Free;
+    Done;
+  end;
+  { A program that can do more at once. One visitor does not read, and the others do not wait for him. }
+  Fresh;
+  Server := TAppServer.Create;
+  App := Server.App;
+  FillChar(Peers, SizeOf(Peers), 0);
+  try
+    App.Values := Pair('FCGI_MPXS_CONNS', '1') + Pair('FCGI_MAX_REQS', '10') + Pair('FCGI_MAX_CONNS', '2');
+    Server.Fcgi.Pool.MaxRequestsConn := 1000;
+    for I := 0 to 3 do
+      Peers[I] := TEnd.Connect(Server.Port);
+    Peers[0].Send(Request('GET /a.php?300'));
+    Check(WaitFor(Peers[0], Chunked_End), 'a request');
+    Peers[0].Got := '';
+    Peers[0].Send(Request('GET /a.php?20000000'));
+    Check(WaitFor(Peers[0], CRLF + CRLF), 'a big page');
+    Peers[0].Pause(True);
+    Settle(50);
+    for I := 1 to 3 do
+      Peers[I].Send(Request('GET /a.php?300'));
+    for I := 1 to 3 do
+    begin
+      Check(WaitFor(Peers[I], Chunked_End, 2000), 'another visitor');
+      CheckEquals(LongText(300), Unchunk(Peers[I].Got), 'his page');
+    end;
+    CheckEquals(2, App.Accepts, 'not more connections than the program wants');
+    CheckEquals('', App.Errors, 'what the program complains about');
+  finally
+    for I := 0 to 5 do
       Peers[I].Free;
     Server.Free;
     Done;
@@ -2824,6 +2990,7 @@ begin
   Run('FastCGI', TestFastCGI);
   Run('FastCGI with one connection', TestFastCGIKept);
   Run('FastCGI with two uploads at once', TestFastCGITwoUploads);
+  Run('FastCGI with many visitors', TestFastCGIWaiting);
   Run('FastCGI like PHP', TestFastCGIPhp);
   Run('FastCGI and orders', TestFastCGITwice);
   Run('FastCGI without a program', TestFastCGINone);

@@ -190,6 +190,7 @@ type
     FBufferOffset: integer;
     FOutputPending: boolean;
     FInputPaused: boolean; // arti-studio: ContinueInput comes when HandleInput may be called again
+    FOfProgram: boolean;   // arti-studio: comes from another program, which may never say anything
     FEof: boolean;
     FPrev: TOutputItem;
     FNext: TOutputItem;
@@ -330,6 +331,7 @@ type
     procedure DelayFree(AOutputItem: TOutputItem);
     function  DoGet(out aData; const aSize: integer): integer; override;
     procedure DoneInput; virtual;
+    procedure DropItems;
     procedure EnterEvent;
     procedure EventDone;
     procedure FreeDelayFreeItems;
@@ -1143,8 +1145,12 @@ end;
 procedure TLHTTPSocket.Disconnect(const Forced: Boolean = True);
 begin
   inherited Disconnect(Forced);
+  DropItems;
+end;
 
-  // arti-studio: an item that finds out while it sends was freed under its feet
+// arti-studio: an item that finds out while it sends was freed under its feet
+procedure TLHTTPSocket.DropItems;
+begin
   while FCurrentOutput <> nil do
   begin
     DelayFree(FCurrentOutput);
@@ -1161,8 +1167,12 @@ var
 begin
   while FDelayFreeItems <> nil do
   begin
+    // arti-studio: out of the list first, as others may come into it while this one is freed
     lItem := FDelayFreeItems;
-    FDelayFreeItems := FDelayFreeItems.FNextDelayFree;
+    FDelayFreeItems := lItem.FNextDelayFree;
+    if FDelayFreeItems <> nil then
+      FDelayFreeItems.FPrevDelayFree := nil;
+    lItem.FNextDelayFree := nil;
     lItem.Free;
   end;
 end;
@@ -1181,6 +1191,9 @@ begin
     exit;
   end;
   try
+    // arti-studio: lost while something was sent. A program behind an item need not go on.
+    if FConnectionStatus = scNone then
+      DropItems;
     FreeDelayFreeItems;
     if FInputLost then
     begin
@@ -1316,7 +1329,15 @@ begin
   if FReceiving then exit;
   if FRequestInputDone then
   begin
-    IgnoreRead := true;
+    // arti-studio: nobody noticed that the visitor had gone while a program said nothing. What he
+    // has sent for the next request stays in the buffer.
+    lSpace := CalcAvailableBufferSpace;
+    if (lSpace > 0) and (FCurrentInput <> nil) and FCurrentInput.FOfProgram then
+    begin
+      Inc(FBufferEnd, Get(FBufferEnd^, lSpace));
+      FBufferEnd^ := #0;
+    end else
+      IgnoreRead := true;
     exit;
   end;
 

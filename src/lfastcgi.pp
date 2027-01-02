@@ -192,9 +192,12 @@ type
     FHost: string;
     FPort: integer;
     FSpawnState: TSpawnState;
+    FOnFree: TNotifyEvent;
 
     procedure AddToFreeClients(AClient: TLFastCGIClient);
+    procedure RemoveFromFreeClients(AClient: TLFastCGIClient);
     function  CreateClient: TLFastCGIClient;
+    procedure DoFree;
     function  StartServer: boolean;
   public
     constructor Create;
@@ -211,6 +214,8 @@ type
     property Host: string read FHost write FHost;
     property Port: integer read FPort write FPort;
     property Timer: TLTimer read FTimer;
+    // arti-studio: BeginRequest may give a request again, after it gave nil
+    property OnFree: TNotifyEvent read FOnFree write FOnFree;
   end;
 
 implementation
@@ -329,6 +334,7 @@ begin
     DropBuffer;
   FClient.EndRequest(Self);
   DoEndRequest;
+  FClient.FPool.DoFree;
 end;
 
 // arti-studio: the other side waits for the whole record, or takes the next ones for its rest
@@ -882,6 +888,8 @@ begin
       FillChar(FRequests[FRequestsCount], sizeof(TLFastCGIRequest)*(lMaxReqs-FRequestsCount), 0);
     FRequestsCount := lMaxReqs;
   end;
+  FPool.AddToFreeClients(Self);
+  FPool.DoFree;
 end;
 
 // arti-studio: it stays in the buffer until the request wants it
@@ -1218,28 +1226,48 @@ begin
   Inc(FClientsAvail);
 end;
 
+// arti-studio: all requests went to the same connection, and waited there when one visitor did not
+// read its output. An idle one comes first, then a new one, and then the ones without such output.
 function  TLFastCGIPool.BeginRequest(AType: integer): TLFastCGIRequest;
 var
-  lTempClient: TLFastCGIClient;
+  lClient, lBest: TLFastCGIClient;
+  I, lBusy, lBestBusy: integer;
 begin
   Result := nil;
-  while FFreeClient <> nil do
-  begin
-    lTempClient := FFreeClient.FNextFree;
-    Result := lTempClient.BeginRequest(AType);
-    if Result <> nil then break;
-    { Result = nil -> no free requesters on next free client }
-    if lTempClient = FFreeClient then
-      FFreeClient := nil
-    else
-      FFreeClient.FNextFree := lTempClient.FNextFree;
-    lTempClient.FNextFree := nil;
-  end;
+  repeat
+    lBest := nil;
+    lBestBusy := 0;
+    lClient := FFreeClient;
+    if lClient <> nil then
+    repeat
+      lClient := lClient.FNextFree;
+      lBusy := ord(lClient.Busy(nil)) + ord(lClient.OutputWaits);
+      if (lBest = nil) or (lBusy < lBestBusy) then
+      begin
+        lBest := lClient;
+        lBestBusy := lBusy;
+      end;
+    until (lBestBusy = 0) or (lClient = FFreeClient);
 
-  { all clients busy }
-  if Result = nil then
-    if FClientsAvail < FClientsMax then
-      Result := CreateClient.BeginRequest(AType);
+    if ((lBest = nil) or (lBestBusy > 0)) and (FClientsAvail < FClientsMax) then
+      exit(CreateClient.BeginRequest(AType));
+    { all clients busy }
+    if lBest = nil then exit;
+    { another one will soon be free }
+    if lBestBusy > 1 then
+      for I := 0 to FClientsAvail-1 do
+        if FClients[I].FNextFree = nil then exit;
+    Result := lBest.BeginRequest(AType);
+    if Result <> nil then exit;
+    { Result = nil -> no free requesters on this client }
+    RemoveFromFreeClients(lBest);
+  until false;
+end;
+
+procedure TLFastCGIPool.DoFree;
+begin
+  if FOnFree <> nil then
+    FOnFree(Self);
 end;
 
 procedure TLFastCGIPool.EndRequest(AClient: TLFastCGIClient);
@@ -1259,6 +1287,25 @@ begin
   else
     AClient.FNextFree := FFreeClient.FNextFree;
   FFreeClient.FNextFree := AClient;
+end;
+
+procedure TLFastCGIPool.RemoveFromFreeClients(AClient: TLFastCGIClient);
+var
+  lPrev: TLFastCGIClient;
+begin
+  if AClient.FNextFree = nil then exit;
+
+  lPrev := AClient;
+  while lPrev.FNextFree <> AClient do
+    lPrev := lPrev.FNextFree;
+  if lPrev = AClient then
+    FFreeClient := nil
+  else begin
+    lPrev.FNextFree := AClient.FNextFree;
+    if FFreeClient = AClient then
+      FFreeClient := lPrev;
+  end;
+  AClient.FNextFree := nil;
 end;
 
 // arti-studio: nobody listens at the port. True when somebody does now, also when the program had
