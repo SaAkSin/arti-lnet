@@ -76,6 +76,7 @@ type
     FAddress: TLSocketAddress;
     FPeerAddress: TLSocketAddress;
     FReuseAddress: Boolean;
+    FExclusiveAddress: Boolean; // arti-studio: see TLTcp.ExclusiveAddress
     FConnectionStatus: TLSocketConnectionStatus;
     FNextSock: TLSocket;
     FPrevSock: TLSocket;
@@ -381,6 +382,7 @@ type
     FSocketNet: Integer;
     FCount: Integer;
     FReuseAddress: Boolean;
+    FExclusiveAddress: Boolean;
     FAcceptFailed: Boolean; // arti-studio: OnError has told it already
     FLookup: TLHandle;      // arti-studio: while a thread looks up the address
     function InitSocket(aSocket: TLSocket): TLSocket; override;
@@ -432,6 +434,10 @@ type
     property OnAccept: TLSocketEvent read FOnAccept write FOnAccept;
     property OnConnect: TLSocketEvent read FOnConnect write FOnConnect;
     property ReuseAddress: Boolean read FReuseAddress write SetReuseAddress;
+    // arti-studio: for the next Listen. Without it, Windows lets a program listen on a port of every address while
+    // another one has the port of 127.0.0.1, and connections to that address go to the other one. The other systems
+    // never allow this.
+    property ExclusiveAddress: Boolean read FExclusiveAddress write FExclusiveAddress;
     property SocketNet: Integer read FSocketNet write SetSocketNet;
   end;
 
@@ -849,6 +855,11 @@ begin
       if fpsetsockopt(FHandle, SOL_SOCKET, Opt, @Arg, Sizeof(Arg)) = SOCKET_ERROR then
         Exit(Bail('SetSockOpt error', LSocketError));
     end;
+    {$ifdef WINDOWS}
+    if FExclusiveAddress and not FReuseAddress then
+      if fpsetsockopt(FHandle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, @Arg, Sizeof(Arg)) = SOCKET_ERROR then
+        Exit(Bail('SetSockOpt error', LSocketError));
+    {$endif}
     
     {$ifdef darwin}
     Arg := 1;
@@ -1859,6 +1870,7 @@ begin
   FAcceptFailed := False;
   HoldErrors(Sock);
   Sock.SetReuseAddress(FReuseAddress);
+  Sock.FExclusiveAddress := FExclusiveAddress;
   Result := Sock.Listen(APort, AIntf);
   if Result then begin
     Sock.OnError := @ErrorAction;
@@ -2034,7 +2046,7 @@ end;
 
 procedure TLTcp.ConnectAction(aSocket: TLHandle);
 var
-  a: TInetSockAddr;
+  a: TLSocketAddress; // arti-studio: Windows gives an error when an IPv6 address has no room
   l: Longint;
 begin
   with TLSocket(aSocket) do begin

@@ -1606,6 +1606,22 @@ begin
   Same('::1', Server.Socks[1].PeerAddress, 'the address seen from there');
 end;
 
+{ A program listens on 127.0.0.1. Windows lets another one listen on every address with the same port, but would give it
+  no connection from this computer. }
+procedure TestTaken;
+var
+  Port: Word;
+begin
+  Port := NewServer;
+  Client := TLTcp.Create(nil);
+  Others.Use(Client);
+  Client.ExclusiveAddress := True;
+  Check(not Client.Listen(Port), 'the port is taken');
+  CheckEquals(1, Others.Errors, 'an error');
+  Check(Client.Listen(0), 'another port is free');
+  CheckEquals(1, Others.Errors, 'no more errors');
+end;
+
 procedure TestEnds;
 var
   Port: Word;
@@ -2605,6 +2621,7 @@ begin
   {$endif}
   RunAll('ipv6', TestIPv6);
   RunAll('ends', TestEnds);
+  RunAll('taken', TestTaken);
   RunAll('unknown', TestUnknown);
   RunAll('unknown again', TestUnknownAgain);
   RunAll('name', TestName);

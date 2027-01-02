@@ -1189,6 +1189,7 @@ var
     Temp := FData.OnError;
     FData.OnError := nil;
     FData.ReuseAddress := {$ifdef LINUX}True{$else}False{$endif};
+    FData.ExclusiveAddress := True;
     try
       for i := 2 to MAX_TRIES do begin
         Result := FData.Listen(FLastPort);

@@ -312,7 +312,7 @@ var
 implementation
 
 uses
-  sockets {$ifdef UNIX}, lspawnfcgi{$endif};
+  sockets, lcommon {$ifdef UNIX}, lspawnfcgi{$endif};
 
 { Example handlers }
 
@@ -775,7 +775,7 @@ end;
 procedure TCGIOutput.StartRequest;
 var
   lServerSocket: TLHTTPServerSocket;
-  lAddress: TInetSockAddr;
+  lAddress: TLSocketAddress;
   lAddressSize: TSockLen;
   tempStr: string;
 begin
@@ -807,7 +807,7 @@ begin
   // arti-studio: the port of the visitor, as the system gives it
   lAddressSize := sizeof(lAddress);
   if fpGetPeerName(FSocket.Handle, @lAddress, @lAddressSize) = 0 then
-    AddEnvironment('REMOTE_PORT', IntToStr(ntohs(lAddress.sin_port)));
+    AddEnvironment('REMOTE_PORT', IntToStr(ntohs(lAddress.IPv4.sin_port)));
 
   { used when user has authenticated in some way to server }
 //  AddEnvironment('AUTH_TYPE='+...);
