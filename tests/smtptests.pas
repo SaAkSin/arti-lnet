@@ -329,12 +329,7 @@ procedure TMailer.Error(const Text: string; Socket: TLSocket);
 begin
   Inc(Errors);
   LastError := Text;
-  Log := Log + 'error ';
-  if DoOn = 'error' then
-  begin
-    DoOn := '';
-    FreeAndNil(Smtp);
-  end;
+  Happens('error');
 end;
 
 function TMailer.Happened(const Name: string): Boolean;
@@ -963,6 +958,34 @@ begin
   Once('no-ehlo');
 end;
 
+{ The same in the event of an error while a mail is sent. The new server gets nothing of it. }
+procedure TestConnectInError;
+var
+  Server: TSmtpServer;
+  Mailer: TMailer;
+begin
+  Server := TSmtpServer.Create;
+  Mailer := NewMailer(Server);
+  Server.Deaf := True;
+  Mailer.Smtp.Connection.SendMessage('not read');
+  Settle(3);
+  Server.Socket.Disconnect(True); // resets the connection, as there is something to read
+  Mailer.Log := '';
+  Mailer.DoOn := 'error';
+  Mailer.Doing := doConnect;
+  Mailer.Smtp.SendMail('old@x', 'oldto@x', 'old', 'old text');
+  Server.Deaf := False;
+  Server.Lines.Clear;
+  while Going(Mailer.Happened('con')) do;
+  Mailer.Smtp.SendMail('new@x', 'newto@x', 'new', 'new text');
+  while Going(Mailer.Idle) do;
+  CheckEquals('MAIL FROM:<new@x>|RCPT TO:<newto@x>|DATA|From: new@x|Subject: new|To: newto@x||new text|.',
+    Server.AllLines, 'the commands');
+  CheckEquals('no-mail error connect con mail rcpt data ', Mailer.Log, 'the events');
+  Mailer.Free;
+  Server.Free;
+end;
+
 { After Disconnect(False) the old server still speaks. Nobody hears it any more. }
 procedure TestOldConnection;
 var
@@ -1084,6 +1107,7 @@ begin
   RunOne('smtp: freed in a mail', TestFreeInMail);
   RunOne('smtp: freed with a mail', TestFreeWithMail);
   RunOne('smtp: connects in an event', TestConnectInEvent);
+  RunOne('smtp: connects in an error', TestConnectInError);
   RunOne('smtp: old connection', TestOldConnection);
 end;
 

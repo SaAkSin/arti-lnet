@@ -55,7 +55,7 @@ type
   public
     Ftp: TOpenFtp;
     Log, LastError, AllErrors, Got, Text, FreeOn, ConnectOn: string;
-    Port: Word; // for ConnectOn
+    Port: Word; // for ConnectOn, which can be 'error' as well
     Errors, Bytes: Integer;
     PieceSize: Integer;
     constructor Create;
@@ -318,7 +318,8 @@ end;
 
 procedure TLoader.Happens(const Name: string);
 begin
-  Log := Log + Name + ' ';
+  if Name <> 'error' then
+    Log := Log + Name + ' ';
   if Name = FreeOn then
     FreeAndNil(Ftp)
   else if Name = ConnectOn then
@@ -343,8 +344,7 @@ begin
   Inc(Errors);
   LastError := Text;
   AllErrors := AllErrors + Text + '|';
-  if FreeOn = 'error' then
-    FreeAndNil(Ftp);
+  Happens('error');
 end;
 
 procedure TLoader.Sent(Socket: TLSocket; const Bytes: Integer);
@@ -1114,6 +1114,47 @@ begin
   Server.Free;
 end;
 
+{ The connection was reset, a command finds out, and the program connects again in the event of that error. }
+procedure TestConnectInError;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  i: Integer;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  for i := 0 to 6 do
+  begin
+    Server := TFtpServer.Create;
+    Loader := NewLoader(Server);
+    Server.Deaf := True;
+    Loader.Ftp.SendMessage('not read');
+    Settle(3);
+    Server.Socket.Disconnect(True);
+    Loader.Log := '';
+    Loader.ConnectOn := 'error';
+    if i >= 5 then
+      Loader.Ftp.TransferMethod := ftActive;
+    case i of
+      0, 5: Loader.Ftp.Retrieve('one');
+      1, 6: Loader.Ftp.Put(Dir + 'small.txt');
+      2: Loader.Ftp.List;
+      3: Loader.Ftp.Nlst;
+      4: Loader.Ftp.Rename('x', 'y');
+    end;
+    Server.Deaf := False;
+    while Going(Loader.Happened('con') or (Loader.Errors > 1)) do;
+    Settle(3);
+    CheckEquals(1, Loader.Errors, 'one error with command ' + IntToStr(i) + ': ' + Loader.AllErrors + ' ' + Loader.Log);
+    Check(Loader.Ftp.Connected, 'the new connection stays with command ' + IntToStr(i));
+    Server.Lines.Clear;
+    Loader.Ftp.PresentWorkingDirectory;
+    while Going(Loader.Happened('pwd') or not Loader.Ftp.Connected) do;
+    CheckEquals('PWD', Server.AllLines, 'the commands');
+    Loader.Free;
+    Server.Free;
+  end;
+end;
+
 { Telnet }
 
 type
@@ -1385,6 +1426,7 @@ begin
   RunOne('ftp: connects in an event', TestConnectInEvent);
   RunOne('ftp: old connection', TestOldConnection);
   RunOne('ftp: old data connection', TestOldData);
+  RunOne('ftp: connects in an error', TestConnectInError);
   RunOne('telnet: get', TestTelnetGet);
   RunOne('telnet: commands', TestTelnetCommands);
   RunOne('telnet: send', TestTelnetSend);

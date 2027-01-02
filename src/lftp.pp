@@ -1152,9 +1152,10 @@ begin
     end;
 end;
 
-// arti-studio: False when the program has freed this in the event of an error
+// arti-studio: False when the program has freed this in the event of an error, or has connected again
 function TLFTPClient.PasvPort: Boolean;
 var
+  Drop: Boolean;
   Gone: Boolean = False;
   Outer: PBoolean;
 
@@ -1212,11 +1213,13 @@ var
 begin
   Outer := FGone;
   FGone := @Gone;
+  Drop := FDropInput;
+  FDropInput := False;
   try
     // arti-studio: the one of the last transfer may still be there, and its end would be taken for the one of this
     FData.Disconnect(True);
     FDataComes := False;
-    if Gone then
+    if Gone or FDropInput then
       Exit;
 
     if FTransferMethod = ftActive then begin
@@ -1233,10 +1236,11 @@ begin
       FControl.SendMessage('PASV' + FLE);
     end;
   finally
-    Result := not Gone;
-    if Result then
-      FGone := Outer
-    else if Assigned(Outer) then
+    Result := not Gone and not FDropInput;
+    if not Gone then begin
+      FGone := Outer;
+      FDropInput := FDropInput or Drop;
+    end else if Assigned(Outer) then
       Outer^ := True;
   end;
 end;
@@ -1495,6 +1499,7 @@ end;
 
 function TLFTPClient.Rename(const FromName, ToName: string): Boolean;
 var
+  Drop, Again: Boolean;
   Gone: Boolean = False;
   Outer: PBoolean;
 begin
@@ -1504,15 +1509,19 @@ begin
     FStatusFlags[fsRNFR] := False;
     Outer := FGone;
     FGone := @Gone;
+    Drop := FDropInput;
+    FDropInput := False;
     try
       FControl.SendMessage('RNFR ' + FromName + FLE);
     finally
-      if not Gone then
-        FGone := Outer
-      else if Assigned(Outer) then
+      if not Gone then begin
+        FGone := Outer;
+        Again := FDropInput;
+        FDropInput := Again or Drop;
+      end else if Assigned(Outer) then
         Outer^ := True;
     end;
-    if Gone then // arti-studio: in the event of an error
+    if Gone or Again then // arti-studio: freed in the event of an error, or connected again
       Exit(True);
 
     FStatus.Insert(MakeStatusRec(fsRNTO, '', ''));

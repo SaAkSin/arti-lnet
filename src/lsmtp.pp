@@ -988,6 +988,7 @@ var
   i: Integer;
   lTo: string = '';
   lList: TStringList;
+  Drop: Boolean;
   Gone: Boolean = False;
   Outer: PBoolean;
 begin
@@ -996,6 +997,8 @@ begin
 
   Outer := FGone;
   FGone := @Gone;
+  Drop := FDropInput;
+  FDropInput := False;
   lList := TStringList.Create; // arti-studio: an event may send a mail, so each has a list of its own
   try
     lList.CommaText := StringReplace(Recipients, ' ', ',', [rfReplaceAll]);
@@ -1009,16 +1012,19 @@ begin
       lTo := lTo + lList[i];
     end;
     Mail(From);
+    // arti-studio: in the event of an error the program may free this, or connect again. The new connection gets
+    // nothing of this mail.
     for i := 0 to lList.Count-1 do
-      if not Gone then // arti-studio: in the event of an error
+      if not Gone and not FDropInput then
         Rcpt(lList[i]);
-    if not Gone then
+    if not Gone and not FDropInput then
       StartData('From: ' + From + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
   finally
     lList.Free;
-    if not Gone then
-      FGone := Outer
-    else if Assigned(Outer) then
+    if not Gone then begin
+      FGone := Outer;
+      FDropInput := FDropInput or Drop;
+    end else if Assigned(Outer) then
       Outer^ := True;
   end;
 end;
