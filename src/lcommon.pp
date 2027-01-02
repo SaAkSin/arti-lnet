@@ -175,11 +175,14 @@ type
   function LSocketError: Longint;
 
   function SetBlocking(const aHandle: Integer; const aValue: Boolean): Boolean;
-{$IFNDEF DARWIN}
   function SetNoDelay(const aHandle: Integer; const aValue: Boolean): Boolean;
-{$ENDIF}
+  // arti-studio: programs that this one starts do not get the socket
+  procedure SetCloseOnExec(const aHandle: THandle);
 
   function IsBlockError(const anError: Integer): Boolean; inline;
+  function IsInterruptError(const anError: Integer): Boolean; inline;
+  // arti-studio: this visitor has gone, and the next one may be there
+  function IsAcceptRetryError(const anError: Integer): Boolean;
   function IsNonFatalError(const anError: Integer): Boolean; inline;
   function IsPipeError(const anError: Integer): Boolean; inline;
 
@@ -192,6 +195,11 @@ type
 
   procedure FillAddressInfo(var aAddrInfo: TLSocketAddress; const aFamily: sa_family_t;
                             const Address: string; const aPort: Word);
+  // arti-studio: as FillAddressInfo, but False when there is no such host
+  function FindAddressInfo(var aAddrInfo: TLSocketAddress; const aFamily: sa_family_t;
+                           const Address: string; const aPort: Word): Boolean;
+  // arti-studio: False for a text that is an address, for which nobody is asked
+  function IsHostName(const Address: string): Boolean;
 
 implementation
 
@@ -341,24 +349,19 @@ begin
   end;
 end;
 
+// arti-studio: getaddrinfo never tells the name that belongs to an address
 function GetHostName6(const Address: string): string;
 var
-  H: TAddrInfo;
-  R: PAddrInfo;
-  n: Integer;
+  Info: TLSocketAddress;
+  Name: array[0..1024] of AnsiChar;
 begin
   Result := '';
-  ZeroMemory(@H, SizeOf(H));
-  H.ai_flags := AI_NUMERICHOST;
-  H.ai_family := AF_INET6;
-  H.ai_protocol := PF_INET6;
-  H.ai_socktype := SOCK_STREAM;
-
-  n := getaddrinfo(pChar(Address), nil, @H, R);
-  if n <> 0 then
+  if IsHostName(Address) then
     Exit;
-  Result := R^.ai_canonname;
-  freeaddrinfo(R);
+  FillChar(Info, SizeOf(Info), 0);
+  if FindAddressInfo(Info, AF_INET6, Address, 0)
+  and (getnameinfo(@Info, SizeOf(Info.IPv6), @Name, SizeOf(Name), nil, 0, NI_NAMEREQD) = 0) then
+    Result := Name;
 end;
 
 function GetHostIP6(const Name: string): string;
@@ -370,13 +373,12 @@ begin
   Result := '';
   ZeroMemory(@H, SizeOf(H));
   H.ai_family := AF_INET6;
-  H.ai_protocol := PF_INET6;
   H.ai_socktype := SOCK_STREAM;
 
   n := getaddrinfo(pChar(Name), nil, @H, R);
   if n <> 0 then
     Exit;
-  Result := NetAddrToStr6(sockets.in6_addr(R^.ai_addr^));
+  Result := NetAddrToStr6(PInetSockAddr6(R^.ai_addr)^.sin6_addr);
   freeaddrinfo(R);
 end;
 
@@ -392,9 +394,27 @@ begin
   Result := True;
 end;
 
+procedure SetCloseOnExec(const aHandle: THandle);
+begin
+{$IFNDEF WINCE}
+  SetHandleInformation(aHandle, HANDLE_FLAG_INHERIT, 0);
+{$ENDIF}
+end;
+
 function IsBlockError(const anError: Integer): Boolean; inline;
 begin
   Result := anError = WSAEWOULDBLOCK;
+end;
+
+function IsInterruptError(const anError: Integer): Boolean; inline;
+begin
+  Result := anError = WSAEINTR;
+end;
+
+function IsAcceptRetryError(const anError: Integer): Boolean;
+begin
+  Result := (anError = WSAEWOULDBLOCK) or (anError = WSAEINTR)
+         or (anError = WSAECONNRESET) or (anError = WSAECONNABORTED);
 end;
 
 function IsNonFatalError(const anError: Integer): Boolean; inline;
@@ -468,12 +488,16 @@ end;
 function GetHostIP6(const Name: string): string;
 var
   HE: THostEntry6;
+  HE4: THostEntry;
 begin
   Result := '';
-{  if GetHostByName(Name, HE) then
-    Result := HostAddrToStr6(HE.Addr) // for localhost
-  else} if ResolveHostByName6(Name, HE) then
-    Result := NetAddrToStr6(HE.Addr);
+  // arti-studio: netdb reads only IPv4 addresses from the hosts file
+  if SameText(Name, 'localhost') then
+    Result := LADDR6_LO
+  else if ResolveHostByName6(Name, HE) then
+    Result := NetAddrToStr6(HE.Addr)
+  else if GetHostByName(Name, HE4) then
+    Result := '::ffff:' + HostAddrToStr(Cardinal(HE4.Addr));
 end;
 
 function SetBlocking(const aHandle: Integer; const aValue: Boolean): Boolean;
@@ -494,9 +518,34 @@ begin
   Result := True;
 end;
 
+procedure SetCloseOnExec(const aHandle: THandle);
+begin
+  // arti-studio: lspawnfcgi gives a program its socket as descriptor 0
+  if aHandle > StdErrorHandle then
+    fpfcntl(aHandle, F_SETFD, 1); // FD_CLOEXEC
+end;
+
 function IsBlockError(const anError: Integer): Boolean; inline;
 begin
   Result := (anError = ESysEWOULDBLOCK) or (anError = ESysENOBUFS);
+end;
+
+function IsInterruptError(const anError: Integer): Boolean; inline;
+begin
+  Result := anError = ESysEINTR;
+end;
+
+function IsAcceptRetryError(const anError: Integer): Boolean;
+begin
+  Result := (anError = ESysEWOULDBLOCK) or (anError = ESysEINTR) or (anError = ESysECONNABORTED);
+{$IFDEF LINUX}
+  // what has gone wrong with this connection, see accept(2)
+  if not Result then
+    case anError of
+      ESysENETDOWN, ESysEPROTO, ESysENOPROTOOPT, ESysEHOSTDOWN, ESysENONET, ESysEHOSTUNREACH,
+      ESysEOPNOTSUPP, ESysENETUNREACH: Result := True;
+    end;
+{$ENDIF}
 end;
 
 function IsNonFatalError(const anError: Integer): Boolean; inline;
@@ -522,20 +571,22 @@ end;
 
 {$ENDIF}
 
-{$IFNDEF DARWIN}
 function SetNoDelay(const aHandle: Integer; const aValue: Boolean): Boolean;
+{$IFDEF DARWIN}
+const
+  TCP_NODELAY = 1;
+{$ENDIF}
 var
   opt: cbool = false;
 begin
   if aValue then
     opt := true;
 
-  if fpsetsockopt(aHandle, IPPROTO_TCP, TCP_NODELAY, @opt, SizeOf(opt)) < 0 then
+  if fpsetsockopt(aHandle, LPROTO_TCP, TCP_NODELAY, @opt, SizeOf(opt)) < 0 then
     Exit(False);
 
   Result := True;
 end;
-{$ENDIF}
 
 function StrToHostAddr(const IP: string): Cardinal; inline;
 begin
@@ -557,36 +608,65 @@ begin
   Result := Sockets.NetAddrToStr(in_addr(Entry));
 end;
 
-function IsIP6Empty(const aIP6: TInetSockAddr6): Boolean; inline;
+function IsHostName(const Address: string): Boolean;
 var
   i: Integer;
 begin
-  Result := True;
-  for i := 0 to High(aIP6.sin6_addr.u6_addr32) do
-    if aIP6.sin6_addr.u6_addr32[i] <> 0 then
-      Exit(False);
+  Result := False;
+  for i := 1 to Length(Address) do
+    case Address[i] of
+      ':': Exit(False);
+      '0'..'9', '.': ;
+    else
+      Result := True;
+    end;
 end;
 
-procedure FillAddressInfo(var aAddrInfo: TLSocketAddress; const aFamily: sa_family_t;
-  const Address: string; const aPort: Word);
+function FindAddressInfo(var aAddrInfo: TLSocketAddress; const aFamily: sa_family_t;
+  const Address: string; const aPort: Word): Boolean;
+var
+  Addr: in_addr;
+  Addr6: in6_addr;
+  IP: string;
 begin
+  Result := True;
   aAddrInfo.IPv4.sin_family := aFamily;
   aAddrInfo.IPv4.sin_Port := htons(aPort);
 
   case aFamily of
     LAF_INET  :
       begin
-        aAddrInfo.IPv4.sin_Addr.s_addr := StrToNetAddr(Address);
-        if (Address <> LADDR_ANY) and (aAddrInfo.IPv4.sin_Addr.s_addr = 0) then
-          aAddrInfo.IPv4.sin_Addr.s_addr := StrToNetAddr(GetHostIP(Address));
+        // arti-studio: nothing and zeros mean every address, for both kinds of sockets
+        Addr.s_addr := 0;
+        if (Address <> '') and (Address <> '::') and (Address <> LADDR6_ANY)
+        and not TryStrToNetAddr(Address, Addr) then begin
+          Addr.s_addr := 0;
+          Result := {$IFDEF WINDOWS}(Pos(':', Address) = 0){$ELSE}IsHostName(Address){$ENDIF}
+                and TryStrToNetAddr(GetHostIP(Address), Addr);
+          if not Result then
+            Addr.s_addr := 0;
+        end;
+        aAddrInfo.IPv4.sin_Addr := Addr;
       end;
     LAF_INET6 :
       begin
-        aAddrInfo.IPv6.sin6_addr := StrToNetAddr6(Address);
-        if (Address <> LADDR6_ANY) and (IsIP6Empty(aAddrInfo.IPv6)) then
-          aAddrInfo.IPv6.sin6_addr := StrToNetAddr6(GetHostIP6(Address));
+        IP := Address;
+        if (IP = '') or (IP = LADDR_ANY) or (IP = LADDR_BR) then
+          IP := LADDR6_ANY
+        else if TryStrToNetAddr(IP, Addr) then
+          IP := '::ffff:' + IP
+        else if IsHostName(IP) then
+          IP := GetHostIP6(IP);
+        Result := TryStrToHostAddr6(IP, Addr6);
+        aAddrInfo.IPv6.sin6_addr := StrToNetAddr6(IP);
       end;
   end;
+end;
+
+procedure FillAddressInfo(var aAddrInfo: TLSocketAddress; const aFamily: sa_family_t;
+  const Address: string; const aPort: Word);
+begin
+  FindAddressInfo(aAddrInfo, aFamily, Address, aPort);
 end;
 
 
