@@ -30,7 +30,8 @@ interface
 uses
   Sockets, lNet, lCommon;
 
-  function SpawnFCGIProcess(App, Enviro: string; const aPort: Word): Integer;
+  function SpawnFCGIProcess(App, Enviro: string; const aPort: Word;
+    const aIntf: string = LADDR_ANY): Integer;
 
 implementation
 

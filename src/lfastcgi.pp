@@ -133,6 +133,7 @@ type
     FContentLength: integer;
     FPaddingLength: integer;
     FConnects: integer; // arti-studio: how often Connect was called
+    FInConnect: boolean;
     FNewRequest: TLFastCGIRequest; // arti-studio: nobody has its events yet
     FParsing: boolean;
     FValuesKnown: boolean;
@@ -146,6 +147,7 @@ type
     procedure HandleSend(ASocket: TLSocket);
     function  Busy(AExcept: TLFastCGIRequest): boolean;
     procedure CloseConnection;
+    procedure ConnectFailed;
     procedure DoParseBuffer;
     procedure DropBuffers;
     procedure FailRequests(AResend: boolean);
@@ -187,7 +189,6 @@ type
 
     procedure AddToFreeClients(AClient: TLFastCGIClient);
     function  CreateClient: TLFastCGIClient;
-    procedure ConnectClients(Sender: TObject);
     function  StartServer: boolean;
   public
     constructor Create;
@@ -209,7 +210,7 @@ type
 implementation
 
 uses
-  lSpawnFCGI;
+  {$ifdef UNIX} BaseUnix, {$endif} lCommon, lSpawnFCGI;
 
 const
   DataBufferSize = 64*1024-1;
@@ -709,7 +710,6 @@ end;
 
 procedure TLFastCGIClient.ConnectEvent(ASocket: TLHandle);
 begin
-  // arti-studio: Connect has changed fsStartingServer already
   if FPool.FSpawnState = ssSpawning then
     FPool.FSpawnState := ssSpawned;
   FState := fsHeader;
@@ -790,12 +790,20 @@ end;
 
 procedure TLFastCGIClient.ErrorEvent(ASocket: TLHandle; const msg: string);
 begin
-  if (FState = fsConnecting) and (FPool.FSpawnState <> ssSpawned) and FPool.StartServer then
-    FState := fsStartingServer
-  else
-  // arti-studio: only the first request was ended, and before the next one could begin. Without
-  // a program to start, it waited for ever.
-  if FState in [fsConnecting, fsConnectingAgain] then
+  // arti-studio: an error in Connect is handled there, when there is no socket left of it
+  if not FInConnect and (FState in [fsConnecting, fsConnectingAgain]) then
+    ConnectFailed;
+end;
+
+procedure TLFastCGIClient.ConnectFailed;
+begin
+  if (FState = fsConnecting) and FPool.StartServer then
+  begin
+    FState := fsStartingServer;
+    // arti-studio: waited for a timer that the program had to call, but did not know of
+    Connect;
+  end else
+    // arti-studio: only the first request was ended, and before the next one could begin
     FailRequests(false);
 end;
 
@@ -889,6 +897,19 @@ procedure TLFastCGIClient.HandleSend(ASocket: TLSocket);
 var
   lRequest: TLFastCGIRequest;
 begin
+  // arti-studio: PHP may have closed the connection, see CanResend, and some eventers tell of that
+  // later. Input that was sent cannot be sent again.
+  if (FSendRequest <> nil) and (FSendRequest.FBufferStart > 0) then
+  begin
+    HandleReceive(nil);
+    if not Connected then
+    begin
+      if FState in [fsHeader, fsData, fsFlush] then
+        FailRequests(true);
+      exit;
+    end;
+  end;
+
   while FSendRequest <> nil do
   begin
     lRequest := FSendRequest;
@@ -1060,14 +1081,20 @@ begin
 end;
 
 function TLFastCGIClient.Connect: Boolean;
+var
+  I: integer;
 begin
-  // arti-studio: first, as an error may come before the other Connect is back
   if FState <> fsStartingServer then
     FState := fsConnecting
   else
     FState := fsConnectingAgain;
   Inc(FConnects);
+  // arti-studio: was 0 after the other side had closed, and went on after this one had. Some
+  // requests may have waited for this connection.
   FRequestsSent := 0;
+  for I := 0 to FNextRequestID-1 do
+    if FRequests[I].Active and (FRequests[I] <> FNewRequest) then
+      Inc(FRequestsSent);
   // arti-studio: the rest of the last connection was taken for the beginning of this one
   FBufferPos := FBuffer;
   FBufferEnd := FBuffer;
@@ -1076,9 +1103,11 @@ begin
   FRequest := FRequests[0];
   if not FValuesKnown and FRequest.Active and (FRequest.FBuffer.Pos = FRequest.FBuffer.Memory) then
     FRequest.SendGetValues;
+  FInConnect := true;
   Result := inherited Connect(FPool.Host, FPool.Port);
-  if not Result and (FState in [fsConnecting, fsConnectingAgain]) then
-    ErrorEvent(nil, '');
+  FInConnect := false;
+  if not Result then
+    ConnectFailed;
 end;
 
 function TLFastCGIClient.BeginRequest(AType: integer): TLFastCGIRequest;
@@ -1211,31 +1240,25 @@ begin
   FFreeClient.FNextFree := AClient;
 end;
 
-procedure TLFastCGIPool.ConnectClients(Sender: TObject);
-var
-  I: integer;
-begin
-  // arti-studio: instead of OneShot, which also ends what was asked for in here
-  FTimer.Enabled := false;
-  for I := 0 to FClientsAvail-1 do
-    if FClients[I].FState = fsStartingServer then
-      FClients[I].Connect;
-end;
-
-// arti-studio: false when there is nothing to wait for
+// arti-studio: nobody listens at the port. True when somebody does now, also when the program had
+// ended since it was started the last time.
 function TLFastCGIPool.StartServer: boolean;
+var
+  lIntf: string;
+  lResult: integer;
 begin
-  Result := false;
-  if FSpawnState = ssNone then
-  begin
-    if (FAppName = '') or (SpawnFCGIProcess(FAppName, FAppEnv, FPort) <> 0) then exit;
+  if FAppName = '' then exit(false);
+  // arti-studio: whoever reaches the port of PHP can have it run anything
+  lIntf := LADDR_ANY;
+  if (FHost = '') or SameText(FHost, 'localhost') then
+    lIntf := LADDR_LO
+  else if Copy(FHost, 1, 4) = '127.' then
+    lIntf := FHost;
+  lResult := SpawnFCGIProcess(FAppName, FAppEnv, FPort, lIntf);
+  if lResult = 0 then
     FSpawnState := ssSpawning;
-    if FTimer = nil then
-      FTimer := TLTimer.Create;
-    FTimer.OnTimer := @ConnectClients;
-  end;
-  FTimer.Interval := 2000;
-  Result := true;
+  Result := (lResult = 0)
+    {$ifdef UNIX} or (lResult = ESysEADDRINUSE) {$endif}; { another client was faster }
 end;
 
 end.

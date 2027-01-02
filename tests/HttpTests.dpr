@@ -9,7 +9,7 @@ program HttpTests;
 uses
   {$ifdef UNIX} BaseUnix, {$endif}
   SysUtils, Classes, Math, Types, Sockets, Testing, lEvents, lNet, lNetSSL, lHTTP, lHTTPUtil, lWebServer, lProcess,
-  lFastCGI, FastCGI_Base, lStrBuffer;
+  lFastCGI, FastCGI_Base, lStrBuffer, lSpawnFCGI;
 
 const
   CRLF = #13#10;
@@ -2368,6 +2368,130 @@ begin
   end;
 end;
 
+{$ifdef UNIX}
+{ What this program does when the server starts it for FastCGI: it answers what it knows, and ends
+  when the address ends with ?end. It does not stay for long. }
+procedure RunApp;
+var
+  Address: TInetSockAddr;
+  Size: TSockLen;
+  Conn: cint;
+  Head: array[0..7] of Byte;
+  Text, Params: string;
+
+  function ReadAll(Data: PByte; Count: Integer): Boolean;
+  var
+    Done: Integer;
+  begin
+    while Count > 0 do
+    begin
+      Done := fpRecv(Conn, Data, Count, 0);
+      if Done <= 0 then Exit(False);
+      Inc(Data, Done);
+      Dec(Count, Done);
+    end;
+    Result := True;
+  end;
+
+  procedure Say(Kind: Integer; const Text: string);
+  var
+    All: string;
+  begin
+    All := #1 + Chr(Kind) + Chr(Head[2]) + Chr(Head[3]) + Chr(Length(Text) shr 8) + Chr(Length(Text) and 255) +
+      #0#0 + Text;
+    fpSend(Conn, PChar(All), Length(All), 0);
+  end;
+
+begin
+  fpAlarm(20);
+  Size := SizeOf(Address);
+  fpGetSockName(0, @Address, @Size);
+  repeat
+    Conn := fpAccept(0, nil, nil);
+    Params := '';
+    while ReadAll(@Head, 8) do
+    begin
+      SetLength(Text, Head[4] shl 8 + Head[5] + Head[6]);
+      if (Text <> '') and not ReadAll(@Text[1], Length(Text)) then Break;
+      if Head[1] = FCGI_PARAMS then
+        Params := Params + Text;
+      if (Head[1] <> FCGI_STDIN) or (Text <> '') then Continue;
+      Say(FCGI_STDOUT, FcgiText + Format('name=%s mine=%s other=%s at=%s id=%d', [ParamStr(0),
+        GetEnvironmentVariable('ARTI_HTTP_APP'), GetEnvironmentVariable('OTHER'),
+        NetAddrToStr(Address.sin_addr), fpGetPid]));
+      Say(FCGI_STDOUT, '');
+      Say(FCGI_END_REQUEST, #0#0#0#0#0#0#0#0);
+      if Pos('QUERY_STRINGend', Params) > 0 then Exit;
+    end;
+    CloseSocket(Conn);
+  until False;
+end;
+
+{ The server starts the program when nobody is there. }
+procedure TestSpawn;
+const
+  Close = 'Connection: close' + CRLF;
+var
+  Server: TAppServer;
+  Peer: TEnd;
+  Port: Word;
+  Me: TPid;
+  Code: cint;
+  I: Integer;
+  Text, Name, Last: string;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  Fresh;
+  Server := TAppServer.Create;
+  Peer := TEnd.Listen;
+  try
+    { The ones of the other tests }
+    while fpWaitPid(-1, @Code, WNOHANG) > 0 do;
+    { What cannot work }
+    Port := Peer.Port;
+    Me := fpGetPid;
+    Name := Dir + 'nothing';
+    for I := 1 to 2 do
+    begin
+      Code := SpawnFCGIProcess(Name, '', Port);
+      if fpGetPid <> Me then
+      begin
+        WriteLn('FAILED ', CurrentTest, ': there is a second copy of this program');
+        Flush(Output);
+        fpKill(fpGetPid, SIGKILL);
+      end;
+      Check(Code <> 0, 'this cannot be started');
+      { The first time the port is taken, and the second time there is no such file. }
+      FreeAndNil(Peer);
+    end;
+    CheckEquals(-1, fpWaitPid(-1, @Code, WNOHANG), 'nobody is left behind');
+    Server.Fcgi.Port := Port;
+    Server.Fcgi.AppName := Name;
+    CheckHas(' 500 ', Server.Ask(Request('GET /a.php', Close)), 'there is no such program');
+    { This program. It is started again after it has ended. }
+    Name := ExpandFileName(ParamStr(0));
+    Server.Fcgi.AppName := Name;
+    Server.Fcgi.AppEnv := 'ARTI_HTTP_APP=yes:OTHER=1';
+    Name := 'name=' + Name + ' mine=yes other=1 at=127.0.0.1 id=';
+    Last := '';
+    for I := 1 to 2 do
+    begin
+      Text := Unchunk(Server.Ask(Request('GET /a.php', Close)));
+      CheckEquals(Name, Copy(Text, 1, Length(Name)), 'the program answers');
+      Check(Text <> Last, 'it is another one');
+      Last := Text;
+      CheckEquals(Last, Unchunk(Server.Ask(Request('GET /a.php', Close))), 'it is still there');
+      CheckEquals(Last, Unchunk(Server.Ask(Request('GET /a.php?end', Close))), 'its last answer');
+    end;
+    CheckEquals(-1, fpWaitPid(-1, @Code, WNOHANG), 'nobody is left behind');
+  finally
+    Peer.Free;
+    Server.Free;
+    Done;
+  end;
+end;
+{$endif}
+
 { The second parameter is the name of the only test to run. }
 procedure Run(const Name: string; Test: TProcedure);
 begin
@@ -2376,6 +2500,13 @@ begin
 end;
 
 begin
+  {$ifdef UNIX}
+  if GetEnvironmentVariable('ARTI_HTTP_APP') <> '' then
+  begin
+    RunApp;
+    Exit;
+  end;
+  {$endif}
   Dir := IncludeTrailingPathDelimiter(GetTempDir) + 'arti-http-' + IntToStr(GetProcessID) + PathDelim;
   ForceDirectories(Dir + 'root');
   ForceDirectories(Dir + 'cgi');
@@ -2401,6 +2532,9 @@ begin
   Run('FastCGI with one connection', TestFastCGIKept);
   Run('FastCGI like PHP', TestFastCGIPhp);
   Run('FastCGI without a program', TestFastCGINone);
+  {$ifdef UNIX}
+  Run('FastCGI with a program that the server starts', TestSpawn);
+  {$endif}
   DeleteFile(Dir + 'root' + PathDelim + 'a.php');
   DeleteFile(Dir + 'root' + PathDelim + 'small.txt');
   RemoveDir(Dir + 'root');
