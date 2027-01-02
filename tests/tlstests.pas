@@ -22,7 +22,7 @@ begin
   Its := TLSSLSession.Create(nil);
   Its.KeyFile := KeyFile;
   Mine := TLSSLSession.Create(nil);
-  Server := TPeer.Create(Its);
+  Server := TPeer.Create(Its, TLaterSocket);
   Client := TCaller.Create(Mine);
   Client.Tcp.Eventer := Server.Tcp.Eventer; // which stays when the client is freed in an event
   Client.Call(Server.Port);
@@ -434,12 +434,13 @@ var
     Count := Bytes - Left;
     if Ends then
     begin
+      TlsEnds := 0;
       Client.Tcp.Iterator.Disconnect(False);
       Settle(5);
       Server.Socket.IgnoreRead := False;
       while Going(Server.Closed = 1) do;
       CheckEquals(Bytes, Length(Server.Got), 'everything');
-      CheckEquals(0, Server.Errors, 'and a clean end: ' + Server.LastError);
+      CheckEquals(1, TlsEnds, 'and the end of TLS');
     end;
     ClosePair(Server, Client, Its, Mine);
   end;

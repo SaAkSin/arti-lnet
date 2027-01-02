@@ -6,11 +6,14 @@ unit SmtpTests;
 interface
 
 uses
-  SysUtils, Classes, Math, Base64, Sockets, Testing, MailTools, lEvents, lNet, lNetSSL, lSMTP, lMimeWrapper, lMimeStreams;
+  SysUtils, Classes, Math, Base64, Sockets, OpenSSL, Testing, MailTools, lEvents, lNet, lNetSSL, lSMTP, lMimeWrapper,
+  lMimeStreams;
 
 type
   { It can switch a connection to TLS after STARTTLS, which no server of lNet can do }
   TLaterSocket = class(TLSSLSocket)
+  protected
+    function DoGet(out aData; const aSize: Integer): Integer; override;
   public
     procedure GoPlain;
     procedure GoSecure;
@@ -77,6 +80,9 @@ type
     function Idle: Boolean;
   end;
 
+var
+  TlsEnds: Integer; // how often a TLaterSocket has read that TLS ends, and not only the connection
+
 function NewMailer(Server: TSmtpServer; Session: TLSession = nil): TMailer;
 procedure TestSmtp;
 
@@ -97,6 +103,13 @@ procedure TLaterSocket.GoSecure;
 begin
   FSocketState := FSocketState + [ssSSLActive];
   FSession.AcceptEvent(Self);
+end;
+
+function TLaterSocket.DoGet(out aData; const aSize: Integer): Integer;
+begin
+  Result := inherited DoGet(aData, aSize);
+  if (Result = 0) and Assigned(FSSL) and (SslGetError(FSSL, 0) = SSL_ERROR_ZERO_RETURN) then
+    Inc(TlsEnds);
 end;
 
 { Closes without a word, to TLS or to the connection }
