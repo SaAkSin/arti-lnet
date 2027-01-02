@@ -27,7 +27,7 @@ type
     { In this event }
     What: TWhat;
     Victim: TLConnection;
-    FreeSocket, Fail, Close, Again: Boolean;
+    FreeSocket, Fail, Close, Soft, Again: Boolean;
     Port: Word;
     Host: string;
     procedure Act(Event: TWhat; Socket: TLSocket);
@@ -62,6 +62,14 @@ type
   { Its network does not know the way }
   TLostSocket = class(TLSocket)
   protected
+    function DoSend(const Data; const Size: Integer): Integer; override;
+  end;
+
+  { Has a connection, but still talks with the other end about the keys, as with TLS. This lasts
+    until UserData is set. }
+  TShySocket = class(TLSocket)
+  protected
+    function GetConnectionStatus: TLSocketConnectionStatus; override;
     function DoSend(const Data; const Size: Integer): Integer; override;
   end;
 
@@ -201,6 +209,25 @@ begin
   Result := -1;
 end;
 
+function TShySocket.GetConnectionStatus: TLSocketConnectionStatus;
+begin
+  Result := inherited GetConnectionStatus;
+  if (Result = scConnected) and (UserData = nil) then
+    Result := scConnecting;
+end;
+
+function TShySocket.DoSend(const Data; const Size: Integer): Integer;
+begin
+  if UserData <> nil then
+    Exit(inherited DoSend(Data, Size));
+  {$ifdef UNIX}
+  fpSetErrno(ESysEAGAIN);
+  {$else}
+  WSASetLastError(WSAEWOULDBLOCK);
+  {$endif}
+  Result := -1;
+end;
+
 {$ifdef WINDOWS}
 function TResetSocket.DoGet(out Data; const Size: Integer): Integer;
 begin
@@ -278,6 +305,8 @@ begin
   Inc(Received);
   if Socket.GetMessage(Part) > 0 then
     Text := Text + Part;
+  if Soft then
+    Socket.Disconnect(False);
   Act(evReceive, Socket);
 end;
 
@@ -632,6 +661,30 @@ begin
   CheckEquals(1, Others.Errors, 'still one error');
 end;
 
+{ TLS has to agree on the keys first. A program that sends meanwhile has to try again later. }
+procedure TestHandshake;
+begin
+  Client := TLTcp.Create(nil);
+  Others.Use(Client);
+  Client.OnCanSend := nil;
+  Client.SocketClass := TShySocket;
+  Client.Connect('127.0.0.1', NewServer);
+  WaitFor(Others.Connected, 1);
+  CheckEquals(0, Client.SendMessage('early'), 'there are no keys yet');
+  CheckEquals(0, Others.Errors, 'which is no error: ' + Others.Error);
+  CheckEquals(0, Client.SendMessage('early'), 'the same');
+  CheckEquals(1, Others.Errors, 'now it tells');
+  CheckHas('try again later', Others.Error, 'what it tells');
+  Settle;
+  CheckEquals(0, Others.Gone, 'the connection goes on');
+  CheckEquals(1, Client.Count, 'its socket');
+  if Client.Count = 0 then Exit;
+  Client.Iterator.UserData := Client;
+  CheckEquals(4, Client.SendMessage('late'), 'with the keys');
+  WaitFor(Events.Received, 1);
+  CheckEquals('late', Events.Text, 'the text');
+end;
+
 { ---- Exceptions and signals ---- }
 
 { The others that have connected at the same time still hear of it. }
@@ -670,6 +723,41 @@ begin
     Clients[I].Free;
   WaitFor(Events.Gone, 5);
   CheckEquals(5, Events.Gone, 'all have gone');
+end;
+
+{ The end of an attempt that was refused. It must not be tried again and again. }
+procedure TestRefused;
+begin
+  Others.What := evError;
+  Others.Fail := True;
+  NewClient(ClosedPort);
+  WaitFor(Others.Errors, 1, 10000);
+  Settle;
+  CheckEquals(1, Others.Errors, 'one error');
+  CheckEquals(1, Events.Raised, 'and the exception');
+  Check(not Client.Connecting, 'it does not connect anymore');
+  CheckEquals(0, Client.Count, 'no socket');
+end;
+
+{ Disconnect(False) in OnReceive, and then an exception in OnDisconnect }
+procedure TestSoftException;
+var
+  Raw: THandle;
+begin
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  Events.Soft := True;
+  Events.What := evDisconnect;
+  Events.Fail := True;
+  fpSend(Raw, PChar('abc'), 3, 0);
+  WaitFor(Events.Gone, 1);
+  CheckEquals(1, Events.Gone, 'OnDisconnect');
+  FreeSocket(Raw);
+  Settle;
+  CheckEquals(1, Events.Raised, 'one exception');
+  CheckEquals(1, Events.Gone, 'OnDisconnect comes only once');
+  CheckEquals(1, Server.Count, 'the socket is freed');
+  CheckEquals(1, Eventer.Count, 'also in the eventer');
 end;
 
 {$ifdef UNIX}
@@ -921,6 +1009,50 @@ begin
   CheckEquals(1, Events.Gone, 'nobody hears of it anymore');
 end;
 
+{ Ends all connections outside of an event, while one visitor has gone without a word. A handler of
+  OnError may free the connection. }
+procedure TestSoftLost;
+var
+  Raw, Raw2: THandle;
+  Port: Word;
+  Linger: array[0..1] of {$ifdef UNIX}LongInt{$else}Word{$endif};
+begin
+  Port := NewServer;
+  Raw := RawClient(Port);
+  Raw2 := RawClient(Port);
+  WaitFor(Events.Accepted, 2);
+  Events.What := evError;
+  Events.Victim := Server;
+  Linger[0] := 1;
+  Linger[1] := 0;
+  fpSetSockOpt(Raw, SOL_SOCKET, SO_LINGER, @Linger, SizeOf(Linger));
+  FreeSocket(Raw);
+  Sleep(10);
+  Server.Disconnect(False);
+  CheckEquals(0, Events.Errors, 'it is no error that somebody has gone: ' + Events.Error);
+  Settle;
+  FreeSocket(Raw2);
+  { With sockets that really are broken. The error comes when all are closed. }
+  Events.Victim := nil;
+  FreeAndNil(Server);
+  Events.Errors := 0;
+  Events.Accepted := 0;
+  Port := NewServer;
+  Raw := RawClient(Port);
+  Raw2 := RawClient(Port);
+  WaitFor(Events.Accepted, 2);
+  FreeSocket(Server.Socks[1].Handle);
+  FreeSocket(Server.Socks[2].Handle);
+  Events.Victim := Server;
+  Server.Disconnect;
+  CheckEquals(1, Events.Errors, 'one error');
+  Check(Server = nil, 'freed in OnError');
+  Settle(20);
+  CheckEquals(1, Events.Errors, 'still one error');
+  FreeSocket(Raw);
+  FreeSocket(Raw2);
+end;
+
 procedure TestEmpty;
 var
   Tcp: TLTcp;
@@ -1092,6 +1224,72 @@ begin
   Settle;
   Check(Client.Connected, 'and it stays so');
   CheckEquals(1, Client.Count, 'still one socket');
+end;
+
+type
+  { Does something about the error first, and looks at the text afterwards }
+  TNextPort = class
+  public
+    Connection: TLConnection;
+    Errors: Integer;
+    Ends: Boolean;
+    procedure Error(const Text: string; Socket: TLSocket);
+  end;
+
+procedure TNextPort.Error(const Text: string; Socket: TLSocket);
+var
+  Rest: string;
+begin
+  Inc(Errors);
+  if Errors > 1 then Exit;
+  if Ends then
+    FreeAndNil(Connection)
+  else
+    Check(Connection.Listen(0, '127.0.0.1'), 'another port');
+  { Somebody else gets what was freed. }
+  Rest := StringOfChar('#', 50);
+  Check((Length(Text) > 10) and (Length(Text) < 1000), 'the length of the text');
+  if Length(Text) < 1000 then
+    CheckHas('bind', Text, 'the text is still there');
+  Rest := '';
+end;
+
+{ The port is taken. }
+procedure TestErrorText;
+var
+  Next: TNextPort;
+  Port, UdpPort: Word;
+  I: Integer;
+begin
+  Port := NewServer;
+  Talker := TLUdp.Create(nil);
+  Events.Use(Talker);
+  Talker.Listen(0, '127.0.0.1');
+  UdpPort := PortOf(Talker.Iterator.Handle);
+  for I := 0 to 3 do
+  begin
+    Next := TNextPort.Create;
+    try
+      Next.Ends := I >= 2;
+      if Odd(I) then
+        Next.Connection := TLUdp.Create(nil)
+      else
+        Next.Connection := TLTcp.Create(nil);
+      Next.Connection.Eventer := Eventer;
+      Next.Connection.OnError := Next.Error;
+      if Odd(I) then
+        Check(not Next.Connection.Listen(UdpPort, '127.0.0.1'), 'UDP: the port is taken')
+      else
+        Check(not Next.Connection.Listen(Port, '127.0.0.1'), 'the port is taken');
+      CheckEquals(1, Next.Errors, 'one error');
+      Check((Next.Connection = nil) = Next.Ends, 'the connection');
+      if Next.Connection <> nil then
+        Check(Next.Connection.Iterator <> nil, 'it listens');
+    finally
+      Next.Connection.Free;
+      Next.Free;
+    end;
+  end;
 end;
 
 { ---- UDP ---- }
@@ -1330,7 +1528,39 @@ begin
   {$ifdef UNIX}
   DNSServers := nil;
   {$endif}
+  Check(IsHostName('localhost'), 'a name');
+  Check(IsHostName('12345'), 'a name of digits');
+  Check(not IsHostName('1.2.3.4'), 'an address');
+  Check(not IsHostName(LADDR6_LO), 'another one');
+  Check(not IsHostName(''), 'no name');
 end;
+
+{$ifdef UNIX}
+{ The names of containers may be numbers. The hosts file knows them. }
+procedure TestDigits;
+var
+  Folder, Before: string;
+  Info: TLSocketAddress;
+begin
+  Folder := ExtractFilePath(ParamStr(0)) + 'etc/';
+  SaveText(Folder + 'hosts', '127.0.0.1 localhost'#10'127.0.0.7 12345 1.2.3'#10);
+  Before := EtcPath;
+  EtcPath := Folder;
+  CheckHostsFileAge := True;
+  try
+    FillChar(Info, SizeOf(Info), 0);
+    Check(FindAddressInfo(Info, LAF_INET, '12345', 80), 'is found');
+    CheckEquals('127.0.0.7', Sockets.NetAddrToStr(Info.IPv4.sin_addr), 'where it is');
+    Check(FindAddressInfo(Info, LAF_INET, '1.2.3', 80), 'with dots');
+    Check(not FindAddressInfo(Info, LAF_INET, '54321', 80), 'nobody knows this one');
+    Check(FindAddressInfo(Info, LAF_INET6, '12345', 80), 'IPv6');
+    Same('::ffff:127.0.0.7', NetAddrToStr6(Info.IPv6.sin6_addr), 'IPv6: where it is');
+  finally
+    CheckHostsFileAge := False;
+    EtcPath := Before;
+  end;
+end;
+{$endif}
 
 function HasIPv6: Boolean;
 var
@@ -1594,6 +1824,39 @@ begin
   {$endif}
 end;
 
+{ Another eventer while a name is looked up }
+procedure TestNewEventer;
+var
+  Port: Word;
+  Temp: TLEventer;
+begin
+  Port := NewServer;
+  Client := TLTcp.Create(nil);
+  Others.Use(Client);
+  {$ifdef WITH_VCL}
+  if Kind <> TLVclEventer then
+  {$endif}
+  begin
+    { Nobody else has the first one, so it goes away, and the socket with it. }
+    Temp := Kind.Create;
+    Client.Eventer := Temp;
+    Temp.DeleteRef;
+    Client.Connect('localhost', Port);
+    Client.Eventer := Eventer;
+    CheckEquals(0, Client.Count, 'the socket has gone');
+    Check(not Client.Connecting, 'it does not connect');
+    Settle;
+    CheckEquals(0, Others.Connected + Others.Errors + Others.Gone, 'no events');
+  end;
+  { The socket stays with the eventer that it had. }
+  Client.Connect('localhost', Port);
+  Client.Eventer := nil;
+  WaitFor(Others.Connected, 1);
+  CheckEquals(1, Others.Connected, 'connected');
+  Check(Client.Connected, 'the same');
+  Client.Eventer := Eventer;
+end;
+
 procedure TestManyNames;
 var
   Clients: array[0..29] of TLTcp;
@@ -1673,6 +1936,125 @@ begin
   end;
 end;
 
+type
+  { Closes two sockets in one event. A new one may get the number of an old one. }
+  TReplacer = class
+  public
+    First, Second, New: TLHandle;
+    Ends: array[0..5] of THandle;
+    Reads, Writes: Integer;
+    procedure Close(Handle: TLHandle);
+    procedure Read(Handle: TLHandle);
+    procedure Write(Handle: TLHandle);
+  end;
+
+procedure TReplacer.Close(Handle: TLHandle);
+
+  procedure Drop(var Old: TLHandle);
+  begin
+    Old.Dispose := True;
+    Eventer.UnregisterHandle(Old);
+    FreeSocket(Old.Handle);
+    Old.Handle := THandle(INVALID_SOCKET);
+    Old := nil;
+  end;
+
+begin
+  if First = nil then Exit;
+  Drop(First);
+  Drop(Second);
+  MakeSocketPair(Ends[4], Ends[5]);
+  New := TLHandle.Create;
+  New.Handle := Ends[4];
+  New.OnRead := Read;
+  New.OnWrite := Write;
+  New.IgnoreWrite := True;
+  Eventer.AddHandle(New);
+end;
+
+procedure TReplacer.Read(Handle: TLHandle);
+begin
+  Inc(Reads);
+end;
+
+procedure TReplacer.Write(Handle: TLHandle);
+begin
+  Inc(Writes);
+end;
+
+procedure TestSameNumber;
+var
+  Replacer: TReplacer;
+  Sign: Byte;
+  Start: QWord;
+
+  function NewHandle(Socket: THandle): TLHandle;
+  begin
+    Result := TLHandle.Create;
+    Result.Handle := Socket;
+    Result.IgnoreWrite := True;
+    Result.OnRead := Replacer.Close;
+    Eventer.AddHandle(Result);
+  end;
+
+begin
+  Replacer := TReplacer.Create;
+  MakeSocketPair(Replacer.Ends[0], Replacer.Ends[1]);
+  MakeSocketPair(Replacer.Ends[2], Replacer.Ends[3]);
+  Sign := 1;
+  fpSend(Replacer.Ends[1], @Sign, 1, 0);
+  fpSend(Replacer.Ends[3], @Sign, 1, 0);
+  Sleep(10);
+  Replacer.First := NewHandle(Replacer.Ends[0]);
+  Replacer.Second := NewHandle(Replacer.Ends[2]);
+  Start := GetTickCount64;
+  while (Replacer.New = nil) and (GetTickCount64 - Start < 5000) do
+    Step;
+  Settle(20);
+  CheckEquals(0, Replacer.Reads, 'there is nothing to read from the new one');
+  fpSend(Replacer.Ends[5], @Sign, 1, 0);
+  WaitFor(Replacer.Reads, 1);
+  Check(Replacer.Reads > 0, 'now there is');
+  CheckEquals(1, Eventer.Count, 'the others have gone');
+  Replacer.New.Free;
+  FreeSocket(Replacer.Ends[1]);
+  FreeSocket(Replacer.Ends[3]);
+  FreeSocket(Replacer.Ends[4]);
+  FreeSocket(Replacer.Ends[5]);
+  Replacer.Free;
+end;
+
+{ Nobody searches all handles for the one that has ended. }
+procedure TestManyHandles;
+var
+  Crowd: TLEventer;
+  Handle: TLHandle;
+  I, Round: Integer;
+  Start, Time, Best: QWord;
+begin
+  Crowd := TLEventer.Create;
+  for I := 1 to 100000 do
+    Crowd.AddHandle(TLHandle.Create);
+  Best := High(QWord);
+  for Round := 1 to 3 do
+  begin
+    Start := GetTickCount64;
+    for I := 1 to 1000 do
+    begin
+      Handle := TLHandle.Create;
+      Crowd.AddHandle(Handle);
+      Handle.Dispose := True;
+      Crowd.CheckHandles;
+    end;
+    Time := GetTickCount64 - Start;
+    if Time < Best then
+      Best := Time;
+  end;
+  CheckEquals(100000, Crowd.Count, 'those that have ended are freed');
+  Check(Best < 50, 'it takes no time: ' + IntToStr(Best) + ' ms');
+  Crowd.DeleteRef;
+end;
+
 { A handle that leaves the eventer in an event belongs to the one who unplugs it. }
 type
   TUnplugger = class
@@ -1728,6 +2110,123 @@ begin
   FreeSocket(Ends[0]);
   FreeSocket(Ends[1]);
 end;
+
+{$if defined(WITH_VCL) and not defined(WINDOWS)}
+type
+  TNestedKind = (nkAddress, nkName, nkUnknown, nkStop, nkFree, nkClose);
+
+  { Shows a message in its event, and the event loop goes on meanwhile. }
+  TMessageBox = class
+  public
+    Nested: TNestedKind;
+    Shown: Integer;
+    Port: Word;
+    procedure Receive(Socket: TLSocket);
+  end;
+
+{ Those that would wake up the program now }
+function ReadyWatches: Integer;
+var
+  I: Integer;
+  Watch: THeadlessWatch;
+  Item: TPollFd;
+begin
+  Result := 0;
+  for I := 0 to Headless.Watches.Count - 1 do
+  begin
+    Watch := THeadlessWatch(Headless.Watches[I]);
+    Item.fd := Watch.Handle;
+    Item.events := 0;
+    Item.revents := 0;
+    if Watch.Reading then
+      Item.events := POLL_READ;
+    if Watch.Writing then
+      Item.events := Item.events or POLL_WRITE;
+    if (Item.events <> 0) and (fpPoll(@Item, 1, 0) > 0) then
+      Inc(Result);
+  end;
+end;
+
+procedure TMessageBox.Receive(Socket: TLSocket);
+var
+  Text: string;
+  I: Integer;
+begin
+  if Shown > 0 then Exit; { the one that is freed }
+  Socket.GetMessage(Text);
+  Inc(Shown);
+  case Nested of
+    nkAddress: Client.Connect('127.0.0.1', Port);
+    nkName: Client.Connect('localhost', Port);
+    nkUnknown: Client.Connect(Nobody, Port);
+    nkStop:
+      begin
+        Client.Connect('localhost', Port);
+        Client.Disconnect;
+      end;
+    nkFree, nkClose:
+      for I := 1 to 2 do
+        if Server.Socks[I] <> Socket then
+        begin
+          if Nested = nkFree then
+            Server.Socks[I].Free
+          else
+            Server.Socks[I].Disconnect(True);
+          Break;
+        end;
+  end;
+  case Nested of
+    nkAddress, nkName: WaitFor(Others.Connected, 1);
+    nkUnknown: WaitFor(Others.Errors, 1);
+  end;
+  Settle(20);
+  for I := 1 to 10 do
+  begin
+    Step;
+    CheckEquals(0, ReadyWatches, 'case ' + IntToStr(Ord(Nested)) + ': the program sleeps');
+  end;
+end;
+
+{ While a handler shows a message, others may go away. The system must not go on to tell of them,
+  as the program would do nothing else then. }
+procedure TestMessageBox;
+var
+  Box: TMessageBox;
+  Raw, Raw2: THandle;
+  Nested: TNestedKind;
+begin
+  if Kind <> TLVclEventer then Exit;
+  Box := TMessageBox.Create;
+  try
+    for Nested := Low(TNestedKind) to High(TNestedKind) do
+    begin
+      Box.Nested := Nested;
+      Box.Shown := 0;
+      Box.Port := NewServer;
+      Server.OnReceive := Box.Receive;
+      Client := TLTcp.Create(nil);
+      Others.Use(Client);
+      Events.Accepted := 0;
+      Raw := RawClient(Box.Port);
+      Raw2 := RawClient(Box.Port);
+      WaitFor(Events.Accepted, 2);
+      fpSend(Raw, PChar('abc'), 3, 0);
+      if Nested in [nkFree, nkClose] then
+        fpSend(Raw2, PChar('abc'), 3, 0);
+      WaitFor(Box.Shown, 1);
+      CheckEquals(1, Box.Shown, 'the message');
+      FreeAndNil(Client);
+      FreeAndNil(Server);
+      FreeSocket(Raw);
+      FreeSocket(Raw2);
+      Others.Connected := 0;
+      Others.Errors := 0;
+    end;
+  finally
+    Box.Free;
+  end;
+end;
+{$endif}
 
 var
   Freed: Boolean;
@@ -2056,7 +2555,10 @@ begin
   RunAll('part', TestPart);
   RunAll('record', TestRecord);
   RunAll('too early', TestTooEarly);
+  RunAll('handshake', TestHandshake);
   RunAll('exception', TestException);
+  RunAll('refused', TestRefused);
+  RunAll('soft exception', TestSoftException);
   {$ifdef UNIX}
   RunAll('signal', TestSignal);
   RunAll('no descriptors', TestNoDescriptors);
@@ -2067,10 +2569,12 @@ begin
   RunAll('lost and closed', TestLostAndClosed);
   RunAll('lost and freed', TestLostAndFreed);
   RunAll('soft', TestSoft);
+  RunAll('soft lost', TestSoftLost);
   RunAll('free in events', TestFree);
   RunAll('free when lost', TestFreeLost);
   RunAll('free the socket', TestFreeSocket);
   RunAll('reconnect', TestReconnect);
+  RunAll('text of an error', TestErrorText);
   RunAll('udp empty', TestUdpEmpty);
   RunAll('udp long', TestUdpLong);
   RunAll('udp nobody', TestUdpNobody);
@@ -2080,14 +2584,23 @@ begin
   {$endif}
   RunAll('udp again', TestUdpAgain);
   RunOne('addresses', TestAddresses);
+  {$ifdef UNIX}
+  RunOne('digits', TestDigits);
+  {$endif}
   RunAll('ipv6', TestIPv6);
   RunAll('ends', TestEnds);
   RunAll('unknown', TestUnknown);
   RunAll('unknown again', TestUnknownAgain);
   RunAll('name', TestName);
   RunAll('stop', TestStop);
+  RunAll('new eventer', TestNewEventer);
   RunAll('many names', TestManyNames);
   RunAll('unplug', TestUnplug);
+  RunAll('same number', TestSameNumber);
+  {$if defined(WITH_VCL) and not defined(WINDOWS)}
+  RunAll('message box', TestMessageBox);
+  {$endif}
+  RunOne('many handles', TestManyHandles);
   RunOne('empty', TestEmpty);
   RunOne('lock', TestLock);
   RunOne('threads, no handles', TestNoHandles);
