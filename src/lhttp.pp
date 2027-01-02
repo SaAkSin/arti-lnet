@@ -1774,6 +1774,9 @@ begin
   FRequestInputDone := false;
   FRequestHeaderDone := false;
   FOutputDone := false;
+  // arti-studio: after HEAD it is not freed yet, and got the body of a next request that is wrong
+  DelayFree(FCurrentInput);
+  FCurrentInput := nil;
   FRequestPos := FBufferPos;
   FlushRequest;
   { rewind buffer pointers if at end of buffer anyway }

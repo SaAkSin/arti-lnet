@@ -2876,6 +2876,7 @@ var
   Server: TAppServer;
   App: TApp;
   Peers: array[0..5] of TEnd;
+  Odd: TEnd;
   I, First: Integer;
   Start: QWord;
   Big: string;
@@ -2886,6 +2887,7 @@ begin
   Fresh;
   Server := TAppServer.Create;
   App := Server.App;
+  Odd := nil;
   FillChar(Peers, SizeOf(Peers), 0);
   try
     for I := 0 to 5 do
@@ -2936,6 +2938,14 @@ begin
     CheckEquals(2, HowOften(' 200 OK', Peers[0].Got), 'two answers');
     Delete(Peers[0].Got, 1, Pos('HTTP/1.1 ', Peers[0].Got, 2) - 1);
     CheckEquals(LongText(300), Unchunk(Peers[0].Got), 'the page of GET');
+    { The next request is wrong. The program does not get the body of it. }
+    Odd := TEnd.Connect(Server.Port);
+    Odd.Send(Request('HEAD /a.php?300') + Request('POST /a.php', 'Content-Length: +3' + CRLF) + 'abc' +
+      Request('GET /small.txt'));
+    Check(WaitFor(Odd, ' 400 '), 'HEAD and a wrong request at once');
+    CheckHas(' 200 OK', Odd.Got, 'the answer to HEAD');
+    Settle(20);
+    CheckEquals('', App.Errors, 'what the program complains about after HEAD');
     { A visitor who has gone is noticed while the program says nothing. }
     App.Manual := True;
     First := Length(App.Requests);
@@ -2966,6 +2976,7 @@ begin
         Check(WaitFor(Peers[I], ' 500 '), 'an answer without the program');
     CheckEquals('', App.Errors, 'what the program complains about');
   finally
+    Odd.Free;
     for I := 0 to 5 do
       Peers[I].Free;
     Server.Free;
