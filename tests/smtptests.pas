@@ -1031,6 +1031,77 @@ begin
   end;
 end;
 
+{ A stream that counts how often it is read }
+type
+  TCountedStream = class(TStringStream)
+  public
+    Reads: Integer;
+    function Read(var Buffer; Count: Longint): Longint; override;
+  end;
+
+function TCountedStream.Read(var Buffer; Count: Longint): Longint;
+begin
+  Inc(Reads);
+  Result := inherited Read(Buffer, Count);
+end;
+
+{ The server refuses a mail before all of it has gone out. The program can free the stream then, and the server finds
+  the end of the mail. }
+procedure TestEarlyRefusal;
+
+  procedure Once(Waits: Boolean);
+  var
+    Server: TSmtpServer;
+    Mailer: TMailer;
+    Stream: TCountedStream;
+    Before, Space: Integer;
+  begin
+    Server := TSmtpServer.Create;
+    Mailer := NewMailer(Server);
+    Space := 16384;
+    fpSetSockOpt(Mailer.Smtp.Connection.Iterator.Handle, SOL_SOCKET, SO_SNDBUF, @Space, SizeOf(Space));
+    fpSetSockOpt(Server.Socket.Handle, SOL_SOCKET, SO_RCVBUF, @Space, SizeOf(Space));
+    Stream := TCountedStream.Create(StringOfChar('x', 5000000));
+    Mailer.Smtp.SendMail('a@b', 'c@d', 'x', Stream);
+    while Going(Server.FData) do;
+    Server.Deaf := True;
+    Settle(20);
+    Server.Say('552 too much' + CRLF);
+    while Going(Mailer.Happened('no-data')) do;
+    Before := Stream.Reads;
+    Check(Stream.Position < Stream.Size, 'it has not gone out');
+    Mailer.Log := '';
+    Server.DataAnswer := ''; // which it has given already
+    Mailer.Smtp.SendMail('a@b', 'c@d', 'x', 'the next mail');
+    if Waits then
+    begin
+      Server.Deaf := False;
+      while Going(Server.HasMails(1)) do;
+      Server.DataAnswer := '250 queued' + CRLF;
+      while Going(Mailer.Idle) do;
+      CheckEquals('mail rcpt data ', Mailer.Log, 'the events');
+      CheckEquals(2, Length(Server.Mails), 'mails');
+      CheckEquals('the next mail'#10, Content(Server.Mails[High(Server.Mails)]), 'the next mail');
+    end
+    else
+    begin
+      { It does not wait for the end of the mail, and accepts the next one. }
+      Server.Say('250 good' + CRLF + '250 good' + CRLF);
+      while Going(Mailer.Happened('rcpt')) do;
+      Server.Deaf := False;
+      while Going((Length(Server.Mails) = 2) or (Stream.Reads > Before)) do;
+    end;
+    CheckEquals(Before, Stream.Reads, 'nothing is read from the stream after the event');
+    Mailer.Free;
+    Server.Free;
+    Stream.Free;
+  end;
+
+begin
+  Once(True);
+  Once(False);
+end;
+
 { The client goes while a mail waits for its answer. }
 procedure TestFreeWithMail;
 var
@@ -1109,6 +1180,7 @@ begin
   RunOne('smtp: connects in an event', TestConnectInEvent);
   RunOne('smtp: connects in an error', TestConnectInError);
   RunOne('smtp: old connection', TestOldConnection);
+  RunOne('smtp: refused early', TestEarlyRefusal);
 end;
 
 end.

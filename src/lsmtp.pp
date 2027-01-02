@@ -608,6 +608,16 @@ procedure TLSMTPClient.EvaluateAnswer(const Ans: string);
         FOnFailure(FConnection.Iterator, aStatus);
     end;
   end;
+
+  // arti-studio: the program may free the stream in the event of the answer, also when the server has not waited for
+  // all of it. The server has to know where this mail ends, or it takes the next commands for a part of it.
+  procedure EndStream;
+  begin
+    if Assigned(FStream) then begin
+      FStream := nil;
+      AddToBuffer(StuffDots('', True) + CRLF + '.' + CRLF);
+    end;
+  end;
   
 var
   x: Integer;
@@ -706,6 +716,7 @@ begin
 
       ssData: case x of
                 200..299: begin
+                            EndStream;
                             Eventize(FStatus.First.Status, True);
                           end;
                 300..399: begin
@@ -718,6 +729,7 @@ begin
               else        begin
                             FDataBuffer := '';
                             FDataStream := nil;
+                            EndStream;
                             Eventize(FStatus.First.Status, False);
                           end;
               end;
