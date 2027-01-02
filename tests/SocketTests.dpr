@@ -1529,7 +1529,7 @@ end;
 procedure TestStop;
 var
   Port: Word;
-  Start: QWord;
+  Start, Took: QWord;
   I: Integer;
 begin
   Port := NewServer;
@@ -1544,7 +1544,10 @@ begin
   end;
   Client.Connect('localhost', Port);
   Client.Iterator.Disconnect(True);
-  Settle;
+  { The socket goes when the thread is done. }
+  Start := GetTickCount64;
+  while (Client.Count > 0) and (GetTickCount64 - Start < 5000) do
+    Step;
   CheckEquals(0, Client.Count, 'no socket either');
   Client.Connect('localhost', Port);
   Client.Iterator.Free;
@@ -1572,14 +1575,17 @@ begin
     Client.Connect(Nobody, Port);
     Client.Disconnect;
     Client.Connect(Nobody, Port);
+    Took := GetTickCount64 - Start;
     Step(0);
     Check(Client.Connecting, 'it still looks');
     Client.Connect('localhost', Port);
     WaitFor(Others.Connected, 2);
     CheckEquals(2, Others.Connected, 'another one does not wait for it');
+    Start := GetTickCount64;
     Client.Connect(Nobody, Port);
     FreeAndNil(Client);
-    Check(GetTickCount64 - Start < 700, 'nobody waits');
+    Inc(Took, GetTickCount64 - Start);
+    Check(Took < 200, 'nobody waits: ' + IntToStr(Took));
     Settle(400);
     CheckEquals(0, Others.Errors, 'nothing comes');
   finally
@@ -1639,6 +1645,7 @@ procedure TestInherited;
 var
   Before: string;
   Port: Word;
+  Start: QWord;
   Tcp, Other: TLTcp;
   Heard: TEvents;
 begin
@@ -1655,7 +1662,8 @@ begin
     Other.Connect('localhost', Port);
     CheckEquals(Before, Inherited_, 'while it connects');
     Tcp.Timeout := 10;
-    while Heard.Accepted = 0 do
+    Start := GetTickCount64;
+    while (Heard.Accepted = 0) and (GetTickCount64 - Start < 5000) do
       Tcp.CallAction;
     CheckEquals(Before, Inherited_, 'when it is connected');
   finally
