@@ -1965,19 +1965,15 @@ begin
   end;
 
   lPos^ := #0;
+  // arti-studio: stopped at hmUnknown, so PUT, PATCH and OPTIONS behind it were never understood
   for I := Low(TLHTTPMethod) to High(TLHTTPMethod) do
-  begin
-    if (I = hmUnknown) or (((lPos-FBufferPos) = Length(HTTPMethodStrings[I]))
-      and CompareMem(FBufferPos, PChar(HTTPMethodStrings[I]), lPos-FBufferPos)) then
-    begin
-      repeat
-        inc(lPos);
-      until lPos^ <> ' ';
-      FRequestInfo.Argument := lPos;
+    if (I <> hmUnknown) and ((lPos-FBufferPos) = Length(HTTPMethodStrings[I]))
+      and CompareMem(FBufferPos, PChar(HTTPMethodStrings[I]), lPos-FBufferPos) then
       FRequestInfo.RequestType := I;
-      break;
-    end;
-  end;
+  repeat
+    inc(lPos);
+  until lPos^ <> ' ';
+  FRequestInfo.Argument := lPos;
 
   // arti-studio: this looked for an address that is nothing but 'http://', and then crashed
   if StrLIComp(FRequestInfo.Argument, 'http://', 7) = 0 then
