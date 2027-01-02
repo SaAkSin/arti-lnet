@@ -2593,6 +2593,38 @@ begin
   Check(Freed, 'others can free handles');
 end;
 
+{ ---- Multicast ---- }
+
+{ Every system has numbers of its own for this. }
+procedure TestMulticast;
+const
+  Group = '239.255.77.77';
+var
+  Udp: TLUdp;
+begin
+  {$ifdef UNIX}
+  CheckEquals(Sockets.IP_ADD_MEMBERSHIP, lCommon.IP_ADD_MEMBERSHIP, 'to join');
+  CheckEquals(Sockets.IP_DROP_MEMBERSHIP, lCommon.IP_DROP_MEMBERSHIP, 'to leave');
+  CheckEquals(Sockets.IP_MULTICAST_TTL, lCommon.IP_MULTICAST_TTL, 'how far');
+  CheckEquals(Sockets.IP_MULTICAST_LOOP, lCommon.IP_MULTICAST_LOOP, 'here as well');
+  CheckEquals(Sockets.IPV6_JOIN_GROUP, lCommon.IPV6_ADD_MEMBERSHIP, 'to join with IPv6');
+  CheckEquals(Sockets.IPV6_LEAVE_GROUP, lCommon.IPV6_DROP_MEMBERSHIP, 'to leave with IPv6');
+  CheckEquals(Sockets.IPV6_MULTICAST_HOPS, lCommon.IPV6_MULTICAST_HOPS, 'how far with IPv6');
+  CheckEquals(Sockets.IPV6_MULTICAST_LOOP, lCommon.IPV6_MULTICAST_LOOP, 'here as well with IPv6');
+  {$endif}
+  Udp := TLUdp.Create(nil);
+  try
+    Check(Udp.Listen(0), 'listens');
+    Check(Udp.SetMulticastTTL(1), 'not further than the next router');
+    Check(Udp.SetMulticastLoop(True), 'also on this computer');
+    Check(Udp.JoinMulticastGroup(Group, '127.0.0.1'), 'joins');
+    Check(Udp.LeaveMulticastGroup(Group, '127.0.0.1'), 'leaves');
+    Check(not Udp.LeaveMulticastGroup(Group, '127.0.0.1'), 'but not twice');
+  finally
+    Udp.Free;
+  end;
+end;
+
 { ---- TLThreadedEventer ---- }
 
 type
@@ -3100,6 +3132,7 @@ begin
   {$endif}
   RunOne('many handles', TestManyHandles);
   RunOne('empty', TestEmpty);
+  RunOne('multicast', TestMulticast);
   RunOne('lock', TestLock);
   RunOne('threads, no handles', TestNoHandles);
   RunOne('threads, handles', TestHandles);

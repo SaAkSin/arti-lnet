@@ -98,7 +98,7 @@ const
   LPROTO_MAX    =   256;
 
   { Multicast constants - IPv4 }
-  {$IFDEF WINDOWS}
+  {$IF defined(WINDOWS) or defined(BSD)} // arti-studio: macOS has the numbers of Windows, and not those of Linux
   IP_MULTICAST_IF      = 9;
   IP_MULTICAST_TTL     = 10;
   IP_MULTICAST_LOOP    = 11;
@@ -113,7 +113,7 @@ const
   {$ENDIF}
 
   { Multicast constants - IPv6 }
-  {$IFDEF WINDOWS}
+  {$IF defined(WINDOWS) or defined(BSD)} // arti-studio
   IPV6_MULTICAST_IF    = 9;
   IPV6_MULTICAST_HOPS  = 10;
   IPV6_MULTICAST_LOOP  = 11;
