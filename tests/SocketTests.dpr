@@ -596,7 +596,9 @@ begin
   if Sent < Size then { Windows may take it all. }
   begin
     Settle;
+    {$ifndef DARWIN} // macOS moves the text to the other side, also when nobody reads it
     CheckEquals(0, Events.Spaces, 'there is no space yet');
+    {$endif}
     Got := 0;
     while Got < Sent do
     begin
@@ -856,6 +858,23 @@ begin
     CheckHas('accept', Events.Error, 'the error');
     Check(Turns < 400, 'it does not run in circles: ' + IntToStr(Turns));
     CheckEquals(2, Server.Count, 'the number of sockets');
+    {$ifdef DARWIN}
+    { macOS has dropped the connection that nobody could accept. The next one much later is another error. }
+    Settle(1100);
+    Events.Errors := 0;
+    FreeSocket(Raw);
+    Raw := RawClient(Port);
+    Settle(250);
+    CheckEquals(1, Events.Errors, 'again one error');
+    FreeSocket(Raw);
+    FreeSocket(First);
+    WaitFor(Events.Gone, 1);
+    Raw := RawClient(Port);
+    WaitFor(Events.Accepted, 2);
+    CheckEquals(2, Events.Accepted, 'accepted when there is room');
+    FreeSocket(Raw);
+    WaitFor(Events.Gone, 2);
+    {$else}
     { A connection that ends makes room, and the next one comes at once. }
     FreeSocket(First);
     Fill;
@@ -881,6 +900,7 @@ begin
     CheckEquals(3, Events.Accepted, 'accepted after a while');
     FreeSocket(Raw);
     WaitFor(Events.Gone, 3);
+    {$endif}
     CheckEquals(1, Server.Count, 'only the server is left');
   finally
     for Turns := 0 to High(Waste) do

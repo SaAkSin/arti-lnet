@@ -384,6 +384,7 @@ type
     FReuseAddress: Boolean;
     FExclusiveAddress: Boolean;
     FAcceptFailed: Boolean; // arti-studio: OnError has told it already
+    FAcceptTime: QWord;     // arti-studio: of the last failure
     FLookup: TLHandle;      // arti-studio: while a thread looks up the address
     function InitSocket(aSocket: TLSocket): TLSocket; override;
 
@@ -2068,6 +2069,7 @@ procedure TLTcp.AcceptAction(aSocket: TLHandle);
 var
   Tmp: TLSocket;
   Error: Integer;
+  Again: Boolean;
 begin
   Tmp := InitSocket(SocketClass.Create);
   
@@ -2101,7 +2103,11 @@ begin
       // eventer would call this again and again. It is not FEventer when that has threads.
       if Assigned(aSocket.Eventer) then
         aSocket.Eventer.PauseHandle(aSocket);
-      if not FAcceptFailed then begin
+      // The next try is much sooner than a second, so a failure after that time is another one. macOS drops the
+      // connection, and there may be no other for hours.
+      Again := FAcceptFailed and (GetTickCount64 - FAcceptTime < 1000);
+      FAcceptTime := GetTickCount64;
+      if not Again then begin
         FAcceptFailed := True;
         DropSocket(Tmp, 'Error on accept' + LStrError(Error));
         Exit;
