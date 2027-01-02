@@ -1104,6 +1104,70 @@ begin
   end;
 end;
 
+{ The server closes the connection after its answer while the visitor still sends. He gets all of it, also when he
+  reads slowly. A system that closes a socket with unread input tells the other side to forget what is on its way. }
+procedure EarlyAnswer(Mine, Its: TLSession);
+const
+  Size = 3000000;
+var
+  Server: TServer;
+  Peer: TEnd;
+  Input, Text: string;
+  Count: Integer;
+  Start: QWord;
+  Kind: string;
+begin
+  Input := LongText(Size);
+  SaveText(Dir + 'root' + PathDelim + 'big.txt', Input);
+  Fresh;
+  Server := TServer.Create(Its);
+  Peer := nil;
+  try
+    Count := Server.Http.Count;
+    for Kind in TStringDynArray.Create('/big.txt HTTP/1.1', '/big.txt HTTP/1.0', '/..\a HTTP/1.1') do
+    begin
+      FreeAndNil(Peer);
+      Peer := TEnd.Connect(Server.Port, Mine);
+      Settle(20);
+      Peer.Send('GET ' + Kind + CRLF + 'Host: a' + CRLF + 'Connection: close' + CRLF +
+        'Content-Length: 30000000' + CRLF + CRLF + Input);
+      { He has more to send as long as the connection is there, and reads a bit now and then. }
+      Start := GetTickCount64;
+      while (Peer.Closes = 0) and (GetTickCount64 - Start < MaxWait) do
+      begin
+        Peer.Pause(True);
+        Settle(0);
+        Settle(0);
+        if Peer.Closes > 0 then Break;
+        Peer.Pause(False);
+        Settle(0);
+      end;
+      Text := Peer.Got;
+      Check(Peer.Closes > 0, Kind + ': the server closes');
+      if Kind[2] = 'b' then
+        CheckSame(Input, Body(Text), Kind + ': the page')
+      else
+        CheckHas('</html>', Text, Kind + ': an error');
+      CheckEquals('', Peer.Errors, Kind + ': errors of the visitor');
+      Start := GetTickCount64;
+      while (Server.Http.Count > Count) and (GetTickCount64 - Start < MaxWait) do
+        Loop.CallAction;
+      CheckEquals(Count, Server.Http.Count, Kind + ': connections');
+    end;
+    CheckEquals('', Server.Errors, 'errors of the server');
+  finally
+    Peer.Free;
+    Server.Free;
+    Done;
+    DeleteFile(Dir + 'root' + PathDelim + 'big.txt');
+  end;
+end;
+
+procedure TestEarlyAnswer;
+begin
+  EarlyAnswer(nil, nil);
+end;
+
 { With a session for the visitors and one for the server }
 procedure WithTLS(Test: TTestTLS);
 var
@@ -1120,6 +1184,11 @@ begin
     Mine.Free;
     Its.Free;
   end;
+end;
+
+procedure TestEarlyAnswerTLS;
+begin
+  WithTLS(EarlyAnswer);
 end;
 
 { The client }
@@ -3234,13 +3303,17 @@ begin
   Run('requests', TestRequests);
   Run('add', TestAdd);
   Run('forms', TestForms);
+  Run('an answer before the end of the request', TestEarlyAnswer);
   Run('status of an answer', TestStatus);
   Run('bodies of answers', TestBodies);
   Run('requests one after another', TestPipeline);
   Run('an upload', TestUpload);
   Run('the rest', TestRest);
   if (KeyFile <> '') and (KeyFile <> '-') then
+  begin
     Run('TLS', TestTLS);
+    Run('TLS and an early answer', TestEarlyAnswerTLS);
+  end;
   {$ifdef UNIX}
   Run('scripts', TestCGI);
   {$endif}

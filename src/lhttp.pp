@@ -1777,7 +1777,9 @@ begin
 
   if not FKeepAlive then
   begin
-    Disconnect;
+    // arti-studio: a system that closes a socket with unread input tells the other side to forget
+    // what is still on its way, and the end of the page was lost
+    Disconnect(FRequestInputDone);
     exit;
   end;
 
