@@ -59,6 +59,7 @@ type
     Log, Got: string;
     Next: string;       // asks for this when an answer is done
     Take: Integer;      // so many bytes at most at a time, 0 for all
+    Stops: Boolean;     // closes the connection when a part of the answer comes
     Failed: TLHTTPClientError;
     Status: TLHTTPStatus;
     constructor Create(APort: Word);
@@ -256,6 +257,7 @@ begin
   SetString(Text, Buffer, Size);
   Got := Got + Text;
   Result := Size;
+  if Stops then Socket.Disconnect;
 end;
 
 procedure TClient.Done(Socket: TLHTTPClientSocket);
@@ -1117,7 +1119,7 @@ begin
     Answer('HTTP/1.1 200' + CRLF + Two, 'headers done200 ', 'ok', 'no reason');
     Answer('HTTP/1.1 200 ' + CRLF + Two, 'headers done200 ', 'ok', 'an empty reason');
     for Text in TStringArray.Create('2x0 OK', '099 OK', '20', '2000 OK', '', '-20 OK') do
-      Answer('HTTP/1.1 ' + Text + CRLF + Two, 'disconnect ', '', 'a wrong status: ' + Text, hmGet, False,
+      Answer('HTTP/1.1 ' + Text + CRLF + Two, 'error disconnect ', '', 'a wrong status: ' + Text, hmGet, False,
         ceMalformedStatusLine);
     { The ones of 1xx come before the answer. }
     Text := 'HTTP/1.1 100 Continue' + CRLF + CRLF + 'HTTP/1.1 103 Early Hints' + CRLF + 'Link: x' + CRLF +
@@ -1218,16 +1220,16 @@ begin
     Text := 'X-Long: ' + StringOfChar('x', 20000) + CRLF;
     Answer(Ok + Text + 'Content-Length: 30000' + CRLF + CRLF + LongText(30000), 'headers done200 ',
       LongText(30000), 'a big body after a big header');
-    Answer(Ok + Text + Text, 'disconnect ', '', 'a header without an end', hmGet, False, ceMalformedResponse);
+    Answer(Ok + Text + Text, 'error disconnect ', '', 'a header without an end', hmGet, False, ceMalformedResponse);
     { Nonsense }
-    Answer(Ok + 'Content-Length: 2' + CRLF + 'Content-Length: 3' + CRLF + CRLF + 'abc', 'headers disconnect ',
+    Answer(Ok + 'Content-Length: 2' + CRLF + 'Content-Length: 3' + CRLF + CRLF + 'abc', 'headers error disconnect ',
       '', 'two lengths', hmGet, False, ceMalformedResponse);
-    Answer(Ok + 'Content-Length: 99999999999999999999' + CRLF + CRLF + 'abc', 'headers disconnect ', '',
+    Answer(Ok + 'Content-Length: 99999999999999999999' + CRLF + CRLF + 'abc', 'headers error disconnect ', '',
       'an impossible length', hmGet, False, ceMalformedResponse);
-    Answer(Ok + 'Transfer-Encoding: gzip' + CRLF + CRLF + 'abc', 'headers disconnect ', '',
+    Answer(Ok + 'Transfer-Encoding: gzip' + CRLF + CRLF + 'abc', 'headers error disconnect ', '',
       'an encoding that nobody knows', hmGet, False, ceUnsupportedEncoding);
     Answer(Ok + 'Transfer-Encoding: chunked' + CRLF + CRLF + 'FFFFFFFFFFFFFFFFFF' + CRLF + 'abc',
-      'headers disconnect ', '', 'an impossible chunk', hmGet, False, ceMalformedResponse);
+      'headers error disconnect ', '', 'an impossible chunk', hmGet, False, ceMalformedResponse);
   finally
     Done;
   end;
@@ -1289,7 +1291,7 @@ begin
     Client.Log := '';
     Web.Send(Ok + Two);
     WaitLog(Client, 'disconnect');
-    CheckEquals('disconnect ', Client.Log, 'an answer to nothing');
+    CheckEquals('error disconnect ', Client.Log, 'an answer to nothing');
     CheckEquals(0, Client.Http.PendingResponses, 'not less than none');
     { After the end }
     Client.Log := '';
@@ -1313,7 +1315,7 @@ begin
     Check(WaitFor(Web, '/2'), 'two');
     Web.Send(Ok + 'Connection: close' + CRLF + Two);
     WaitLog(Client, 'disconnect');
-    CheckEquals('headers done200 disconnect ', Client.Log, 'one of two');
+    CheckEquals('headers done200 error disconnect ', Client.Log, 'one of two');
     Check(Client.Failed = ceIncompleteResponse, 'the other one is missing');
   finally
     Client.Free;
@@ -1344,6 +1346,18 @@ begin
     Settle;
     CheckEquals('', Client.Log, 'the program has ended it');
     CheckEquals(0, Client.Http.PendingResponses, 'nothing is expected');
+    { The same in an event, which is no error }
+    Web.Got := '';
+    Web.Closes := 0;
+    Client.Stops := True;
+    Client.Ask('/1');
+    Check(WaitFor(Web, '/1'), 'a request on a new connection');
+    Client.Ask('/2');
+    Check(WaitFor(Web, '/2'), 'the next request');
+    Web.Send(Ok + 'Connection: close' + CRLF + Two);
+    WaitLog(Client, 'disconnect');
+    CheckEquals('headers disconnect ', Client.Log, 'the program has ended it in OnInput');
+    Check(Client.Failed = ceIncompleteResponse, 'the answers are missing');
   finally
     Client.Free;
     Web.Free;

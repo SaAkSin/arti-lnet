@@ -456,6 +456,7 @@ type
     FMethods: array of TLHTTPMethod; // arti-studio: of the requests that wait for their response
     FUntilClose: boolean; // arti-studio: the end of the connection is the end of this response
     FCloseAfter: boolean; // arti-studio: the server answers nothing more after this response
+    FClosed: boolean; // arti-studio: after it we have closed the connection ourselves
 
     function  GetResponseReason: string;
     function  GetResponseStatus: TLHTTPStatus;
@@ -2392,6 +2393,14 @@ end;
 
 { TLHTTPClientSocket }
 
+const
+  HTTPClientErrorTexts: array[TLHTTPClientError] of string = ('',
+    'The status line of the response is malformed',
+    'The HTTP version of the response is not supported',
+    'The encoding of the response is not supported',
+    'The response is malformed',
+    'The connection was closed before the end of the response');
+
 constructor TLHTTPClientSocket.Create;
 begin
   inherited Create;
@@ -2452,7 +2461,10 @@ begin
     SetLength(FMethods, Length(FMethods)-1);
   // arti-studio: before the event, in which SendRequest has to open a new connection
   if FCloseAfter then
+  begin
+    FClosed := true;
     Disconnect;
+  end;
   TLHTTPClient(FCreator).DoDoneInput(Self);
 end;
 
@@ -2726,16 +2738,20 @@ end;
 procedure TLHTTPClient.DisconnectEvent(aSocket: TLHandle);
 var
   lSocket: TLHTTPClientSocket;
+  lTell: boolean;
 begin
   lSocket := TLHTTPClientSocket(aSocket);
-  // arti-studio: nobody told that the connection has ended before the response did
-  if (Length(lSocket.FMethods) > 0) and (lSocket.FError = ceNone) then
+  // arti-studio: nobody told that a response was malformed, or that the connection has ended
+  // before the responses did. There is no error when the program itself has closed it.
+  lTell := lSocket.FError <> ceNone;
+  if (Length(lSocket.FMethods) > 0) and not lTell then
   begin
     lSocket.FError := ceIncompleteResponse;
-    if lSocket.FInputEnded then
-      lSocket.LogError('The connection was closed before the end of the response', 0);
-    if aSocket.Freeing then exit;
+    lTell := lSocket.FInputEnded or lSocket.FClosed;
   end;
+  if lTell then
+    lSocket.LogError(HTTPClientErrorTexts[lSocket.FError], 0);
+  if aSocket.Freeing then exit;
   inherited;
   if aSocket.Freeing or (FIterator <> aSocket) then exit;
   // arti-studio: these responses do not come anymore
