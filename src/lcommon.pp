@@ -616,16 +616,10 @@ end;
 
 function IsHostName(const Address: string): Boolean;
 var
-  i: Integer;
+  Addr: in_addr;
 begin
-  Result := False;
-  for i := 1 to Length(Address) do
-    case Address[i] of
-      ':': Exit(False);
-      '0'..'9', '.': ;
-    else
-      Result := True;
-    end;
+  // there are names of digits and dots as well
+  Result := (Address <> '') and (Pos(':', Address) = 0) and not TryStrToNetAddr(Address, Addr);
 end;
 
 function FindAddressInfo(var aAddrInfo: TLSocketAddress; const aFamily: sa_family_t;
@@ -647,8 +641,7 @@ begin
         if (Address <> '') and (Address <> '::') and (Address <> LADDR6_ANY)
         and not TryStrToNetAddr(Address, Addr) then begin
           Addr.s_addr := 0;
-          Result := {$IFDEF WINDOWS}(Pos(':', Address) = 0){$ELSE}IsHostName(Address){$ENDIF}
-                and TryStrToNetAddr(GetHostIP(Address), Addr);
+          Result := IsHostName(Address) and TryStrToNetAddr(GetHostIP(Address), Addr);
           if not Result then
             Addr.s_addr := 0;
         end;
