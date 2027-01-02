@@ -21,6 +21,14 @@ diff "$OUT/listed" "$OUT/found"
 PACKAGE_PATHS="-Fusrc -Fisrc -Futests"
 compile -v0e -gl "-FU$OUT/core" "-FE$OUT" tests/CoreTests.dpr
 "$OUT/CoreTests"
+# Sockets and eventers: first in a program without threads (the last -Fa counts), then with threads
+# and with the eventer for forms.
+compile -v0e -gl -Factypes "-FU$OUT/core" "-FE$OUT" tests/SocketTests.dpr
+"$OUT/SocketTests"
+mkdir -p "$OUT/sockets"
+compile -v0e -gl -dWITH_VCL -dVCL_HEADLESS -Fuvcl "-Fu$ARTI_STUDIO/src/vcl" \
+  "-FU$OUT/sockets" "-FE$OUT" tests/SocketTests.dpr
+"$OUT/SocketTests"
 # A certificate for the test of TLS
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost \
   -keyout "$OUT/key.pem" -out "$OUT/cert.pem" 2> /dev/null
