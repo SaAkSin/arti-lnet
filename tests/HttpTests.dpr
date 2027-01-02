@@ -1636,6 +1636,106 @@ begin
 end;
 {$endif}
 
+{ Dates in the language of the computer, answers that a browser does not wait for, and what is left in
+  the memory }
+procedure TestRest;
+const
+  Close = 'Connection: close' + CRLF;
+  Koreans: array[1..12] of string = ('1월', '2월', '3월', '4월', '5월', '6월', '7월', '8월', '9월', '10월',
+    '11월', '12월');
+var
+  Server: TServer;
+  Peer: TEnd;
+  Client: TClient;
+  Saved: TFormatSettings;
+  Text, Name, Date: string;
+  I, Round: Integer;
+  Start: QWord;
+  Used: PtrUInt;
+begin
+  Fresh;
+  Saved := DefaultFormatSettings;
+  Name := Dir + 'root' + PathDelim + 'small.txt';
+  SaveText(Name, 'small');
+  FileSetDate(Name, DateTimeToFileDate(EncodeDate(2020, 5, 17) + EncodeTime(12, 30, 40, 0)));
+  Server := TServer.Create;
+  Peer := nil;
+  try
+    for I := 1 to 12 do
+      DefaultFormatSettings.ShortMonthNames[I] := Koreans[I];
+    for I := 1 to 7 do
+      DefaultFormatSettings.ShortDayNames[I] := '일';
+    DefaultFormatSettings.TimeSeparator := '.';
+    DefaultFormatSettings.DateSeparator := '-';
+    Text := Server.Ask(Request('GET /small.txt', Close));
+    Date := Copy(Text, Pos('Last-Modified: ', Text) + 15, 29);
+    { The time depends on the time zone of the computer. }
+    CheckEquals('Sun, 17 May 2020 ', Copy(Date, 1, 17), 'a date of a file');
+    CheckEquals(':30:40 GMT', Copy(Date, 20, 10), 'its time');
+    Text := Server.Ask(Request('GET /small.txt', 'If-Modified-Since: ' + Date + CRLF + Close));
+    CheckHas(' 304 ', Text, 'the browser has the file already');
+    Text := Server.Ask(Request('GET /small.txt', 'If-Modified-Since: Sat, 16 May 2020 12:00:00 GMT' + CRLF + Close));
+    CheckHas(' 200 ', Text, 'the browser has an older one');
+    Text := Server.Ask(Request('GET /small.txt', 'If-Modified-Since: Mon, 99 Xyz 2020 99:00:00 GMT' + CRLF + Close));
+    CheckHas('HTTP/1.1 ', Text, 'nonsense has an answer as well');
+    DefaultFormatSettings := Saved;
+    { HEAD }
+    Text := Server.Ask(Request('HEAD /small.txt', Close));
+    CheckHas('Content-Length: 5' + CRLF, Text, 'the length that GET would have');
+    CheckEquals('', Body(Text), 'without the file');
+    Text := Server.Ask(Request('HEAD /add/5', Close));
+    CheckHas(' 200 ', Text, 'HEAD of a page');
+    CheckEquals(0, Pos('Content-Length', Text), 'nobody knows its length');
+    { An answer comes in two parts. The second one does not wait until the first one is confirmed. }
+    Peer := TEnd.Connect(Server.Port);
+    Start := GetTickCount64;
+    I := 0;
+    repeat
+      Inc(I);
+      Peer.Got := '';
+      Peer.Send(Request('GET /small.txt', 'Connection: keep-alive' + CRLF));
+    until not WaitFor(Peer, 'small') or (I = 50);
+    CheckEquals(50, I, 'many requests');
+    Check(GetTickCount64 - Start < 1300, Format('50 requests in %d ms', [GetTickCount64 - Start]));
+    { Browsers that go without a word }
+    for I := 1 to 5 do
+    begin
+      Peer.Free;
+      Peer := TEnd.Connect(Server.Port);
+      Peer.Send(Request('GET /add/5000000') + Request('GET /small.txt'));
+      Check(WaitFor(Peer, CRLF + CRLF), 'the start of much');
+    end;
+    FreeAndNil(Peer);
+    Settle(30);
+    CheckHas(CRLF + CRLF + 'small', Server.Ask(Request('GET /small.txt', Close)), 'the server goes on');
+    { The same again and again does not need more and more memory. }
+    Used := 0;
+    for Round := 1 to 2 do
+    begin
+      Settle(20);
+      if Round = 2 then
+        Used := GetFPCHeapStatus.CurrHeapUsed;
+      for I := 1 to 100 do
+      begin
+        Client := TClient.Create(Server.Port);
+        Client.Ask('/small.txt');
+        if not WaitLog(Client, 'done200') then
+          Check(False, 'one of many clients');
+        Client.Free;
+      end;
+      Settle(20);
+    end;
+    Check(GetFPCHeapStatus.CurrHeapUsed < Used + 3000, Format('100 clients leave %d bytes',
+      [PtrInt(GetFPCHeapStatus.CurrHeapUsed - Used)]));
+  finally
+    DefaultFormatSettings := Saved;
+    Peer.Free;
+    Server.Free;
+    Done;
+    DeleteFile(Name);
+  end;
+end;
+
 { A program behind FastCGI }
 
 const
@@ -1745,6 +1845,9 @@ var
   Peer: TAppEnd;
 begin
   Inc(Accepts);
+  {$if declared(ssNoDelay)}
+  Socket.SetState(ssNoDelay);
+  {$endif}
   { One that was lost without an event had the same address. }
   Peer := EndOf(Socket);
   if Peer <> nil then
@@ -2178,6 +2281,7 @@ var
   App: TApp;
   Peers: array[0..3] of TEnd;
   I, First: Integer;
+  Start: QWord;
   Big: string;
 begin
   SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
@@ -2198,6 +2302,16 @@ begin
       Check(WaitFor(Peers[0], Chunked_End), 'a request');
       CheckEquals(LongText(300), Unchunk(Peers[0].Got), 'its body');
     end;
+    { The input does not wait until the program has confirmed what comes before it. }
+    Start := GetTickCount64;
+    First := 0;
+    repeat
+      Inc(First);
+      Peers[0].Got := '';
+      Peers[0].Send(Request('POST /a.php', 'Content-Length: 5' + CRLF) + 'hello');
+    until not WaitFor(Peers[0], Chunked_End) or (First = 40);
+    CheckEquals(40, First, 'many requests');
+    Check(GetTickCount64 - Start < 1000, Format('40 requests in %d ms', [GetTickCount64 - Start]));
     CheckEquals(1, App.Accepts, 'one connection');
     { Three at once, and one too many }
     App.Manual := True;
@@ -2523,6 +2637,7 @@ begin
   Run('bodies of answers', TestBodies);
   Run('requests one after another', TestPipeline);
   Run('an upload', TestUpload);
+  Run('the rest', TestRest);
   if (KeyFile <> '') and (KeyFile <> '-') then
     Run('TLS', TestTLS);
   {$ifdef UNIX}

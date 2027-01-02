@@ -716,6 +716,10 @@ begin
   if FPool <> nil then
     FPool.AddToFreeClients(Self);
 
+  // arti-studio: input waited until the program had confirmed the beginning of the request
+  {$if declared(ssNoDelay)}
+  TLSocket(ASocket).SetState(ssNoDelay);
+  {$endif}
   inherited;
   // arti-studio: the requests have waited for this
   HandleSend(nil);
