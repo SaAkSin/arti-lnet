@@ -1578,6 +1578,24 @@ begin
     Other.Send(Request('POST /cgi/cat', 'Content-Length: 1000000' + CRLF) + Big);
     Check(WaitFor(Other, CRLF + '0' + CRLF + CRLF), 'much input');
     CheckSame(Big, Unchunk(Other.Got), 'much input');
+    { A script has no descriptors of the server. So its page ends when it ends, although a process of it
+      goes on in the background. }
+    SaveScript('open', Header + 'for i in 3 4 5 6 7 8 9; do if (: <&$i) 2>/dev/null; then printf "$i "; fi; ' +
+      'if (: >&$i) 2>/dev/null; then printf "$i "; fi; done; echo is open');
+    CheckEquals('is open' + #10, Unchunk(Server.Ask(Request('GET /cgi/open', 'Connection: close' + CRLF))),
+      'what the script has of the server');
+    DeleteFile(Dir + 'cgi' + PathDelim + 'go');
+    SaveScript('back', Header + 'echo page; (' + WaitGo + ': > ended) < /dev/null > /dev/null 2>&1 &');
+    Text := Server.Ask(Request('GET /cgi/back', 'Connection: close' + CRLF));
+    CheckEquals('page' + #10, Unchunk(Text), 'a script with a process in the background');
+    Check(not FileExists(Dir + 'cgi' + PathDelim + 'ended'), 'the page ends before this process does');
+    SaveText(Dir + 'cgi' + PathDelim + 'go', '');
+    I := 0;
+    while not FileExists(Dir + 'cgi' + PathDelim + 'ended') and (I < 500) do
+    begin
+      Settle(5);
+      Inc(I);
+    end;
     { A script that complains a lot }
     SaveScript('complain', 'head -c 300000 /dev/zero | tr "\\0" e >&2; ' + Header + 'echo done');
     Other.Got := '';

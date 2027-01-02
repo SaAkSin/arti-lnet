@@ -1,5 +1,39 @@
 uses
-  Classes, BaseUnix;
+  Classes, BaseUnix {$ifdef LINUX}, Syscall{$endif};
+
+// arti-studio: nothing here may use the memory manager, which another thread may have been using
+procedure CloseOtherHandles(const aExcept: Integer);
+const
+  MAX_HANDLES = 65536;
+{$ifdef LINUX}
+  CLOSE_RANGE = 436; // of Linux 5.9, the same number for all processors
+{$endif}
+var
+{$if declared(FpGetRLimit)}
+  Limit: TRLimit;
+{$endif}
+  i, Last: cint;
+begin
+{$ifdef LINUX}
+  if aExcept < 3 then
+    i:=do_syscall(CLOSE_RANGE, 3, -1, 0)
+  else begin
+    i:=do_syscall(CLOSE_RANGE, aExcept + 1, -1, 0);
+    if (i = 0) and (aExcept > 3) then
+      i:=do_syscall(CLOSE_RANGE, 3, aExcept - 1, 0);
+  end;
+  if i = 0 then
+    Exit;
+{$endif}
+  Last:=MAX_HANDLES;
+{$if declared(FpGetRLimit)}
+  if (FpGetRLimit(RLIMIT_NOFILE, @Limit) = 0) and (Limit.rlim_cur < MAX_HANDLES) then
+    Last:=Limit.rlim_cur;
+{$endif}
+  for i:=3 to Last - 1 do
+    if i <> aExcept then
+      FpClose(i);
+end;
 
 // arti-studio: gives 0 or the error of the system. The copy of this program that the fork makes went
 // on with everything when something was wrong, and nobody was told. The socket listens already when
@@ -57,9 +91,7 @@ begin
     if Child = 0 then begin
       FpDup2(Sock, StdInputHandle);
       FpFcntl(StdInputHandle, F_SETFD, 0);
-      for i:=3 to 10000 do
-        if i <> Pipes[1] then
-          FpClose(i);
+      CloseOtherHandles(Pipes[1]);
       FpExecve(pChar(App), @Args, ppEnv);
     end;
     if Child <= 0 then begin

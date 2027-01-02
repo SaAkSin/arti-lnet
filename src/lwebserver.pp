@@ -105,6 +105,9 @@ type
     procedure CGIProcInputError(AHandle: TLHandle; const AMessage: string);
     procedure CGIProcHasOutput(AHandle: TLHandle);
     procedure CGIProcHasStderr(AHandle: TLHandle);
+    {$ifdef UNIX}
+    procedure CGIProcForked(ASender: TObject);
+    {$endif}
     procedure DoneInput; override;
     function  HandleInput(ABuffer: pchar; ASize: integer): integer; override;
     procedure CGIOutputError; override;
@@ -294,7 +297,7 @@ var
 implementation
 
 uses
-  sockets, lstrbuffer;
+  sockets, lstrbuffer {$ifdef UNIX}, lspawnfcgi{$endif};
 
 { Example handlers }
 
@@ -893,6 +896,9 @@ begin
   FProcess.InputEvent.OnError := @CGIProcInputError;
   FProcess.OnHasOutput := @CGIProcHasOutput;
   FProcess.OnHasStderr := @CGIProcHasStderr;
+  {$ifdef UNIX}
+  FProcess.OnForkEvent := @CGIProcForked;
+  {$endif}
 end;
 
 destructor TSimpleCGIOutput.Destroy;
@@ -986,6 +992,15 @@ begin
   end;
   {$endif}
 end;
+
+{$ifdef UNIX}
+// arti-studio: the script had the connections of all visitors and the listening socket, and the
+// other ends of its own pipes, so that its page did not end before its background processes did
+procedure TSimpleCGIOutput.CGIProcForked(ASender: TObject);
+begin
+  CloseOtherHandles;
+end;
+{$endif}
 
 procedure TSimpleCGIOutput.CGIOutputError;
 var
