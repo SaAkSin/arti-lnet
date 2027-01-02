@@ -6,7 +6,7 @@ unit FtpTests;
 interface
 
 uses
-  SysUtils, Classes, Math, Testing, MailTools, lNet, lFTP, lTelnet;
+  SysUtils, Classes, Math, Sockets, Testing, MailTools, lNet, lFTP, lTelnet;
 
 type
   TWork = (woNothing, woSend, woReceive);
@@ -47,6 +47,7 @@ type
     procedure Happens(const Name: string);
     procedure Control(Socket: TLSocket);
     procedure Receive(Socket: TLSocket);
+    procedure ReceiveThis(Socket: TLSocket);
     procedure Success(Socket: TLSocket; const Status: TLFTPStatus);
     procedure Failure(Socket: TLSocket; const Status: TLFTPStatus);
     procedure Error(const Text: string; Socket: TLSocket);
@@ -54,7 +55,7 @@ type
   public
     Ftp: TOpenFtp;
     Log, LastError, AllErrors, Got, Text, FreeOn, ConnectOn: string;
-    Port: Word; // for ConnectOn
+    Port: Word; // for ConnectOn, which can be 'error' as well
     Errors, Bytes: Integer;
     PieceSize: Integer;
     constructor Create;
@@ -306,9 +307,19 @@ begin
   Got := Got + Ftp.GetDataMessage;
 end;
 
+{ For OnReceive: reads from the socket of the event, whichever it is }
+procedure TLoader.ReceiveThis(Socket: TLSocket);
+var
+  s: string;
+begin
+  Socket.GetMessage(s);
+  Got := Got + s;
+end;
+
 procedure TLoader.Happens(const Name: string);
 begin
-  Log := Log + Name + ' ';
+  if Name <> 'error' then
+    Log := Log + Name + ' ';
   if Name = FreeOn then
     FreeAndNil(Ftp)
   else if Name = ConnectOn then
@@ -333,8 +344,7 @@ begin
   Inc(Errors);
   LastError := Text;
   AllErrors := AllErrors + Text + '|';
-  if FreeOn = 'error' then
-    FreeAndNil(Ftp);
+  Happens('error');
 end;
 
 procedure TLoader.Sent(Socket: TLSocket; const Bytes: Integer);
@@ -1017,17 +1027,287 @@ begin
   Server.Free;
 end;
 
+{ After Disconnect(False), which is what Disconnect does, the old server still speaks. Nobody hears it any more. }
+procedure TestOldConnection;
+var
+  Old, Server: TFtpServer;
+  Loader: TLoader;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  Old := TFtpServer.Create;
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Old);
+  Loader.Ftp.Quit;
+  Loader.Ftp.Disconnect; // and then comes the answer
+  Loader.Log := '';
+  Server.Banner := '';
+  Check(Loader.Ftp.Connect('127.0.0.1', Server.Port), 'connects to the other one');
+  while Going((Old.Closed = 1) and (Server.Accepted = 1)) do;
+  Settle(5);
+  CheckEquals('', Loader.Log, 'no events of the old connection');
+  Server.Say('220 test' + CRLF);
+  while Going(Loader.Happened('con')) do;
+  CheckEquals(0, Loader.Errors, 'no error: ' + Loader.AllErrors);
+  { The old one ends while this one still waits for the answer to PASV. }
+  Loader.Ftp.Disconnect(True);
+  Old.Socket := nil;
+  Loader.Log := '';
+  Loader.Ftp.Connect('127.0.0.1', Old.Port);
+  while Going(Loader.Happened('con')) do;
+  Old.Socket.IgnoreRead := True;
+  Loader.Ftp.Disconnect;
+  Loader.Log := '';
+  Server.Banner := '220 test' + CRLF;
+  Loader.Ftp.Connect('127.0.0.1', Server.Port);
+  while Going(Loader.Happened('con')) do;
+  Server.Slow := True;
+  Loader.Ftp.Put(Dir + 'small.txt');
+  Old.Socket.IgnoreRead := False;
+  while Going(Old.Closed = 2) do;
+  Settle(3);
+  Server.Slow := False;
+  while Going(Loader.Idle) do;
+  CheckEquals('con stor ', Loader.Log, 'the events');
+  CheckEquals('small', Server.Files.CommaText, 'the file');
+  CheckEquals(0, Loader.Errors, 'no error: ' + Loader.AllErrors);
+  Loader.Free;
+  Old.Free;
+  Server.Free;
+end;
+
+{ The rest of a file does not get into the one from the next server. }
+procedure TestOldData;
+var
+  Old, Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Old := TFtpServer.Create;
+  Server := TFtpServer.Create;
+  Old.NoCaller := True; // the files come from here
+  Server.NoCaller := True;
+  Old.After := '';
+  Server.After := '';
+  Loader := NewLoader(Old);
+  Loader.Ftp.OnReceive := Loader.ReceiveThis;
+  Loader.Ftp.Retrieve('old');
+  while Going(Assigned(Old.Data.Socket)) do;
+  Old.Data.Socket.SendMessage('old');
+  while Going(Loader.Got = 'old') do;
+  Old.Data.Socket.IgnoreRead := True; // or it finds out, and closes the connection
+  Loader.Ftp.Disconnect;
+  Loader.Got := '';
+  Loader.Log := '';
+  Loader.Ftp.Connect('127.0.0.1', Server.Port);
+  while Going(Loader.Happened('con')) do;
+  Loader.Ftp.Retrieve('new');
+  while Going(Assigned(Server.Data.Socket) and Loader.Ftp.DataConnection.Connected) do;
+  Old.Data.Socket.SendMessage('the rest');
+  Settle(10);
+  Server.Data.Socket.SendMessage('new');
+  Server.Data.Socket.Disconnect(False);
+  Server.Say('226 done' + CRLF);
+  while Going(Loader.Idle) do;
+  CheckEquals('new', Loader.Got, 'the file');
+  CheckEquals('con retr ', Loader.Log, 'the events');
+  Loader.Free;
+  Old.Free;
+  Server.Free;
+end;
+
+{ The connection was reset, a command finds out, and the program connects again in the event of that error. }
+procedure TestConnectInError;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  i: Integer;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  for i := 0 to 6 do
+  begin
+    Server := TFtpServer.Create;
+    Loader := NewLoader(Server);
+    Server.Deaf := True;
+    Loader.Ftp.SendMessage('not read');
+    Settle(3);
+    Server.Socket.Disconnect(True);
+    Loader.Log := '';
+    Loader.ConnectOn := 'error';
+    if i >= 5 then
+      Loader.Ftp.TransferMethod := ftActive;
+    case i of
+      0, 5: Loader.Ftp.Retrieve('one');
+      1, 6: Loader.Ftp.Put(Dir + 'small.txt');
+      2: Loader.Ftp.List;
+      3: Loader.Ftp.Nlst;
+      4: Loader.Ftp.Rename('x', 'y');
+    end;
+    Server.Deaf := False;
+    while Going(Loader.Happened('con') or (Loader.Errors > 1)) do;
+    Settle(3);
+    CheckEquals(1, Loader.Errors, 'one error with command ' + IntToStr(i) + ': ' + Loader.AllErrors + ' ' + Loader.Log);
+    Check(Loader.Ftp.Connected, 'the new connection stays with command ' + IntToStr(i));
+    Server.Lines.Clear;
+    Loader.Ftp.PresentWorkingDirectory;
+    while Going(Loader.Happened('pwd') or not Loader.Ftp.Connected) do;
+    CheckEquals('PWD', Server.AllLines, 'the commands');
+    Loader.Free;
+    Server.Free;
+  end;
+end;
+
+{ An answer to no command, as 421, while the last part of a file is on its way }
+procedure TestExtraAnswer;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.Early := True;
+  Server.After := '226 done' + CRLF + '200 and by the way' + CRLF;
+  Loader := NewLoader(Server);
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.Retrieve('two');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  Check(Loader.Got = FileOf('one') + FileOf('two'), 'both files, got ' + IntToStr(Length(Loader.Got)));
+  CheckEquals('con retr retr pwd ', Loader.Log, 'the events');
+  { Who closes the data connection himself can still go on. }
+  Server.NoCaller := True;
+  Server.After := '226 done' + CRLF;
+  Loader.Text := '';
+  Loader.Ftp.Retrieve('three');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Pos('226 done', Loader.Text) > 0) do;
+  Loader.Ftp.DataConnection.Disconnect(True);
+  Server.Say('200 and by the way' + CRLF);
+  while Going(Loader.Idle) do;
+  CheckEquals('con retr retr pwd retr pwd ', Loader.Log, 'the events');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ A data connection that is reset }
+type
+  TResetSocket = class(TLSocket)
+  public
+    procedure Reset;
+  end;
+
+procedure TResetSocket.Reset;
+var
+  Linger: packed record
+    {$IFDEF WINDOWS}On_, Seconds: Word;{$ELSE}On_, Seconds: Integer;{$ENDIF}
+  end;
+begin
+  Linger.On_ := 1;
+  Linger.Seconds := 0;
+  fpSetSockOpt(Handle, SOL_SOCKET, SO_LINGER, @Linger, SizeOf(Linger));
+  HardDisconnect(True);
+end;
+
+{ A part of a file is no file, whatever the server says about it and when. }
+procedure TestBrokenData;
+
+  procedure Once(AnswerFirst: Boolean);
+  var
+    Server: TFtpServer;
+    Loader: TLoader;
+  begin
+    Server := TFtpServer.Create;
+    Server.Data.Tcp.SocketClass := TResetSocket;
+    Server.NoCaller := True;
+    Server.After := '';
+    Loader := NewLoader(Server);
+    Loader.Ftp.Retrieve('one');
+    while Going(Assigned(Server.Data.Socket) and (Pos('150 here', Loader.Text) > 0)) do;
+    if AnswerFirst then
+      Server.Say('226 done' + CRLF);
+    while Going(not AnswerFirst or (Pos('226 done', Loader.Text) > 0)) do;
+    Server.Data.Socket.SendMessage('a part');
+    while Going(Loader.Got = 'a part') do;
+    TResetSocket(Server.Data.Socket).Reset;
+    Server.Data.Socket := nil;
+    while Going(Loader.Errors > 0) do;
+    Settle(3);
+    if not AnswerFirst then
+      Server.Say('226 done' + CRLF);
+    while Going(Loader.Idle) do;
+    CheckEquals('con no-retr ', Loader.Log, 'the events');
+    { The next one is whole. }
+    Server.NoCaller := False;
+    Server.After := '226 done' + CRLF;
+    Loader.Got := '';
+    Loader.Ftp.Retrieve('two');
+    while Going(Loader.Idle) do;
+    CheckEquals('con no-retr retr ', Loader.Log, 'the events');
+    Check(Loader.Got = FileOf('two'), 'the next file');
+    Loader.Free;
+    Server.Free;
+  end;
+
+begin
+  Once(True);
+  Once(False);
+end;
+
+{ The server closes the connection without an answer, or with one. }
+procedure TestServerCloses;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Loader.Ftp.MakeDirectory('x'); // which this server does not answer
+  while Going(Server.Lines.Count = 1) do;
+  Server.Socket.Disconnect(True);
+  Server.Socket := nil;
+  while Going(Loader.Errors > 0) do;
+  CheckEquals('con no-mkd ', Loader.Log, 'the command has failed');
+  CheckEquals('Connection lost|', Loader.AllErrors, 'and one error');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Errors > 1) do;
+  CheckEquals('con no-mkd no-pwd ', Loader.Log, 'the next one fails as well');
+  Check(Loader.Idle, 'nothing waits');
+  Loader.Free;
+
+  { After QUIT nothing has failed. }
+  Loader := NewLoader(Server);
+  Loader.Ftp.Quit;
+  while Going(Loader.Happened('quit')) do;
+  Server.Socket.Disconnect(True);
+  Server.Socket := nil;
+  while Going(Loader.Errors > 0) do;
+  CheckEquals('con quit ', Loader.Log, 'the events of a normal end');
+  CheckEquals('Connection lost|', Loader.AllErrors, 'the end');
+  Loader.Free;
+
+  { A file that the server has sent still comes. }
+  Server.Early := True;
+  Loader := NewLoader(Server);
+  Loader.Ftp.Retrieve('one');
+  while Going(Pos('226 done', Loader.Text) > 0) do;
+  Server.Socket.Disconnect(True);
+  Server.Socket := nil;
+  while Going(Loader.Idle) do;
+  Check(Loader.Got = FileOf('one'), 'the file, got ' + IntToStr(Length(Loader.Got)));
+  CheckEquals('con retr ', Loader.Log, 'the events');
+  Loader.Free;
+  Server.Free;
+end;
+
 { Telnet }
 
 type
   TTelnet = class(TPlayer)
   protected
     procedure Receive(Socket: TLSocket);
+    procedure Disconnect(Socket: TLSocket);
     procedure Error(const Text: string; Socket: TLSocket);
   public
     Telnet: TLTelnetClient;
     Got: string;
-    Reads: Integer;
+    Reads, Closed, Errors: Integer;
     PieceSize: Integer; // 0: GetMessage, less than 0: nothing
     FreeOnError: Boolean;
     constructor Create(Server: TPeer);
@@ -1042,6 +1322,7 @@ begin
   Telnet.Connection.Eventer := Server.Tcp.Eventer; // stays when the client is freed in an event
   Telnet.Timeout := 0;
   Telnet.OnReceive := Receive;
+  Telnet.OnDisconnect := Disconnect;
   Telnet.OnError := Error; // or the errors are in the text
   Check(Telnet.Connect('127.0.0.1', Server.Port), 'connects');
   while Going(Telnet.Connected and Assigned(Server.Socket)) do;
@@ -1059,8 +1340,14 @@ begin
     Telnet.CallAction;
 end;
 
+procedure TTelnet.Disconnect(Socket: TLSocket);
+begin
+  Inc(Closed);
+end;
+
 procedure TTelnet.Error(const Text: string; Socket: TLSocket);
 begin
+  Inc(Errors);
   if FreeOnError then
     FreeAndNil(Telnet);
 end;
@@ -1189,6 +1476,36 @@ begin
   Server.Free;
 end;
 
+{ What the old server still says after Disconnect(False) is not shown, and not answered to the next one. }
+procedure TestTelnetOld;
+var
+  Server, Other: TPeer;
+  Client: TTelnet;
+begin
+  Server := TPeer.Create;
+  Other := TPeer.Create;
+  Client := TTelnet.Create(Server);
+  Server.Socket.IgnoreRead := True; // it does not know yet
+  Client.Telnet.Disconnect;
+  Client.Telnet.Connect('127.0.0.1', Other.Port);
+  while Going(Assigned(Other.Socket) and Client.Telnet.Connected) do;
+  Server.Socket.SendMessage('old text'#255#253#1);
+  Settle(5);
+  Server.Socket.IgnoreRead := False;
+  while Going(Server.Closed = 1) do;
+  Settle(3);
+  Other.Say('new');
+  while Going(Length(Client.Got) >= 3) do;
+  CheckEquals('new', Client.Got, 'the text');
+  CheckEquals('', Other.Got, 'no answer for the other one');
+  CheckEquals(0, Client.Errors + Client.Closed, 'and no events');
+  Other.Socket.Disconnect(True);
+  while Going(Client.Closed = 1) do;
+  Client.Free;
+  Other.Free;
+  Server.Free;
+end;
+
 { The server has gone, and the program frees the client in the event of the error. }
 procedure TestTelnetFree;
 
@@ -1248,10 +1565,17 @@ begin
   RunOne('ftp: freed while sending', TestFreeWhileSending);
   RunOne('ftp: freed while listening', TestFreeWhileListening);
   RunOne('ftp: connects in an event', TestConnectInEvent);
+  RunOne('ftp: old connection', TestOldConnection);
+  RunOne('ftp: old data connection', TestOldData);
+  RunOne('ftp: connects in an error', TestConnectInError);
+  RunOne('ftp: one answer too many', TestExtraAnswer);
+  RunOne('ftp: broken data connection', TestBrokenData);
+  RunOne('ftp: server closes', TestServerCloses);
   RunOne('telnet: get', TestTelnetGet);
   RunOne('telnet: commands', TestTelnetCommands);
   RunOne('telnet: send', TestTelnetSend);
   RunOne('telnet: connects again', TestTelnetReconnect);
+  RunOne('telnet: old connection', TestTelnetOld);
   RunOne('telnet: freed in an event', TestTelnetFree);
 end;
 

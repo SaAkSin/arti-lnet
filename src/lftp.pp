@@ -139,6 +139,7 @@ type
     FDropInput: Boolean;  // arti-studio: what comes after the line that is being looked at does not count
     FMultiCode: string;   // arti-studio: of an answer with several lines, as long as it lasts
     FDataFirst: Boolean;  // arti-studio: the server has sent a file or list, but not all of it has been read
+    FDataFailed: Boolean; // arti-studio: an error has ended the data connection of this transfer
     FDataComes: Boolean;  // arti-studio: the server has said that it opens the data connection
     FAlone: Boolean;      // arti-studio: nothing goes out behind the last command before its answer, see CanContinue
     FGone: PBoolean;      // arti-studio: set when this is freed in an event
@@ -456,6 +457,9 @@ end;
 
 procedure TLFTPClient.OnRe(aSocket: TLSocket);
 begin
+  if Assigned(FData.Iterator) and (aSocket <> FData.Iterator) then
+    Exit; // arti-studio: as in OnDs, or a text of the file before would get into this one
+
   if Assigned(FOnReceive) then
     FOnReceive(aSocket);
 end;
@@ -489,6 +493,7 @@ end;
 procedure TLFTPClient.OnEr(const msg: string; aSocket: TLSocket);
 begin
   if Assigned(aSocket) and (aSocket = FData.Iterator) then begin
+    FDataFailed := True;
     StopSending;
     if FDataFirst then begin
       FDataFirst := False;
@@ -542,11 +547,13 @@ begin
     FOnConnect(aSocket);
 end;
 
+// arti-studio: for what has gone out comes no answer any more. Only the rest of a file that the server has sent still
+// comes, and OnDs goes on.
 procedure TLFTPClient.OnControlDs(aSocket: TLSocket);
 begin
-  StopSending;
-
-  if Assigned(FOnError) then
+  if not FDataFirst then
+    OnControlEr('Connection lost', aSocket)
+  else if Assigned(FOnError) then
     FOnError('Connection lost', aSocket);
 end;
 
@@ -856,10 +863,10 @@ procedure TLFTPClient.EvaluateAnswer(const Ans: string);
   // arti-studio: the end of a file or list that the server has sent
   procedure Received;
   begin
-    if DataWaits then
+    if DataWaits and not FDataFailed then
       FDataFirst := True // OnDs goes on
     else
-      Eventize(FStatus.First.Status, True);
+      Eventize(FStatus.First.Status, not FDataFailed); // arti-studio: a part of the file has never come
   end;
   
   function ValidResponse(const Answer: string): Boolean; inline;
@@ -899,10 +906,14 @@ begin
   if not IsLast then
     Exit;
 
-  if FDataFirst and ValidResponse(Ans) then begin // arti-studio: this one is for the next command
-    FDataFirst := False;
-    if not Eventize(FStatus.First.Status, True) then
-      Exit;
+  // arti-studio: nothing goes out behind a transfer, so this answers no command. It only ends the transfer when the
+  // program has closed the data connection itself, as there is no OnDs then.
+  if FDataFirst then begin
+    if ValidResponse(Ans) and not DataWaits then begin
+      FDataFirst := False;
+      Eventize(FStatus.First.Status, True);
+    end;
+    Exit;
   end;
 
   if ValidResponse(Ans) then
@@ -1149,9 +1160,10 @@ begin
     end;
 end;
 
-// arti-studio: False when the program has freed this in the event of an error
+// arti-studio: False when the program has freed this in the event of an error, or has connected again
 function TLFTPClient.PasvPort: Boolean;
 var
+  Drop: Boolean;
   Gone: Boolean = False;
   Outer: PBoolean;
 
@@ -1209,11 +1221,14 @@ var
 begin
   Outer := FGone;
   FGone := @Gone;
+  Drop := FDropInput;
+  FDropInput := False;
   try
     // arti-studio: the one of the last transfer may still be there, and its end would be taken for the one of this
     FData.Disconnect(True);
     FDataComes := False;
-    if Gone then
+    FDataFailed := False;
+    if Gone or FDropInput then
       Exit;
 
     if FTransferMethod = ftActive then begin
@@ -1230,10 +1245,11 @@ begin
       FControl.SendMessage('PASV' + FLE);
     end;
   finally
-    Result := not Gone;
-    if Result then
-      FGone := Outer
-    else if Assigned(Outer) then
+    Result := not Gone and not FDropInput;
+    if not Gone then begin
+      FGone := Outer;
+      FDropInput := FDropInput or Drop;
+    end else if Assigned(Outer) then
       Outer^ := True;
   end;
 end;
@@ -1492,6 +1508,7 @@ end;
 
 function TLFTPClient.Rename(const FromName, ToName: string): Boolean;
 var
+  Drop, Again: Boolean;
   Gone: Boolean = False;
   Outer: PBoolean;
 begin
@@ -1501,15 +1518,19 @@ begin
     FStatusFlags[fsRNFR] := False;
     Outer := FGone;
     FGone := @Gone;
+    Drop := FDropInput;
+    FDropInput := False;
     try
       FControl.SendMessage('RNFR ' + FromName + FLE);
     finally
-      if not Gone then
-        FGone := Outer
-      else if Assigned(Outer) then
+      if not Gone then begin
+        FGone := Outer;
+        Again := FDropInput;
+        FDropInput := Again or Drop;
+      end else if Assigned(Outer) then
         Outer^ := True;
     end;
-    if Gone then // arti-studio: in the event of an error
+    if Gone or Again then // arti-studio: freed in the event of an error, or connected again
       Exit(True);
 
     FStatus.Insert(MakeStatusRec(fsRNTO, '', ''));

@@ -153,6 +153,7 @@ type
     FAlone: Boolean; // arti-studio: nothing goes out behind the last command before its answer, see CanContinue
     FGone: PBoolean; // arti-studio: tells whoever calls an event that it has freed the client
    protected
+    function IsOld(aSocket: TLSocket): Boolean;
     procedure OnEr(const msg: string; aSocket: TLSocket);
     procedure OnRe(aSocket: TLSocket);
     procedure OnCo(aSocket: TLSocket);
@@ -398,9 +399,15 @@ begin
   inherited Destroy;
 end;
 
+// arti-studio: after Disconnect(False) a connection ends later, and what it still says is nothing of the next one
+function TLSMTPClient.IsOld(aSocket: TLSocket): Boolean;
+begin
+  Result := Assigned(aSocket) and Assigned(FConnection.Iterator) and (aSocket <> FConnection.Iterator);
+end;
+
 procedure TLSMTPClient.OnEr(const msg: string; aSocket: TLSocket);
 begin
-  if FailAll(aSocket, False) and Assigned(FOnError) then
+  if not IsOld(aSocket) and FailAll(aSocket, False) and Assigned(FOnError) then
     FOnError(msg, aSocket);
 end;
 
@@ -444,7 +451,7 @@ end;
 
 procedure TLSMTPClient.OnRe(aSocket: TLSocket);
 begin
-  if Assigned(FOnReceive) then
+  if not IsOld(aSocket) and Assigned(FOnReceive) then // TLTcp drops what is not read
     FOnReceive(aSocket);
 end;
 
@@ -456,7 +463,8 @@ end;
 
 procedure TLSMTPClient.OnDs(aSocket: TLSocket);
 begin
-  if Assigned(FOnDisconnect) then
+  // arti-studio: for what has gone out comes no answer any more. The program may connect again in one of these events.
+  if not IsOld(aSocket) and FailAll(aSocket, False) and not IsOld(aSocket) and Assigned(FOnDisconnect) then
     FOnDisconnect(aSocket);
 end;
 
@@ -601,6 +609,16 @@ procedure TLSMTPClient.EvaluateAnswer(const Ans: string);
         FOnFailure(FConnection.Iterator, aStatus);
     end;
   end;
+
+  // arti-studio: the program may free the stream in the event of the answer, also when the server has not waited for
+  // all of it. The server has to know where this mail ends, or it takes the next commands for a part of it.
+  procedure EndStream;
+  begin
+    if Assigned(FStream) then begin
+      FStream := nil;
+      AddToBuffer(StuffDots('', True) + CRLF + '.' + CRLF);
+    end;
+  end;
   
 var
   x: Integer;
@@ -699,6 +717,7 @@ begin
 
       ssData: case x of
                 200..299: begin
+                            EndStream;
                             Eventize(FStatus.First.Status, True);
                           end;
                 300..399: begin
@@ -711,6 +730,7 @@ begin
               else        begin
                             FDataBuffer := '';
                             FDataStream := nil;
+                            EndStream;
                             Eventize(FStatus.First.Status, False);
                           end;
               end;
@@ -981,6 +1001,7 @@ var
   i: Integer;
   lTo: string = '';
   lList: TStringList;
+  Drop: Boolean;
   Gone: Boolean = False;
   Outer: PBoolean;
 begin
@@ -989,6 +1010,8 @@ begin
 
   Outer := FGone;
   FGone := @Gone;
+  Drop := FDropInput;
+  FDropInput := False;
   lList := TStringList.Create; // arti-studio: an event may send a mail, so each has a list of its own
   try
     lList.CommaText := StringReplace(Recipients, ' ', ',', [rfReplaceAll]);
@@ -999,19 +1022,22 @@ begin
       CheckArgument(lList[i]); // arti-studio: before the first command goes out
       if i > 0 then
         lTo := lTo + ',' + CRLF + ' '; // arti-studio: one line for each, or the header becomes too long
-      lTo := lTo + lList[i];
+      lTo := lTo + FoldMimeHeaderText(lList[i]);
     end;
     Mail(From);
+    // arti-studio: in the event of an error the program may free this, or connect again. The new connection gets
+    // nothing of this mail.
     for i := 0 to lList.Count-1 do
-      if not Gone then // arti-studio: in the event of an error
+      if not Gone and not FDropInput then
         Rcpt(lList[i]);
-    if not Gone then
-      StartData('From: ' + From + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
+    if not Gone and not FDropInput then
+      StartData('From: ' + FoldMimeHeaderText(From) + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
   finally
     lList.Free;
-    if not Gone then
-      FGone := Outer
-    else if Assigned(Outer) then
+    if not Gone then begin
+      FGone := Outer;
+      FDropInput := FDropInput or Drop;
+    end else if Assigned(Outer) then
       Outer^ := True;
   end;
 end;
