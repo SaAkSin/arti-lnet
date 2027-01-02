@@ -48,6 +48,9 @@ type
     FHeaderPos: integer;
     FContentLength: integer;
     FBufferStart: integer; // arti-studio: of this request, as FCGI_GET_VALUES may come before it
+    FParamsEnd: integer;   // arti-studio: the program may begin when it has the buffer up to here
+    FAsks: boolean;        // arti-studio: FCGI_GET_VALUES is in the buffer before this request
+    FRepeatable: boolean;  // arti-studio: of a method that may be carried out twice
     FInputSize: integer;   // arti-studio: what is missing of the input record that was begun
     FInputDone: boolean;
     FQueued: boolean;      // arti-studio: in the list of TLFastCGIClient.FSendRequest
@@ -75,6 +78,7 @@ type
     procedure DoOutput;
     procedure DoStderr;
     procedure DropBuffer;
+    procedure DropGetValues;
     procedure EndRequest;
     procedure FillInput;
     procedure RewindBuffer;
@@ -136,6 +140,8 @@ type
     FInConnect: boolean;
     FNewRequest: TLFastCGIRequest; // arti-studio: nobody has its events yet
     FParsing: boolean;
+    FValuesAsked: boolean; // arti-studio: in this connection
+    FValuesLost: integer;  // arti-studio: how often the connection ended instead of an answer
     FValuesKnown: boolean;
 
     procedure ConnectEvent(ASocket: TLHandle); override;
@@ -345,13 +351,32 @@ begin
   FInputSize := 0;
 end;
 
-// arti-studio: whether the program cannot have begun with this request when the connection ends.
-// PHP closes it after it has answered FCGI_GET_VALUES, and a kept connection may end at any time.
+// arti-studio: whether a request may be sent once more when the connection ends. PHP closes it
+// after it has answered FCGI_GET_VALUES, and a kept connection may end at any time. But the program
+// may have done what the request says before the connection ended, and an order must not be carried
+// out twice.
 function TLFastCGIRequest.CanResend: boolean;
 begin
   Result := not FFailed and not FRetried and not FSent and not FAnswered
-    and ((FBufferSendPos < FBuffer.Pos-FBuffer.Memory) or (FBufferStart > 0)
-      or (FClient.RequestsSent > 1));
+    and ((FBufferSendPos < FParamsEnd)
+      or (FRepeatable and (FAsks or (FClient.RequestsSent > 1))));
+end;
+
+// arti-studio: a request that cannot be sent again does not go behind FCGI_GET_VALUES, as the
+// connection may end after it. Another request asks.
+procedure TLFastCGIRequest.DropGetValues;
+var
+  lSize: integer;
+begin
+  if not FAsks or (FBufferSendPos > 0) then exit;
+  lSize := FBuffer.Pos-FBuffer.Memory-FBufferStart;
+  Move(FBuffer.Memory[FBufferStart], FBuffer.Memory^, lSize);
+  FBuffer.Pos := FBuffer.Memory+lSize;
+  Dec(FParamsEnd, FBufferStart);
+  FBufferStart := 0;
+  FHeaderPos := -1;
+  FAsks := false;
+  FClient.FValuesAsked := false;
 end;
 
 // arti-studio: gives nothing when the output of another request is there
@@ -473,6 +498,9 @@ var
   lNameLen: TLFastCGIStringSize;
   lValueLen: TLFastCGIStringSize;
 begin
+  if AName = 'REQUEST_METHOD' then
+    FRepeatable := (AValue = 'GET') or (AValue = 'HEAD') or (AValue = 'OPTIONS') or (AValue = 'PUT')
+      or (AValue = 'DELETE');
   FillFastCGIStringSize(AName, lNameLen);
   FillFastCGIStringSize(AValue, lValueLen);
   AddContent(AReqType, @lNameLen.SizeBuf[0], lNameLen.Size);
@@ -485,6 +513,8 @@ procedure TLFastCGIRequest.SendGetValues;
 var
   lRequestID: integer;
 begin
+  FAsks := true;
+  FClient.FValuesAsked := true;
   { management record type has request id 0 }
   lRequestID := ID;
   ID := 0;
@@ -505,6 +535,7 @@ var
 begin
   { nobody wants it }
   if FFailed then exit(ASize);
+  DropGetValues;
   Result := 0;
   while Result < ASize do
   begin
@@ -513,26 +544,6 @@ begin
       lSize := ASize-Result;
       if lSize > MaxContent then
         lSize := MaxContent;
-      if (FBufferStart > 0) and not FRetried and not FAnswered then
-      begin
-        // arti-studio: see CanResend. Small input can be sent again, and more of it waits.
-        if FBuffer.Pos-FBuffer.Memory+lSize <= DataBufferSize then
-        begin
-          FHeader.ReqType := FCGI_STDIN;
-          SetContentLength(lSize);
-          AppendString(FBuffer, @FHeader, sizeof(FHeader));
-          AppendString(FBuffer, ABuffer+Result, lSize);
-          AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
-          Inc(Result, lSize);
-          continue;
-        end;
-        if not FClient.FValuesKnown then
-        begin
-          if SendPrivateBuffer then
-            FClient.AddToSendQueue(Self);
-          exit;
-        end;
-      end;
       FInputSize := lSize;
       FHeader.ReqType := FCGI_STDIN;
       SetContentLength(FInputSize);
@@ -621,6 +632,9 @@ end;
 procedure TLFastCGIRequest.DoneParams;
 begin
   SendEmptyRec(FCGI_PARAMS);
+  FParamsEnd := FBuffer.Pos-FBuffer.Memory;
+  if not FRepeatable then
+    DropGetValues;
 end;
 
 procedure TLFastCGIRequest.DoneInput;
@@ -772,6 +786,12 @@ begin
       if AResend and FRequests[I].CanResend then
       begin
         needReconnect := true;
+        // arti-studio: this program does not like the question, and it is not asked again
+        if FRequests[I].FAsks and not FValuesKnown then
+        begin
+          Inc(FValuesLost);
+          FValuesKnown := FValuesLost = 2;
+        end;
         FRequests[I].FRetried := true;
         FRequests[I].FBufferSendPos := FRequests[I].FBufferStart;
         AddToSendQueue(FRequests[I]);
@@ -862,9 +882,6 @@ begin
       FillChar(FRequests[FRequestsCount], sizeof(TLFastCGIRequest)*(lMaxReqs-FRequestsCount), 0);
     FRequestsCount := lMaxReqs;
   end;
-  { input may wait for this }
-  if (FSendRequest <> nil) and (Iterator <> nil) then
-    Iterator.IgnoreWrite := false;
 end;
 
 // arti-studio: it stays in the buffer until the request wants it
@@ -904,19 +921,6 @@ procedure TLFastCGIClient.HandleSend(ASocket: TLSocket);
 var
   lRequest: TLFastCGIRequest;
 begin
-  // arti-studio: PHP may have closed the connection, see CanResend, and some eventers tell of that
-  // later. Input that was sent cannot be sent again.
-  if (FSendRequest <> nil) and (FSendRequest.FBufferStart > 0) then
-  begin
-    HandleReceive(nil);
-    if not Connected then
-    begin
-      if FState in [fsHeader, fsData, fsFlush] then
-        FailRequests(true);
-      exit;
-    end;
-  end;
-
   while FSendRequest <> nil do
   begin
     lRequest := FSendRequest;
@@ -1108,8 +1112,7 @@ begin
   FContentLength := 0;
   FPaddingLength := 0;
   FRequest := FRequests[0];
-  if not FValuesKnown and FRequest.Active and (FRequest.FBuffer.Pos = FRequest.FBuffer.Memory) then
-    FRequest.SendGetValues;
+  FValuesAsked := false;
   FInConnect := true;
   Result := inherited Connect(FPool.Host, FPool.Port);
   FInConnect := false;
@@ -1119,6 +1122,10 @@ end;
 
 function TLFastCGIClient.BeginRequest(AType: integer): TLFastCGIRequest;
 begin
+  // arti-studio: the program may have ended the connection since the last request, and what is sent
+  // now would be lost
+  if (FState = fsHeader) and Connected and not FParsing and not Busy(nil) then
+    HandleReceive(nil);
   // arti-studio: it was lost while something was sent, and DisconnectEvent has not come yet
   if (FState in [fsHeader, fsData, fsFlush]) and not Connected then
     FailRequests(true);
@@ -1145,6 +1152,9 @@ begin
   Result.FAnswered := false;
   Result.FRetried := false;
   Result.FFailed := false;
+  Result.FAsks := false;
+  Result.FRepeatable := false;
+  Result.FParamsEnd := high(Result.FParamsEnd);
 
   // arti-studio: began again while it was connecting
   if FState = fsIdle then
@@ -1154,6 +1164,10 @@ begin
     FNewRequest := nil;
   end;
 
+  // arti-studio: was only asked in a new connection
+  if not FValuesKnown and not FValuesAsked and not Result.FFailed
+    and (Result.FBuffer.Pos = Result.FBuffer.Memory) then
+    Result.SendGetValues;
   Result.SendBeginRequest(AType);
   Inc(FRequestsSent);
 end;

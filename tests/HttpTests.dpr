@@ -866,6 +866,8 @@ begin
     Ask(Request('POST /echo/', 'Transfer-Encoding: chunked' + CRLF) + '5;a=b' + CRLF + 'hello' + CRLF +
       '0' + CRLF + 'Host: b' + CRLF + 'Something odd' + CRLF + CRLF, '5 hello echo/', 'chunks');
     CheckEquals(1, HowOften('HTTP/1.1 ', Peer.Got), 'one answer to a trailer');
+    for Text in TStringArray.Create('DELETE', 'PUT', 'PATCH', 'OPTIONS', 'POST') do
+      Ask(Request(Text + ' /echo/', 'Content-Length: 5' + CRLF) + 'hello', '5 hello echo/', 'the method ' + Text);
     Ask(Request('GET http://a/small.txt'), 'small', 'a whole address');
     Ask(Request('GET /small.txt', 'If-Modified-Since: Sun, 99 Nov 1994 08:49:37 GMT' + CRLF), 'small',
       'a date that does not exist');
@@ -1777,7 +1779,8 @@ type
     Requests: array of TAppRequest;
     Values: string;       // what it answers to FCGI_GET_VALUES
     Asked: Integer;       // how often
-    Likes: string;        // php: ends the connection after it has answered that
+    Likes: string;        // php: ends the connection after it has answered that; close: ends it
+                          // instead; silence: says nothing to it
     Manual: Boolean;      // the test answers
     Accepts, Closes: Integer;
     Errors: string;
@@ -1999,8 +2002,9 @@ begin
     Inc(Asked);
     if (Id <> 0) or (Pos('FCGI_MAX_REQS', Text) = 0) then
       Errors := Errors + 'wrong question; ';
-    SendRecord(Peer.Socket, FCGI_GET_VALUES_RESULT, 0, Values, 3);
-    if Likes = 'php' then
+    if (Likes = '') or (Likes = 'php') then
+      SendRecord(Peer.Socket, FCGI_GET_VALUES_RESULT, 0, Values, 3);
+    if (Likes = 'php') or (Likes = 'close') then
     begin
       Peer.Socket.Disconnect;
       Peer.Socket := nil;
@@ -2479,38 +2483,134 @@ begin
   end;
 end;
 
-{ PHP ends the connection after it has answered what it can do. }
+{ PHP ends the connection after it has answered what it can do. Other programs may end it at once, or
+  say nothing. What cannot be sent again does not come behind this question. }
 procedure TestFastCGIPhp;
 const
   Chunked_End = CRLF + '0' + CRLF + CRLF;
-  Sizes: array[1..4] of Integer = (0, 10, 50000, 2000000);
+  Sizes: array[1..4] of Integer = (0, 10, 70000, 2000000);
+  Kinds: array[1..3] of string = ('php', 'close', 'silence');
+  Rounds: array[1..3] of Integer = (1, 2, 2);
+  { One that has ended the connection twice is not asked anymore. }
+  Questions: array[1..3] of Integer = (1, 2, 3);
 var
   Server: TAppServer;
   Peer: TEnd;
-  I: Integer;
+  I, Kind, Round: Integer;
   Big: string;
 begin
   SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
   Big := LongText(2000000);
-  for I := 1 to 4 do
-  begin
-    Fresh;
-    Server := TAppServer.Create;
-    Server.App.Likes := 'php';
-    Peer := TEnd.Connect(Server.Port);
-    try
-      Peer.Send(Request('POST /a.php?echo', Format('Content-Length: %d' + CRLF, [Sizes[I]])) +
-        Copy(Big, 1, Sizes[I]));
-      Check(WaitFor(Peer, Chunked_End), Format('a first request with %d bytes', [Sizes[I]]));
-      CheckSame(Format('%d %s', [Sizes[I], Copy(Big, 1, Sizes[I])]), Unchunk(Peer.Got), 'its answer');
-      CheckEquals(2, Server.App.Accepts, 'connections');
-      CheckEquals(1, Server.App.Asked, 'questions');
-      CheckEquals('', Server.App.Errors, 'what the program complains about');
-    finally
-      Peer.Free;
-      Server.Free;
-      Done;
+  for Kind := 1 to 3 do
+    for I := 1 to 4 do
+    begin
+      Fresh;
+      Server := TAppServer.Create;
+      Server.App.Likes := Kinds[Kind];
+      Peer := TEnd.Connect(Server.Port);
+      try
+        for Round := 1 to Rounds[Kind] do
+        begin
+          Peer.Got := '';
+          Peer.Send(Request('POST /a.php?echo', Format('Content-Length: %d' + CRLF, [Sizes[I]])) +
+            Copy(Big, 1, Sizes[I]));
+          Check(WaitFor(Peer, Chunked_End), Format('%s: a request with %d bytes', [Kinds[Kind], Sizes[I]]));
+          CheckSame(Format('%d %s', [Sizes[I], Copy(Big, 1, Sizes[I])]), Unchunk(Peer.Got), 'its answer');
+          CheckEquals(Round * 2 - 1, Length(Server.App.Requests), Kinds[Kind] + ': it has come once');
+          CheckEquals(Round - 1, Server.App.Asked, Kinds[Kind] + ': questions before it');
+          Peer.Got := '';
+          Peer.Send(Request('GET /a.php?300'));
+          Check(WaitFor(Peer, Chunked_End), Kinds[Kind] + ': a request that can be sent again');
+          CheckEquals(LongText(300), Unchunk(Peer.Got), 'its body');
+          CheckEquals(Round, Server.App.Asked, Kinds[Kind] + ': questions');
+        end;
+        Peer.Got := '';
+        Peer.Send(Request('GET /a.php?300'));
+        Check(WaitFor(Peer, Chunked_End), Kinds[Kind] + ': the last request');
+        CheckEquals(Questions[Kind], Server.App.Asked, Kinds[Kind] + ': all questions');
+        CheckEquals('', Server.App.Errors, 'what the program complains about');
+      finally
+        Peer.Free;
+        Server.Free;
+        Done;
+      end;
     end;
+end;
+
+{ The program has got a request and ends before it answers. It may have carried it out, so an order is
+  not sent again. }
+procedure TestFastCGITwice;
+const
+  Chunked_End = CRLF + '0' + CRLF + CRLF;
+var
+  Server: TAppServer;
+  App: TApp;
+  Peer: TEnd;
+  Method, Text: string;
+  Kept: Boolean;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  for Kept := False to True do
+    for Method in TStringArray.Create('POST', 'POST 10', 'GET', 'PUT') do
+    begin
+      if Method = 'POST 10' then
+        Text := Request('POST /a.php', 'Content-Length: 10' + CRLF) + '1234567890'
+      else
+        Text := Request(Method + ' /a.php');
+      Fresh;
+      Server := TAppServer.Create;
+      Server.Files.Methods := Server.Files.Methods + [hmPut];
+      Server.Fcgi.Pool.MaxRequestsConn := 1000;
+      App := Server.App;
+      Peer := TEnd.Connect(Server.Port);
+      try
+        if Kept then
+        begin
+          Peer.Send(Request('GET /a.php'));
+          Check(WaitFor(Peer, Chunked_End), 'a request before');
+          Peer.Got := '';
+        end;
+        App.Manual := True;
+        Peer.Send(Text);
+        Check(WaitRequests(App, Ord(Kept) + 1), Method + ': it comes');
+        App.Close(High(App.Requests));
+        if Pos('POST', Method) = 1 then
+        begin
+          Check(WaitFor(Peer, ' 500 '), Method + ': nobody knows what has happened');
+          CheckEquals(Ord(Kept) + 1, Length(App.Requests), Method + ': it has come once');
+          Continue;
+        end;
+        { Others may come twice, but not more often. }
+        Check(WaitRequests(App, Ord(Kept) + 2), Method + ': once more');
+        App.Close(High(App.Requests));
+        Check(WaitFor(Peer, ' 500 '), Method + ': the end of it');
+        CheckEquals(Ord(Kept) + 2, Length(App.Requests), Method + ': it has come twice');
+      finally
+        Peer.Free;
+        Server.Free;
+        Done;
+      end;
+    end;
+  { The program has ended a kept connection, and the order comes before the server has heard of that. }
+  Fresh;
+  Server := TAppServer.Create;
+  Server.Fcgi.Pool.MaxRequestsConn := 1000;
+  App := Server.App;
+  Peer := TEnd.Connect(Server.Port);
+  try
+    Peer.Send(Request('GET /a.php'));
+    Check(WaitFor(Peer, Chunked_End), 'a request before the end');
+    Settle(10);
+    App.Close(0);
+    Peer.Got := '';
+    Peer.Send(Request('POST /a.php', 'Content-Length: 5' + CRLF) + 'hello');
+    Check(WaitFor(Peer, Chunked_End), 'an order after the end');
+    CheckEquals('5 hello', Unchunk(Peer.Got), 'its answer');
+    CheckEquals('', App.Errors, 'what the program complains about');
+  finally
+    Peer.Free;
+    Server.Free;
+    Done;
   end;
 end;
 
@@ -2707,6 +2807,7 @@ begin
   Run('FastCGI with one connection', TestFastCGIKept);
   Run('FastCGI with two uploads at once', TestFastCGITwoUploads);
   Run('FastCGI like PHP', TestFastCGIPhp);
+  Run('FastCGI and orders', TestFastCGITwice);
   Run('FastCGI without a program', TestFastCGINone);
   {$ifdef UNIX}
   Run('FastCGI with a program that the server starts', TestSpawn);
