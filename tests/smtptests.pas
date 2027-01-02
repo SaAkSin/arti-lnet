@@ -903,7 +903,7 @@ procedure TestFreeWhileSending;
     Server.Deaf := True;
     Mailer.Smtp.Ehlo('not read');
     Settle(3);
-    Server.Socket.Disconnect(True); // resets the connection, as there is something to read
+    CutOff(Server.Socket);
     Mailer.Doing := doFree;
     Mailer.DoOn := Event;
     case Command of
@@ -1019,7 +1019,7 @@ begin
   Server.Deaf := True;
   Mailer.Smtp.Connection.SendMessage('not read');
   Settle(3);
-  Server.Socket.Disconnect(True); // resets the connection, as there is something to read
+  CutOff(Server.Socket);
   Mailer.Log := '';
   Mailer.DoOn := 'error';
   Mailer.Doing := doConnect;

@@ -7461,7 +7461,7 @@ index cc6003c..19c95af 100644
  
 +end.
 diff --git a/src/lnetssl.pp b/src/lnetssl.pp
-index b664abb..792ae52 100644
+index b664abb..0ba308b 100644
 --- a/src/lnetssl.pp
 +++ b/src/lnetssl.pp
 @@ -18,6 +18,9 @@ type
@@ -7661,8 +7661,7 @@ index b664abb..792ae52 100644
      SslFree(FSSL);
 +    FSSL := nil;
 +  end;
- 
--  FSSL := SSLNew(FSSLContext);
++
 +  // arti-studio: the session may have made another context since InitHandle, or none yet, or be gone
 +  if Assigned(FConnection) then begin
 +    FSSLContext := nil;
@@ -7676,7 +7675,8 @@ index b664abb..792ae52 100644
 +        end;
 +      end;
 +  end;
-+
+ 
+-  FSSL := SSLNew(FSSLContext);
 +  if Assigned(FSSLContext) then
 +    FSSL := SSLNew(FSSLContext);
    if not Assigned(FSSL) then begin
@@ -8150,15 +8150,38 @@ index b664abb..792ae52 100644
    case aSocket.FSSLStatus of
      slNone        : HandleNone;
      slActivateTLS,
-@@ -607,7 +873,7 @@ begin
+@@ -607,10 +873,30 @@ begin
      slShutdown    : raise Exception.Create('Got ConnectEvent or AcceptEvent on socket with ssShutdown status');
    end;
    
 -  Result := aSocket.SSLStatus = slNone;
 +  Result := aSocket.ConnectionStatus = scConnected;
++end;
++
++{$ifdef DARWIN}
++{ arti-studio: LibreSSL of macOS gives its two libraries different numbers, but the unit OpenSSL loads two with the
++  same one. Then libssl writes its errors into a libcrypto that is not the one read here: the errors have no text,
++  and as nobody clears them, one connection ends the others. Does nothing when the program has loaded them already. }
++procedure LoadLibreSSLPair;
++const
++  PAIRS: array[0..4, 0..1] of string[2] = (('48', '46'), ('46', '44'), ('44', '42'), ('43', '41'), ('35', '35'));
++var
++  i: Integer;
++begin
++  if LibreSSLSupport = lssFirst then
++    for i := Low(PAIRS) to High(PAIRS) do
++      if InitSSLInterface('libssl.' + PAIRS[i, 0] + '.dylib', 'libcrypto.' + PAIRS[i, 1] + '.dylib') then
++        Exit;
  end;
++{$endif}
  
  initialization
++  {$ifdef DARWIN}
++  LoadLibreSSLPair;
++  {$endif}
+   SslLibraryInit;
+   SslLoadErrorStrings;
+ 
 diff --git a/src/lprocess.pp b/src/lprocess.pp
 index 4f7dc52..d3c0c3c 100644
 --- a/src/lprocess.pp

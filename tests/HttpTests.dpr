@@ -332,6 +332,19 @@ begin
   until GetTickCount64 - Start > Time;
 end;
 
+{ Until the end has a connection that it can use, and the one with this number if it is a server }
+function WaitReady(Peer: TEnd; Number: Integer = 0; Time: Integer = MaxWait): Boolean;
+var
+  Start: QWord;
+begin
+  Start := GetTickCount64;
+  repeat
+    Result := Peer.Ready and (Peer.Accepts >= Number);
+    if Result then Exit;
+    Loop.CallAction;
+  until GetTickCount64 - Start > Time;
+end;
+
 function WaitLog(Client: TClient; const Text: string; Time: Integer = MaxWait): Boolean;
 var
   Start: QWord;
@@ -1299,7 +1312,7 @@ begin
     begin
       FreeAndNil(Peer);
       Peer := TEnd.Connect(Server.Port, Mine);
-      Settle(20);
+      Check(WaitReady(Peer), Kind + ': the connection');
       Peer.Send('GET ' + Kind + CRLF + 'Host: a' + CRLF + 'Connection: close' + CRLF +
         'Content-Length: 30000000' + CRLF + CRLF + Input);
       { He has more to send as long as the connection is there, and reads a bit now and then. }
@@ -1586,6 +1599,7 @@ begin
     Client.Ask('/seventh');
     Check(WaitFor(Web, '/seventh'), 'the seventh request');
     Web.Send(Ok + 'Connection: close' + CRLF + Two);
+    Check(WaitReady(Web, 2), 'a second connection');
     Check(WaitFor(Web, '/eighth'), 'the eighth request');
     CheckEquals(2, Web.Accepts, 'another connection');
     Web.Send(Ok + Two);
@@ -1601,6 +1615,7 @@ begin
     Client.Log := '';
     Web.Got := '';
     Client.Ask('/ninth');
+    Check(WaitReady(Web, 3), 'a third connection');
     Check(WaitFor(Web, '/ninth'), 'the ninth request');
     Web.SendAndClose(Ok + Two);
     WaitLog(Client, 'disconnect');
@@ -1641,6 +1656,7 @@ begin
         Web.Send(Ok + 'Connection: close' + CRLF + Two)
       else
         Web.SendAndClose(Ok + CRLF + 'up to the end');
+      Check(WaitReady(Web, 2), 'a second connection');
       Check(WaitFor(Web, '/3'), 'three');
       CheckEquals('headers done200 error ', Client.Log, 'the one in between is lost');
       Check(Client.Failed = ceIncompleteResponse, 'why');
@@ -1672,6 +1688,7 @@ begin
     Web.Got := '';
     Web.Closes := 0;
     Client.Ask('/4');
+    Check(WaitReady(Web, 2), 'a second connection');
     Check(WaitFor(Web, '/4'), 'a request on a new connection');
     Client.Http.Disconnect(False);
     Web.Send(Ok + Two + Ok + Two);
@@ -1712,6 +1729,7 @@ begin
     Web.Closes := 0;
     Client.Stops := True;
     Client.Ask('/1');
+    Check(WaitReady(Web, 2), 'a second connection');
     Check(WaitFor(Web, '/1'), 'a request on a new connection');
     Client.Ask('/2');
     Check(WaitFor(Web, '/2'), 'the next request');

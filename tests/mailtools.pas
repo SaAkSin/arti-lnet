@@ -83,9 +83,13 @@ procedure Add(var Text, Rest: string; const Line: string);
 procedure Pump;
 function Going(Done: Boolean): Boolean;
 procedure Settle(Count: Integer = 30);
+procedure CutOff(Socket: TLSocket);
 procedure RunOne(const Name: string; Test: TProcedure);
 
 implementation
+
+type
+  TOpenSocket = class(TLSocket); // for what is protected
 
 var
   Deadline: QWord;
@@ -171,6 +175,14 @@ begin
     Pump;
     Dec(Count);
   end;
+end;
+
+{ Closes the connection without a word to the other side. As there is something to read, its next message ends in an
+  error. After shutdown, which Disconnect(True) calls as well, macOS would have thrown the text away, and the other
+  side would see a normal end. }
+procedure CutOff(Socket: TLSocket);
+begin
+  TOpenSocket(Socket).HardDisconnect(True);
 end;
 
 { TPeer }

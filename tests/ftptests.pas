@@ -1527,7 +1527,7 @@ procedure TestTelnetFree;
     for i := 1 to 20 do
       s := s + #255#253#1'text';
     Server.Socket.SendMessage(s);
-    Server.Socket.Disconnect(True);
+    CutOff(Server.Socket);
     if not Answer then
       Client.Telnet.SendMessage('hello');
     while Going(not Assigned(Client.Telnet)) do;

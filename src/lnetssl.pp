@@ -876,7 +876,27 @@ begin
   Result := aSocket.ConnectionStatus = scConnected;
 end;
 
+{$ifdef DARWIN}
+{ arti-studio: LibreSSL of macOS gives its two libraries different numbers, but the unit OpenSSL loads two with the
+  same one. Then libssl writes its errors into a libcrypto that is not the one read here: the errors have no text,
+  and as nobody clears them, one connection ends the others. Does nothing when the program has loaded them already. }
+procedure LoadLibreSSLPair;
+const
+  PAIRS: array[0..4, 0..1] of string[2] = (('48', '46'), ('46', '44'), ('44', '42'), ('43', '41'), ('35', '35'));
+var
+  i: Integer;
+begin
+  if LibreSSLSupport = lssFirst then
+    for i := Low(PAIRS) to High(PAIRS) do
+      if InitSSLInterface('libssl.' + PAIRS[i, 0] + '.dylib', 'libcrypto.' + PAIRS[i, 1] + '.dylib') then
+        Exit;
+end;
+{$endif}
+
 initialization
+  {$ifdef DARWIN}
+  LoadLibreSSLPair;
+  {$endif}
   SslLibraryInit;
   SslLoadErrorStrings;
 
