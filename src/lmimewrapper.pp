@@ -51,6 +51,8 @@ type
     FEncodingStream: TStream;
     FOutputStream: TStream;
     FLocalStream: TBogusStream;
+    FColumn: Integer; // arti-studio: of the last line of base64
+    function TakeEncoded(const IsEnd: Boolean): string;
     function RecalculateSize(const OriginalSize: Integer): Integer;
     function GetSize: Integer; virtual; abstract;
     procedure SetDescription(const AValue: string);
@@ -194,6 +196,7 @@ uses
 
 const
   SMimeType: array[TMimeType] of string = ('mixed', 'alternative');
+  MAX_COLUMN = 76;
   
 function EncodingToStr(const Encoding: TMimeEncoding): string;
 begin
@@ -229,6 +232,45 @@ begin
                else
                  Result := ((OriginalSize + 3) div 3) * 4; // add "padding" trupplet
   end;
+
+  if FEncoding = meBase64 then
+    Result := Result + (FColumn + Result - 1) div MAX_COLUMN * Length(CRLF);
+end;
+
+// arti-studio: what has been encoded, in lines that are not longer than RFC 2045 allows
+function TMimeSection.TakeEncoded(const IsEnd: Boolean): string;
+var
+  s: string;
+  i, n: Integer;
+begin
+  if IsEnd then begin
+    FEncodingStream.Free; // to fill in the last bit
+    FEncodingStream := nil;
+  end;
+
+  SetLength(s, FLocalStream.Size);
+  if Length(s) > 0 then
+    SetLength(s, FLocalStream.Read(s[1], Length(s)));
+
+  SetLength(Result, Length(s) + (FColumn + Length(s)) div MAX_COLUMN * Length(CRLF));
+  n := 0;
+  for i := 1 to Length(s) do begin
+    if FColumn = MAX_COLUMN then begin
+      Result[n + 1] := CRLF[1];
+      Result[n + 2] := CRLF[2];
+      Inc(n, 2);
+      FColumn := 0;
+    end;
+    Inc(n);
+    Result[n] := s[i];
+    Inc(FColumn);
+  end;
+  SetLength(Result, n);
+
+  if IsEnd then begin
+    Result := Result + CRLF;
+    CreateEncodingStream;
+  end;
 end;
 
 procedure TMimeSection.SetDescription(const AValue: string);
@@ -256,6 +298,7 @@ end;
 
 procedure TMimeSection.CreateEncodingStream;
 begin
+  FColumn := 0;
   case FEncoding of
     me8bit   : FEncodingStream := nil;
     meBase64 : FEncodingStream := TBase64EncodingStream.Create(FLocalStream);
@@ -269,7 +312,7 @@ begin
   Result := Result + 'Content-Disposition: ' + DispositionToStr(FDisposition) + CRLF;
 
   if Length(FDescription) > 0 then
-    Result := Result + 'Content-Description: ' + FDescription + CRLF;
+    Result := Result + 'Content-Description: ' + EncodeMimeHeaderText(FDescription) + CRLF;
     
   Result := Result + CRLF;
 end;
@@ -332,8 +375,8 @@ procedure TMimeSection.Reset;
 begin
   FActivated := False;
   FBuffer := '';
-  FLocalStream.Reset;
   SetEncoding(FEncoding);
+  FLocalStream.Reset; // arti-studio: the old encoding stream has written its rest there
 end;
 
 { TMimeTextSection }
@@ -363,15 +406,7 @@ begin
   if Assigned(FEncodingStream) then begin
     n := FEncodingStream.Write(s[1], Length(s));
     Delete(FData, 1, n);
-
-    if Length(FData) = 0 then begin
-      FEncodingStream.Free; // to fill in the last bit
-      CreateEncodingStream;
-      FLocalStream.Write(CRLF[1], Length(CRLF));
-    end;
-    
-    SetLength(s, FLocalStream.Size);
-    SetLength(s, FLocalStream.Read(s[1], Length(s)));
+    s := TakeEncoded(Length(FData) = 0);
   end else begin
     Delete(FData, 1, n);
     if Length(FData) = 0 then
@@ -475,14 +510,7 @@ begin
     if n < Length(s) then
       FStream.Position := FStream.Position - (n - Length(s));
       
-    if FStream.Size - FStream.Position = 0 then begin
-      FEncodingStream.Free; // to fill in the last bit
-      CreateEncodingStream;
-      FLocalStream.Write(CRLF[1], Length(CRLF));
-    end;
-      
-    SetLength(s, FLocalStream.Size);
-    SetLength(s, FLocalStream.Read(s[1], FLocalStream.Size));
+    s := TakeEncoded(FStream.Size - FStream.Position = 0);
   end else if FStream.Size - FStream.Position = 0 then
     s := s + CRLF;
 
@@ -815,14 +843,28 @@ begin
 end;
 
 function TMimeFileSection.GetHeader: string;
+var
+  i: Integer;
+  s: string;
+  Name: string = '';
 begin
+  // arti-studio: without the folder, and a name can have what would end the quoted text or the line
+  s := ExtractFileName(FFileName);
+  for i := 1 to Length(s) do
+    case s[i] of
+      '"', '\'      : Name := Name + '\' + s[i];
+      #0..#31, #127 : Name := Name + ' ';
+    else
+      Name := Name + s[i];
+    end;
+
   Result := 'Content-Type: ' + FContentType + CRLF;
   Result := Result + 'Content-Transfer-Encoding: ' + EncodingToStr(FEncoding) + CRLF;
   Result := Result + 'Content-Disposition: ' + DispositionToStr(FDisposition) +
-            '; filename="' + FFileName + '"' + CRLF;
+            '; filename="' + Name + '"' + CRLF;
 
   if Length(FDescription) > 0 then
-    Result := Result + 'Content-Description: ' + FDescription + CRLF;
+    Result := Result + 'Content-Description: ' + EncodeMimeHeaderText(FDescription) + CRLF;
     
   Result := Result + CRLF;
 end;
