@@ -124,13 +124,19 @@ begin
   {$endif}
 end;
 
-{ While one event of the socket is handled, there is no other. }
+{ While one event of the socket is handled, there is no other. None comes from one that is freed after
+  the event of another socket, which may show a message for a long time. }
 procedure TSocketWatch.Update;
+{$ifndef WINDOWS}
+var
+  Sleeps: Boolean;
+{$endif}
 begin
   {$ifndef WINDOWS}
   if FWatch = nil then Exit;
-  FWatch.SetReading(not FBusy and not FHandle.IgnoreRead);
-  FWatch.SetWriting(not FBusy and not FHandle.IgnoreWrite);
+  Sleeps := FBusy or FHandle.Freeing;
+  FWatch.SetReading(not Sleeps and not FHandle.IgnoreRead);
+  FWatch.SetWriting(not Sleeps and not FHandle.IgnoreWrite);
   {$endif}
 end;
 
@@ -141,7 +147,12 @@ var
   Size: TSockLen;
   InLoop: Boolean;
 begin
-  if FBusy or FHandle.Dispose then Exit;
+  if FBusy then Exit;
+  if FHandle.Dispose or FHandle.Freeing then
+  begin
+    Stop;
+    Exit;
+  end;
   { A handler may let go of all others. }
   Eventer := FEventer;
   Eventer.AddRef;
@@ -346,7 +357,7 @@ begin
     begin
       if not IsThere(TSocketWatch(Watches[I])) then Continue;
       Item := TSocketWatch(Watches[I]).FHandle;
-      if Item.Dispose or (Item.IgnoreRead and Item.IgnoreWrite) then Continue;
+      if Item.Dispose or Item.Freeing or (Item.IgnoreRead and Item.IgnoreWrite) then Continue;
       FD_ZERO(Reads);
       FD_ZERO(Writes);
       FD_ZERO(Errors);
