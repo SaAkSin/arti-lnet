@@ -45,6 +45,7 @@ type
   TLSMTPStatusRec = record
     Status: TLSMTPStatus;
     Args: array[1..2] of string;
+    Stream: TStream; // arti-studio: what comes after Args[1] with ssData
   end;
   
   { TLSMTPStatusFront }
@@ -143,8 +144,12 @@ type
     FDataBuffer: string; // intermediate wait buffer on DATA command
     FTempBuffer: string; // used independently from FBuffer for feature list
     FCharCount: Integer; // count of chars from last CRLF
-    FLineStart: Boolean; // arti-studio: for StuffDots
+    FAfterCR: Boolean; // arti-studio: for StuffDots
     FStream: TStream;
+    FDataStream: TStream; // arti-studio: waits with FDataBuffer
+    FInput: string; // arti-studio: the start of an answer whose line has not ended yet
+    FDropInput: Boolean; // arti-studio: the connection of the rest of the input is over
+    FGone: PBoolean; // arti-studio: tells EvaluateInput that an event has freed the client
    protected
     procedure OnEr(const msg: string; aSocket: TLSocket);
     procedure OnRe(aSocket: TLSocket);
@@ -152,16 +157,21 @@ type
     procedure OnDs(aSocket: TLSocket);
     procedure OnCs(aSocket: TLSocket);
    protected
-    function CanContinue(const aStatus: TLSMTPStatus; const Arg1, Arg2: string): Boolean;
+    function CanContinue(const aStatus: TLSMTPStatus; const Arg1, Arg2: string;
+                         aStream: TStream = nil): Boolean;
     
     function CleanInput(var s: string): Integer;
     
     procedure EvaluateServer;
     procedure EvaluateFeatures;
+    procedure EvaluateInput(const s: string);
     procedure EvaluateAnswer(const Ans: string);
     procedure ExecuteFrontCommand;
     
     function StuffDots(const s: string): string;
+    procedure StartData(const Msg: string; aStream: TStream);
+    procedure DoSendMail(const From, Recipients, Header, Msg: string; aStream: TStream);
+    procedure ClearBuffers;
     procedure AddToBuffer(s: string);
     procedure SendData(const FromStream: Boolean = False);
     function EncodeBase64(const s: string): string;
@@ -208,7 +218,11 @@ type
 implementation
 
 const
-  EMPTY_REC: TLSMTPStatusRec = (Status: ssNone; Args: ('', ''));
+  EMPTY_REC: TLSMTPStatusRec = (Status: ssNone; Args: ('', ''); Stream: nil);
+
+  // arti-studio: RFC 5321 allows 512 bytes in a line of an answer. What a server sends without an end is refused.
+  MAX_ANSWER = 8192;
+  MAX_FEATURES = 65536;
 
 {$i lcontainers.inc}
 
@@ -221,11 +235,20 @@ begin
   Result := STATAR[aStatus];
 end;
 
-function MakeStatusRec(const aStatus: TLSMTPStatus; const Arg1, Arg2: string): TLSMTPStatusRec;
+function MakeStatusRec(const aStatus: TLSMTPStatus; const Arg1, Arg2: string;
+                       aStream: TStream = nil): TLSMTPStatusRec;
 begin
   Result.Status := aStatus;
   Result.Args[1] := Arg1;
   Result.Args[2] := Arg2;
+  Result.Stream := aStream;
+end;
+
+// arti-studio: what comes after a line end would be a command of its own
+procedure CheckArgument(const s: string);
+begin
+  if (Pos(#13, s) > 0) or (Pos(#10, s) > 0) then
+    raise Exception.Create('An argument of an SMTP command has a line end');
 end;
 
 { TLSMTP }
@@ -360,6 +383,11 @@ destructor TLSMTPClient.Destroy;
 begin
   if FConnection.Connected then
     Quit;
+  if Assigned(FGone) then
+    FGone^ := True;
+  // arti-studio: closing the connection may still report an error, and OnEr needs what goes now
+  FConnection.OnError := nil;
+  FConnection.OnDisconnect := nil;
   FSL.Free;
   FStatus.Free;
   FCommandFront.Free;
@@ -368,10 +396,24 @@ begin
 end;
 
 procedure TLSMTPClient.OnEr(const msg: string; aSocket: TLSocket);
+var
+  Gone: Boolean = False;
+  Outer: PBoolean;
 begin
   if Assigned(FOnFailure) then begin
-    while not FStatus.Empty do
-      FOnFailure(aSocket, FStatus.Remove.Status);
+    Outer := FGone;
+    FGone := @Gone;
+    try
+      while not Gone and not FStatus.Empty do
+        FOnFailure(aSocket, FStatus.Remove.Status);
+    finally
+      if not Gone then
+        FGone := Outer
+      else if Assigned(Outer) then
+        Outer^ := True;
+    end;
+    if Gone then
+      Exit;
   end else
     FStatus.Clear;
 
@@ -402,32 +444,67 @@ begin
   SendData(FStatus.First.Status = ssData);
 end;
 
-function TLSMTPClient.CanContinue(const aStatus: TLSMTPStatus; const Arg1, Arg2: string): Boolean;
+function TLSMTPClient.CanContinue(const aStatus: TLSMTPStatus; const Arg1, Arg2: string;
+  aStream: TStream): Boolean;
 begin
+  if aStatus in [ssHelo, ssEhlo, ssMail, ssRcpt] then
+    CheckArgument(Arg1);
+
   Result := FPipeLine or FStatus.Empty;
   if not Result then
-    FCommandFront.Insert(MakeStatusRec(aStatus, Arg1, Arg2));
+    FCommandFront.Insert(MakeStatusRec(aStatus, Arg1, Arg2, aStream));
 end;
 
 function TLSMTPClient.CleanInput(var s: string): Integer;
 var
   i: Integer;
 begin
-  FSL.Text := s;
-
-  case FStatus.First.Status of // TODO: clear this to a proper place, the whole thing needs an overhaul
-    ssCon,
-    ssEhlo: FTempBuffer := FTempBuffer + UpperCase(s);
-  end;
-
-  if FSL.Count > 0 then
-    for i := 0 to FSL.Count - 1 do
-      if Length(FSL[i]) > 0 then EvaluateAnswer(FSL[i]);
+  EvaluateInput(s); // arti-studio: an event may free the client, so nothing of it is used after this
   s := StringReplace(s, CRLF, LineEnding, [rfReplaceAll]);
   i := Pos('PASS', s);
   if i > 0 then
     s := Copy(s, 1, i-1) + 'PASS';
   Result := Length(s);
+end;
+
+// arti-studio: an answer comes in pieces of any size. What is not a whole line yet waits for the next piece.
+procedure TLSMTPClient.EvaluateInput(const s: string);
+var
+  i, Start: Integer;
+  Lines, Line: string;
+  Gone: Boolean = False;
+  Outer: PBoolean;
+begin
+  Lines := FInput + s;
+  Start := 1;
+  FInput := '';
+  FDropInput := False;
+  Outer := FGone;
+  FGone := @Gone;
+  try
+    for i := 1 to Length(Lines) do
+      if Lines[i] in [#13, #10] then begin
+        Line := Copy(Lines, Start, i - Start);
+        Start := i + 1;
+        if Length(Line) > 0 then
+          EvaluateAnswer(Line);
+        if Gone or FDropInput then
+          Exit;
+      end;
+  finally
+    if not Gone then begin
+      FGone := Outer;
+      if not FDropInput then
+        FInput := Copy(Lines, Start, Length(Lines));
+    end else if Assigned(Outer) then
+      Outer^ := True;
+  end;
+
+  if Length(FInput) > MAX_ANSWER then begin
+    if Assigned(FConnection.Iterator) then
+      FConnection.Iterator.Disconnect(True);
+    OnEr('The answer of the server has no end', FConnection.Iterator);
+  end;
 end;
 
 procedure TLSMTPClient.EvaluateServer;
@@ -501,8 +578,16 @@ procedure TLSMTPClient.EvaluateAnswer(const Ans: string);
   
 var
   x: Integer;
+  Gone: PBoolean;
+  Alive: Boolean = False;
 begin
   x := GetNum;
+  Gone := FGone;
+  if not Assigned(Gone) then
+    Gone := @Alive;
+
+  if (FStatus.First.Status in [ssCon, ssEhlo]) and (Length(FTempBuffer) < MAX_FEATURES) then
+    FTempBuffer := FTempBuffer + UpperCase(Ans) + CRLF;
 
   if ValidResponse(Ans) and not FStatus.Empty then
     case FStatus.First.Status of
@@ -518,6 +603,8 @@ begin
                           end;
               else        begin
                             Eventize(FStatus.First.Status, False);
+                            if Gone^ then
+                              Exit;
                             Disconnect(False);
                             FFeatureList.Clear;
                             FTempBuffer := '';
@@ -527,8 +614,14 @@ begin
       ssStartTLS:
               case x of
                 200..299: begin
-                            Eventize(FStatus.First.Status, True);
+                            // arti-studio: TLS first, so that what the event sends is encrypted. What the server
+                            // has sent before, anybody on the way may have added. It must not count as an answer.
+                            FDropInput := True;
                             FConnection.Iterator.SetState(ssSSLActive);
+                            if Gone^ then
+                              Exit;
+                            if FStatus.First.Status = ssStartTLS then // OnEr takes it away
+                              Eventize(ssStartTLS, True);
                           end;
               else        begin
                             Eventize(FStatus.First.Status, False);
@@ -561,10 +654,12 @@ begin
                 200..299: begin
                             Eventize(FStatus.First.Status, True);
                           end;
-                300..399: begin
-                            AddToBuffer(FStatus.First.Args[1] + FStatus.First.Args[2] + CRLF);
+                300..399: if FAuthStep = 0 then begin
+                            AddToBuffer(FStatus.First.Args[1] + CRLF);
+                            Inc(FAuthStep);
                             SendData;
-                          end;
+                          end else
+                            Eventize(FStatus.First.Status, False);
               else        begin
                             Eventize(FStatus.First.Status, False);
                           end;
@@ -582,10 +677,13 @@ begin
                 300..399: begin
                             AddToBuffer(FDataBuffer);
                             FDataBuffer := '';
+                            FStream := FDataStream;
+                            FDataStream := nil;
                             SendData(True);
                           end;
               else        begin
                             FDataBuffer := '';
+                            FDataStream := nil;
                             Eventize(FStatus.First.Status, False);
                           end;
               end;
@@ -598,84 +696,91 @@ begin
                 Eventize(FStatus.First.Status, (x >= 200) and (x < 299));
 {                if Assigned(FOnDisconnect) then
                   FOnDisconnect(FConnection.Iterator);}
+                if Gone^ then
+                  Exit;
                 Disconnect(False);
               end;
     end;
     
+  if Gone^ then
+    Exit;
   if FStatus.Empty and not FCommandFront.Empty then
     ExecuteFrontCommand;
 end;
 
 procedure TLSMTPClient.ExecuteFrontCommand;
 begin
-  with FCommandFront.First do
+  with FCommandFront.Remove do
     case Status of
       ssHelo: Helo(Args[1]);
       ssEhlo: Ehlo(Args[1]);
+      ssStartTLS: StartTLS;
+      ssAuthLogin: AuthLogin(Args[1], Args[2]);
+      ssAuthPlain: AuthPlain(Args[1], Args[2]);
       ssMail: Mail(Args[1]);
       ssRcpt: Rcpt(Args[1]);
-      ssData: Data(Args[1]);
+      ssData: StartData(Args[1], Stream);
       ssRset: Rset;
       ssQuit: Quit;
     end;
-  FCommandFront.Remove;
 end;
 
-// arti-studio: a line with only a dot ended the mail, and what came after it was read as commands
+{ arti-studio: the text of a mail as SMTP wants it: every line ends with CR LF, has not more than 998 bytes, and
+  one that begins with a dot has one more. A line with only a dot would end the mail, and what comes after it would
+  be read as commands. A text can come in pieces, so FCharCount and FAfterCR remember how the last one has ended. }
 function TLSMTPClient.StuffDots(const s: string): string;
 var
   i, n: Integer;
+
+  procedure Put(const c: Char); inline;
+  begin
+    Inc(n);
+    Result[n] := c;
+  end;
+
+  procedure EndLine;
+  begin
+    Put(#13);
+    Put(#10);
+    FCharCount := 0;
+  end;
+
 begin
-  SetLength(Result, Length(s) * 2);
+  SetLength(Result, Length(s) * 2 + Length(s) div 300 + 8);
   n := 0;
   for i := 1 to Length(s) do begin
-    if FLineStart and (s[i] = '.') then begin
-      Inc(n);
-      Result[n] := '.';
+    if s[i] in [#13, #10] then begin
+      if (s[i] = #13) or not FAfterCR then
+        EndLine;
+    end else begin
+      // a character of UTF-8 stays whole
+      if (FCharCount >= 998) or ((FCharCount >= 990) and (Ord(s[i]) and $C0 <> $80)) then
+        EndLine;
+      if (FCharCount = 0) and (s[i] = '.') then
+        Put('.');
+      Put(s[i]);
+      Inc(FCharCount);
     end;
-    Inc(n);
-    Result[n] := s[i];
-    FLineStart := s[i] in [#13, #10];
+    FAfterCR := s[i] = #13;
   end;
   SetLength(Result, n);
 end;
 
 procedure TLSMTPClient.AddToBuffer(s: string);
-var
-  i: Integer;
-  Skip: Boolean = False;
 begin
-  for i := 1 to Length(s) do begin
-    if Skip then begin
-      Skip := False;
-      Continue;
-    end;
-
-    if (s[i] = #13) or (s[i] = #10) then begin
-      if s[i] = #13 then
-        if (i < Length(s)) and (s[i + 1] = #10) then begin
-          FCharCount := 0;
-          Skip := True; // skip the crlf
-        end else begin // insert LF to a standalone CR
-          System.Insert(#10, s, i + 1);
-          FCharCount := 0;
-          Skip := True; // skip the new crlf
-        end;
-
-      if s[i] = #10 then begin
-        System.Insert(#13, s, i);
-        FCharCount := 0;
-        Skip := True; // skip the new crlf
-      end;
-    end else if FCharCount >= 1000 then begin // line too long
-      System.Insert(CRLF, s, i);
-      FCharCount := 0;
-      Skip := True;
-    end else
-      Inc(FCharCount);
-  end;
-  
   FBuffer := FBuffer + s;
+end;
+
+// arti-studio: nothing of one connection may go to the next one
+procedure TLSMTPClient.ClearBuffers;
+begin
+  FBuffer := '';
+  FTempBuffer := '';
+  FDataBuffer := '';
+  FDataStream := nil;
+  FStream := nil;
+  FInput := '';
+  FDropInput := True;
 end;
 
 procedure TLSMTPClient.SendData(const FromStream: Boolean = False);
@@ -686,12 +791,15 @@ const
   var
     s: string;
   begin
+    if Length(FBuffer) >= SBUF_SIZE then
+      Exit;
     SetLength(s, SBUF_SIZE - Length(FBuffer));
     SetLength(s, FStream.Read(s[1], Length(s)));
     
     AddToBuffer(StuffDots(s));
     
-    if FStream.Position = FStream.Size then begin // we finished the stream
+    if (FStream.Position = FStream.Size) // we finished the stream
+    or (Length(FBuffer) = 0) then begin // arti-studio: or it has less than it said, and the mail would never end
       AddToBuffer(CRLF + '.' + CRLF);
       FStream := nil;
     end;
@@ -745,7 +853,6 @@ begin
   Result := False;
   Disconnect(True);
   if FConnection.Connect(aHost, aPort, AIntf) then begin
-    FTempBuffer := '';
     FHost := aHost;
     FPort := aPort;
     FStatus.Insert(MakeStatusRec(ssCon, '', ''));
@@ -778,40 +885,43 @@ begin
 end;
 
 procedure TLSMTPClient.SendMail(From, Recipients, Subject, Msg: string);
-var
-  i: Integer;
 begin
-  FStream := nil;
-  From := EncodeMimeHeaderText(From);
-  Recipients := EncodeMimeHeaderText(Recipients);
-  Subject := EncodeMimeHeaderText(Subject);
-  
-  if (Length(Recipients) > 0) and (Length(From) > 0) then begin
-    Mail(From);
-    FSL.CommaText := StringReplace(Recipients, ' ', ',', [rfReplaceAll]);
-    for i := 0 to FSL.Count-1 do
-      Rcpt(FSL[i]);
-    Data('From: ' + From + CRLF + 'Subject: ' + Subject + CRLF + 'To: ' + FSL.CommaText + CRLF + CRLF + Msg);
-  end;
+  DoSendMail(From, Recipients, 'Subject: ' + EncodeMimeHeaderText(Subject) + CRLF, CRLF + Msg, nil);
 end;
 
 procedure TLSMTPClient.SendMail(From, Recipients, Subject: string; aStream: TStream);
+begin
+  DoSendMail(From, Recipients, 'Subject: ' + EncodeMimeHeaderText(Subject) + CRLF, '', aStream);
+end;
+
+procedure TLSMTPClient.DoSendMail(const From, Recipients, Header, Msg: string; aStream: TStream);
 var
   i: Integer;
+  lTo: string = '';
+  lList: TStringList;
 begin
-  From := EncodeMimeHeaderText(From);
-  Recipients := EncodeMimeHeaderText(Recipients);
-  Subject := EncodeMimeHeaderText(Subject);
-  
-  FStream := aStream;
+  if (Length(Recipients) = 0) or (Length(From) = 0) then
+    Exit;
 
-  if (Length(Recipients) > 0) and (Length(From) > 0) then begin
+  lList := TStringList.Create; // arti-studio: an event may send a mail, so each has a list of its own
+  try
+    lList.CommaText := StringReplace(Recipients, ' ', ',', [rfReplaceAll]);
+    for i := lList.Count-1 downto 0 do
+      if Length(lList[i]) = 0 then
+        lList.Delete(i); // arti-studio: "a, b" has an empty one
+    for i := 0 to lList.Count-1 do begin
+      CheckArgument(lList[i]); // arti-studio: before the first command goes out
+      if i > 0 then
+        lTo := lTo + ',' + CRLF + ' '; // arti-studio: one line for each, or the header becomes too long
+      lTo := lTo + lList[i];
+    end;
     Mail(From);
-    FSL.CommaText := StringReplace(Recipients, ' ', ',', [rfReplaceAll]);
-    for i := 0 to FSL.Count-1 do
-      Rcpt(FSL[i]);
-    Data('From: ' + From + CRLF + 'Subject: ' + Subject + CRLF + 'To: ' + FSL.CommaText + CRLF);
+    for i := 0 to lList.Count-1 do
+      Rcpt(lList[i]);
+  finally
+    lList.Free;
   end;
+  StartData('From: ' + From + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
 end;
 
 procedure TLSMTPClient.SendMail(aMail: TMail);
@@ -857,26 +967,22 @@ end;
 
 procedure TLSMTPClient.AuthLogin(aName, aPass: string);
 begin
-  aName := EncodeBase64(aName);
-  aPass := EncodeBase64(aPass);
-  FAuthStep := 0; // first, send username
-  
+  // arti-studio: encoded after the queue, which would do it twice
   if CanContinue(ssAuthLogin, aName, aPass) then begin
+    FAuthStep := 0; // first, send username
     AddToBuffer('AUTH LOGIN' + CRLF);
-    FStatus.Insert(MakeStatusRec(ssAuthLogin, aName, aPass));
+    FStatus.Insert(MakeStatusRec(ssAuthLogin, EncodeBase64(aName), EncodeBase64(aPass)));
     SendData;
   end;
 end;
 
 procedure TLSMTPClient.AuthPlain(aName, aPass: string);
 begin
-  aName := EncodeBase64(#0 + aName);
-  aPass := EncodeBase64(#0 + aPass);
-  FAuthStep := 0;
-
   if CanContinue(ssAuthPlain, aName, aPass) then begin
+    FAuthStep := 0;
     AddToBuffer('AUTH PLAIN' + CRLF);
-    FStatus.Insert(MakeStatusRec(ssAuthPlain, aName, aPass));
+    // arti-studio: as one text. Base64 ends with "=" for most lengths, which must not come in the middle.
+    FStatus.Insert(MakeStatusRec(ssAuthPlain, EncodeBase64(#0 + aName + #0 + aPass), ''));
     SendData;
   end;
 end;
@@ -901,16 +1007,20 @@ end;
 
 procedure TLSMTPClient.Data(const Msg: string);
 begin
-  if CanContinue(ssData, Msg, '') then begin
-    AddToBuffer('DATA ' + CRLF);
-    FDataBuffer := '';
-    FLineStart := True;
+  StartData(Msg, nil);
+end;
 
-    if Assigned(FStream) then begin
-      if Length(Msg) > 0 then
-        FDataBuffer := StuffDots(Msg);
-    end else
-      FDataBuffer := StuffDots(Msg) + CRLF + '.' + CRLF;
+// arti-studio: the stream waits in the queue with its mail, as the next mail may have another one
+procedure TLSMTPClient.StartData(const Msg: string; aStream: TStream);
+begin
+  if CanContinue(ssData, Msg, '', aStream) then begin
+    AddToBuffer('DATA ' + CRLF);
+    FCharCount := 0;
+    FAfterCR := False;
+    FDataBuffer := StuffDots(Msg);
+    FDataStream := aStream;
+    if not Assigned(aStream) then
+      FDataBuffer := FDataBuffer + CRLF + '.' + CRLF;
 
     FStatus.Insert(MakeStatusRec(ssData, '', ''));
     SendData(False);
@@ -940,6 +1050,7 @@ begin
   FConnection.Disconnect(Forced);
   FStatus.Clear;
   FCommandFront.Clear;
+  ClearBuffers;
 end;
 
 procedure TLSMTPClient.CallAction;
