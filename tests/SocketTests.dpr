@@ -2024,39 +2024,49 @@ begin
   Replacer.Free;
 end;
 
-{ Nobody searches all handles for the one that has ended, or for those of a connection. }
+{ Nobody searches all handles for the one that has ended, or for those of a connection: it takes
+  as long as with no other handle. }
 procedure TestManyHandles;
-var
-  Crowd: TLEventer;
-  Handle: TLHandle;
-  Tcp: TLTcp;
-  I, Round: Integer;
-  Start, Time, Best: QWord;
-begin
-  Crowd := TLEventer.Create;
-  for I := 1 to 100000 do
-    Crowd.AddHandle(TLHandle.Create);
-  Best := High(QWord);
-  for Round := 1 to 3 do
+
+  function TimeWith(Others: Integer): Integer;
+  var
+    Crowd: TLEventer;
+    Handle: TLHandle;
+    Tcp: TLTcp;
+    I, Round, Time: Integer;
+    Start: QWord;
   begin
-    Start := GetTickCount64;
-    for I := 1 to 1000 do
+    Crowd := TLEventer.Create;
+    for I := 1 to Others do
+      Crowd.AddHandle(TLHandle.Create);
+    Result := MaxInt;
+    for Round := 1 to 3 do
     begin
-      Handle := TLHandle.Create;
-      Crowd.AddHandle(Handle);
-      Handle.Dispose := True;
-      Crowd.CheckHandles;
-      Tcp := TLTcp.Create(nil);
-      Tcp.Eventer := Crowd;
-      Tcp.Free;
+      Start := GetTickCount64;
+      for I := 1 to 1000 do
+      begin
+        Handle := TLHandle.Create;
+        Crowd.AddHandle(Handle);
+        Handle.Dispose := True;
+        Crowd.CheckHandles;
+        Tcp := TLTcp.Create(nil);
+        Tcp.Eventer := Crowd;
+        Tcp.Free;
+      end;
+      Time := GetTickCount64 - Start;
+      if Time < Result then
+        Result := Time;
     end;
-    Time := GetTickCount64 - Start;
-    if Time < Best then
-      Best := Time;
+    CheckEquals(Others, Crowd.Count, 'those that have ended are freed');
+    Crowd.DeleteRef;
   end;
-  CheckEquals(100000, Crowd.Count, 'those that have ended are freed');
-  Check(Best < 50, 'it takes no time: ' + IntToStr(Best) + ' ms');
-  Crowd.DeleteRef;
+
+var
+  Alone, Time: Integer;
+begin
+  Alone := TimeWith(0);
+  Time := TimeWith(100000);
+  Check(Time < Alone + 50, Format('it takes no time: %d ms, and %d ms alone', [Time, Alone]));
 end;
 
 { A handle that leaves the eventer in an event belongs to the one who unplugs it. }
