@@ -1725,8 +1725,10 @@ begin
       end;
       Settle(20);
     end;
-    Check(GetFPCHeapStatus.CurrHeapUsed < Used + 3000, Format('100 clients leave %d bytes',
-      [PtrInt(GetFPCHeapStatus.CurrHeapUsed - Used)]));
+    { The unit heaptrc may keep what is free. }
+    if GetEnvironmentVariable('HEAPTRC') = '' then
+      Check(GetFPCHeapStatus.CurrHeapUsed < Used + 3000, Format('100 clients leave %d bytes',
+        [PtrInt(GetFPCHeapStatus.CurrHeapUsed - Used)]));
   finally
     DefaultFormatSettings := Saved;
     Peer.Free;
