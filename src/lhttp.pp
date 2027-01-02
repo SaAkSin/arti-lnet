@@ -45,7 +45,7 @@ type
     hsInternalError, hsNotImplemented, hsNotAllowed);
   TLHTTPTransferEncoding = (teIdentity, teChunked);
   TLHTTPClientError = (ceNone, ceMalformedStatusLine, ceVersionNotSupported,
-    ceUnsupportedEncoding);
+    ceUnsupportedEncoding, ceMalformedResponse, ceIncompleteResponse);
 
 const
   HTTPDisconnectStatuses = [hsBadRequest, hsRequestTooLong, hsForbidden,
@@ -157,6 +157,7 @@ type
     Status: TLHTTPStatus;
     Version: dword;
     Reason: string;
+    StatusCode: dword; // arti-studio: the number itself, as Status has only some of them
   end;
 
   PHeaderOutInfo = ^THeaderOutInfo;
@@ -185,6 +186,7 @@ type
     FBufferSize: integer;
     FBufferOffset: integer;
     FOutputPending: boolean;
+    FInputPaused: boolean; // arti-studio: ContinueInput comes when HandleInput may be called again
     FEof: boolean;
     FPrev: TOutputItem;
     FNext: TOutputItem;
@@ -196,6 +198,8 @@ type
     procedure DoneInput; virtual;
     function  HandleInput(ABuffer: pchar; ASize: integer): integer; virtual;
     function  WriteBlock: TWriteBlockStatus; virtual;
+    procedure ContinueInput;
+    procedure ContinueOutput;
   public
     constructor Create(ASocket: TLHTTPSocket);
     destructor Destroy; override;
@@ -309,17 +313,25 @@ type
     FLastOutput: TOutputItem;
     FKeepAlive: boolean;
     FLengthUnknown: boolean; // arti-studio: the header says no length
+    FReceiving: boolean;
+    FInputEnded: boolean; // arti-studio: the other side has closed the connection, without an error
     FParseBuffer: TParseBufferMethod;
     FParameters: TLHTTPParameterArray;
     FDelayFreeItems: TOutputItem;
 
     function  CalcAvailableBufferSpace: integer;
     procedure DelayFree(AOutputItem: TOutputItem);
+    function  DoGet(out aData; const aSize: integer): integer; override;
+    procedure DoneInput; virtual;
     procedure FreeDelayFreeItems;
+    function  HandleInput(ABuffer: pchar; ASize: integer): integer; virtual;
     procedure LogAccess(const AMessage: string); virtual;
     procedure LogMessage; virtual;
     procedure FlushRequest; virtual;
+    procedure InputClosed; virtual;
     procedure InputError; virtual;
+    function  NextInput: boolean; virtual;
+    function  NextOutput: boolean; virtual;
     procedure PackRequestBuffer;
     procedure PackInputBuffer;
     function  ParseRequest: boolean;
@@ -333,6 +345,7 @@ type
     procedure RelocateVariable(var AVar: pchar);
     procedure RelocateVariables; virtual;
     procedure ResetDefaults; virtual;
+    procedure SetOptions; override;
     function  SetupEncoding(AOutputItem: TBufferOutput; AHeaderOut: PHeaderOutInfo): boolean;
     procedure WriteError(AStatus: TLHTTPStatus); virtual;
   public
@@ -428,17 +441,27 @@ type
     FHeaderOut: PHeaderOutInfo;
     FError: TLHTTPClientError;
     FStatusDone: boolean; // arti-studio: the status line of this response is read
+    FMethods: array of TLHTTPMethod; // arti-studio: of the requests that wait for their response
+    FUntilClose: boolean; // arti-studio: the end of the connection is the end of this response
+    FCloseAfter: boolean; // arti-studio: the server answers nothing more after this response
 
     function  GetResponseReason: string;
     function  GetResponseStatus: TLHTTPStatus;
+    function  GetResponseStatusCode: dword;
     procedure Cancel(AError: TLHTTPClientError);
+    procedure DoneInput; override;
+    function  HandleInput(ABuffer: pchar; ASize: integer): integer; override;
+    procedure InputClosed; override;
+    procedure InputError; override;
+    function  NextInput: boolean; override;
+    function  NextOutput: boolean; override;
     procedure ParseLine(pLineEnd: pchar); override;
     procedure ParseStatusLine(pLineEnd: pchar);
     procedure ProcessHeaders; override;
     procedure ResetDefaults; override;
+    procedure WriteError(AStatus: TLHTTPStatus); override;
   public
     constructor Create; override;
-    destructor Destroy; override;
 
     procedure SendRequest;
 
@@ -446,6 +469,7 @@ type
     property Response: PClientResponse read FResponse;
     property ResponseReason: string read GetResponseReason;
     property ResponseStatus: TLHTTPStatus read GetResponseStatus;
+    property ResponseStatusCode: dword read GetResponseStatusCode;
   end;
 
   TLHTTPClientState = (hcsIdle, hcsWaiting, hcsReceiving);
@@ -466,6 +490,7 @@ type
     FOnProcessHeaders: TLHTTPClientEvent;
 
     procedure ConnectEvent(aSocket: TLHandle); override;
+    procedure DisconnectEvent(aSocket: TLHandle); override;
     procedure DoDoneInput(ASocket: TLHTTPClientSocket);
     function  DoHandleInput(ASocket: TLHTTPClientSocket; ABuffer: pchar; ASize: integer): integer;
     procedure DoProcessHeaders(ASocket: TLHTTPClientSocket);
@@ -480,6 +505,7 @@ type
     procedure AddCookie(const AName, AValue: string; const APath: string = '';
       const ADomain: string = ''; const AVersion: string = '0');
     procedure ClearExtraHeaders;
+    procedure Disconnect(const Forced: Boolean = True); override;
     procedure ResetRange;
     procedure SendRequest;
 
@@ -537,7 +563,18 @@ function CodeToHTTPStatus(ACode: dword): TLHTTPStatus;
 begin
   for Result := Low(TLHTTPStatus) to High(TLHTTPStatus) do
     if HTTPStatusCodes[Result] = ACode then exit;
-  Result := hsUnknown;
+  // arti-studio: the others are treated as the general one of their class
+  case ACode div 100 of
+    1: Result := hsUnknown;
+    2: Result := hsOK;
+    3: if ACode = 308 then
+         Result := hsMovedPermanently
+       else
+         Result := hsFound;
+    4: Result := hsBadRequest;
+  else
+    Result := hsInternalError;
+  end;
 end;
 
 const
@@ -644,6 +681,30 @@ function TOutputItem.HandleInput(ABuffer: pchar; ASize: integer): integer;
 begin
   { discard input }
   Result := ASize;
+end;
+
+// arti-studio: for the events of something else than the connection, like a process. This item may
+// be freed afterwards.
+procedure TOutputItem.ContinueInput;
+var
+  lSocket: TLHTTPSocket;
+begin
+  lSocket := FSocket;
+  FInputPaused := false;
+  if lSocket.ParseBuffer and (lSocket.IgnoreRead or (ssSSLActive in lSocket.FSocketState)) then
+    lSocket.HandleReceive;
+  if lSocket.FIgnoreWrite then
+    lSocket.WriteBlock;
+  lSocket.FreeDelayFreeItems;
+end;
+
+procedure TOutputItem.ContinueOutput;
+var
+  lSocket: TLHTTPSocket;
+begin
+  lSocket := FSocket;
+  lSocket.WriteBlock;
+  lSocket.FreeDelayFreeItems;
 end;
 
 procedure TOutputItem.LogError(const AMessage: string);
@@ -1166,30 +1227,83 @@ begin
   Result := FBufferSize-(FBufferEnd-FBuffer)-1;
 end;
 
-procedure TLHTTPSocket.HandleReceive;
-var
-  lRead: integer;
+// arti-studio: in the two parts of a response the second one waited until the other side had
+// confirmed the first one, which it does 40 ms later
+procedure TLHTTPSocket.SetOptions;
 begin
+  inherited;
+  {$if declared(ssNoDelay)}
+  if FConnectionStatus = scNone then
+    lCommon.SetNoDelay(FHandle, true);
+  {$endif}
+end;
+
+function TLHTTPSocket.DoGet(out aData; const aSize: integer): integer;
+begin
+  Result := inherited DoGet(aData, aSize);
+  if Result = 0 then
+    FInputEnded := true;
+end;
+
+procedure TLHTTPSocket.InputClosed;
+begin
+end;
+
+procedure TLHTTPSocket.HandleReceive;
+const
+  MaxRounds = 8; // arti-studio: then the other connections get their turn
+var
+  lRead, lSpace, lRounds: integer;
+begin
+  // arti-studio: WriteBlock comes back to here
+  if FReceiving then exit;
   if FRequestInputDone then
   begin
     IgnoreRead := true;
     exit;
   end;
 
-  lRead := CalcAvailableBufferSpace;
-  { if buffer has filled up, keep ignoring and continue parsing requests }
-  if lRead > 0 then
-  begin
-    IgnoreRead := false;
-    lRead := Get(FBufferEnd^, lRead);
-    if lRead = 0 then exit;
-    Inc(FBufferEnd, lRead);
-    FBufferEnd^ := #0;
-  end;
-  ParseBuffer;
+  FReceiving := true;
+  try
+    lRounds := 0;
+    repeat
+      lRead := 0;
+      lSpace := CalcAvailableBufferSpace;
+      { if buffer has filled up, keep ignoring and continue parsing requests }
+      if lSpace > 0 then
+      begin
+        IgnoreRead := false;
+        lRead := Get(FBufferEnd^, lSpace);
+        if lRead = 0 then
+        begin
+          if FInputEnded then
+            InputClosed;
+          exit;
+        end;
+        Inc(FBufferEnd, lRead);
+        FBufferEnd^ := #0;
+      end;
+      ParseBuffer;
 
-  if FIgnoreWrite then
-    WriteBlock;
+      if FIgnoreWrite then
+        WriteBlock;
+      if (FConnectionStatus <> scConnected) or FRequestInputDone then exit;
+      if lSpace = 0 then
+      begin
+        // arti-studio: the event came again and again while nobody took the input
+        if (FCurrentInput <> nil) and FCurrentInput.FInputPaused
+          and (CalcAvailableBufferSpace = 0) then
+          IgnoreRead := true;
+        exit;
+      end;
+      Inc(lRounds);
+      // arti-studio: no event tells of what OpenSSL has decrypted already. It is one record at
+      // most, and nothing is left of it when the space was not filled.
+      if (lRead < lSpace) and not (ssSSLActive in FSocketState) then exit;
+    until (lRounds >= MaxRounds) and ((lRead < lSpace) or not (ssSSLActive in FSocketState));
+  finally
+    FReceiving := false;
+  end;
 end;
 
 procedure TLHTTPSocket.RelocateVariable(var AVar: pchar);
@@ -1272,18 +1386,38 @@ begin
   FBufferPos := FBuffer;
 end;
 
-function TLHTTPSocket.ParseEntityPlain: boolean;
-var
-  lNumBytes: integer;
+function TLHTTPSocket.HandleInput(ABuffer: pchar; ASize: integer): integer;
 begin
-  lNumBytes := FBufferEnd - FBufferPos;
-  if lNumBytes > FInputRemaining then
-    lNumBytes := FInputRemaining;
   { if no output item to feed into, discard }
   if FCurrentInput <> nil then
-    lNumBytes := FCurrentInput.HandleInput(FBufferPos, lNumBytes);
-  inc(FBufferPos, lNumBytes);
-  dec(FInputRemaining, lNumBytes);
+    Result := FCurrentInput.HandleInput(ABuffer, ASize)
+  else
+    Result := ASize;
+end;
+
+procedure TLHTTPSocket.DoneInput;
+begin
+  if FCurrentInput <> nil then
+    FCurrentInput.DoneInput;
+end;
+
+function TLHTTPSocket.ParseEntityPlain: boolean;
+var
+  lNumBytes: int64;
+begin
+  // arti-studio: once was not enough when only a part was taken, as no event tells of the rest
+  repeat
+    lNumBytes := FBufferEnd - FBufferPos;
+    if lNumBytes > FInputRemaining then
+      lNumBytes := FInputRemaining;
+    if lNumBytes = 0 then
+      break;
+    lNumBytes := HandleInput(FBufferPos, lNumBytes);
+    if lNumBytes <= 0 then
+      break;
+    inc(FBufferPos, lNumBytes);
+    dec(FInputRemaining, lNumBytes);
+  until false;
   Result := FInputRemaining > 0;
   { prepare for more data, if more data coming }
   // arti-studio: one byte of the buffer is for the #0, so a body that ended with the buffer never
@@ -1465,12 +1599,22 @@ begin
     if not Result and not FRequestInputDone then
     begin
       FRequestInputDone := true;
-      if FCurrentInput <> nil then
-        FCurrentInput.DoneInput;
+      DoneInput;
+      if NextInput then
+      begin
+        Result := true;
+        lParseFunc := nil;
+      end;
     end;
     { if parse func changed mid-run, then we should continue calling the new
       one: header + data }
   until (lParseFunc = FParseBuffer) or not Result;
+end;
+
+// arti-studio: true when what comes next does not wait for the output
+function TLHTTPSocket.NextInput: boolean;
+begin
+  Result := false;
 end;
 
 function TLHTTPSocket.ProcessEncoding: boolean;
@@ -1541,33 +1685,36 @@ begin
     PackRequestBuffer;
 end;
 
+function TLHTTPSocket.NextOutput: boolean;
+begin
+  Result := false;
+  if not FOutputDone or (not FRequestInputDone and FKeepAlive) then
+    exit;
+
+  if not FKeepAlive then
+  begin
+    Disconnect;
+    exit;
+  end;
+
+  PrepareNextRequest;
+  if ParseBuffer and (IgnoreRead or (ssSSLActive in FSocketState)) then
+  begin
+    { end of input buffer reached, try reading more }
+    HandleReceive;
+  end;
+
+  Result := FCurrentOutput <> nil;
+end;
+
 procedure TLHTTPSocket.WriteBlock;
 var
   lOutput: TOutputItem;
 begin
   while FConnectionStatus = scConnected do
   begin
-    if FCurrentOutput = nil then
-    begin
-      if not FOutputDone or (not FRequestInputDone and FKeepAlive) then
-        break;
-
-      if not FKeepAlive then
-      begin
-        Disconnect;
-        exit;
-      end;
-
-      PrepareNextRequest;
-      if ParseBuffer and IgnoreRead then
-      begin
-        { end of input buffer reached, try reading more }
-        HandleReceive;
-      end;
-
-      if FCurrentOutput = nil then
-        break;
-    end;
+    if (FCurrentOutput = nil) and not NextOutput then
+      break;
 
     { if we cannot send, then the send buffer is full }
     if (FConnectionStatus <> scConnected) or not (ssCanSend in FSocketState) then
@@ -2133,49 +2280,12 @@ end;
 { TClientInput }
 
 type
+  // arti-studio: each request has one of its own. It was the same for all of them and for the
+  // input, and was never freed.
   TClientOutput = class(TOutputItem)
-  protected
-    FPersistent: boolean;
-
-    procedure DoneInput; override;
   public
-    constructor Create(ASocket: TLHTTPClientSocket);
-    destructor Destroy; override;
-    procedure FreeInstance; override;
-
-    function  HandleInput(ABuffer: pchar; ASize: integer): integer; override;
     function  WriteBlock: TWriteBlockStatus; override;
   end;
-
-constructor TClientOutput.Create(ASocket: TLHTTPClientSocket);
-begin
-  inherited Create(ASocket);
-  FPersistent := true;
-end;
-
-destructor TClientOutput.Destroy;
-begin
-  if FPersistent then exit;
-  inherited;
-end;
-
-procedure TClientOutput.FreeInstance;
-begin
-  if FPersistent then exit;
-  inherited;
-end;
-
-procedure TClientOutput.DoneInput;
-begin
-  TLHTTPClient(TLHTTPClientSocket(FSocket).FCreator).
-    DoDoneInput(TLHTTPClientSocket(FSocket));
-end;
-
-function  TClientOutput.HandleInput(ABuffer: pchar; ASize: integer): integer;
-begin
-  Result := TLHTTPClient(TLHTTPClientSocket(FSocket).FCreator).
-    DoHandleInput(TLHTTPClientSocket(FSocket), ABuffer, ASize);
-end;
 
 function  TClientOutput.WriteBlock: TWriteBlockStatus;
 begin
@@ -2189,23 +2299,86 @@ constructor TLHTTPClientSocket.Create;
 begin
   inherited Create;
 
-  FCurrentInput := TClientOutput.Create(Self);
   ResetDefaults;
-end;
-
-destructor TLHTTPClientSocket.Destroy;
-begin
-  if Assigned(FCurrentInput) then begin
-    TClientOutput(FCurrentInput).FPersistent := false;
-    FreeAndNil(FCurrentInput);
-  end;
-  inherited;
 end;
 
 procedure TLHTTPClientSocket.Cancel(AError: TLHTTPClientError);
 begin
   FError := AError;
   Disconnect;
+end;
+
+procedure TLHTTPClientSocket.InputError;
+begin
+  Cancel(ceMalformedResponse);
+end;
+
+// arti-studio: lines of the header that are wrong are only ignored
+procedure TLHTTPClientSocket.WriteError(AStatus: TLHTTPStatus);
+var
+  lBuffer: pchar;
+begin
+  if AStatus <> hsRequestTooLong then exit;
+  if FRequestBuffer <> nil then
+  begin
+    Cancel(ceMalformedResponse);
+    exit;
+  end;
+  // arti-studio: a header of more than 4 KB stopped everything. Now it goes on in the big buffer.
+  lBuffer := FBuffer;
+  FRequestPos := FBuffer;
+  FBuffer := GetMem(DataBufferSize);
+  FBufferSize := DataBufferSize;
+  Move(lBuffer^, FBuffer^, FBufferEnd-lBuffer+1);
+  FBufferEnd := FBuffer + (FBufferEnd-lBuffer);
+  RelocateVariable(FBufferPos);
+  RelocateVariables;
+  FRequestPos := nil;
+  FRequestBuffer := lBuffer;
+end;
+
+function TLHTTPClientSocket.HandleInput(ABuffer: pchar; ASize: integer): integer;
+begin
+  Result := ASize;
+  if not Freeing and ((FConnectionStatus = scConnected) or FInputEnded) then
+    Result := TLHTTPClient(FCreator).DoHandleInput(Self, ABuffer, ASize);
+end;
+
+procedure TLHTTPClientSocket.DoneInput;
+var
+  I: integer;
+begin
+  if Freeing or not ((FConnectionStatus = scConnected) or FInputEnded) then exit;
+  for I := 1 to High(FMethods) do
+    FMethods[I-1] := FMethods[I];
+  if Length(FMethods) > 0 then
+    SetLength(FMethods, Length(FMethods)-1);
+  // arti-studio: before the event, in which SendRequest has to open a new connection
+  if FCloseAfter then
+    Disconnect;
+  TLHTTPClient(FCreator).DoDoneInput(Self);
+end;
+
+function TLHTTPClientSocket.NextInput: boolean;
+begin
+  Result := not Freeing and (FConnectionStatus = scConnected);
+  if Result then
+    PrepareNextRequest;
+end;
+
+function TLHTTPClientSocket.NextOutput: boolean;
+begin
+  Result := false;
+end;
+
+// arti-studio: a response without a length ends here, but it was waited for
+procedure TLHTTPClientSocket.InputClosed;
+begin
+  if not FUntilClose or FRequestInputDone then exit;
+  ParseBuffer;
+  if Freeing or FRequestInputDone or (FBufferPos < FBufferEnd) then exit;
+  FRequestInputDone := true;
+  DoneInput;
 end;
 
 function TLHTTPClientSocket.GetResponseReason: string;
@@ -2216,6 +2389,11 @@ end;
 function TLHTTPClientSocket.GetResponseStatus: TLHTTPStatus;
 begin
   Result := FResponse^.Status;
+end;
+
+function TLHTTPClientSocket.GetResponseStatusCode: dword;
+begin
+  Result := FResponse^.StatusCode;
 end;
 
 procedure TLHTTPClientSocket.SendRequest;
@@ -2268,9 +2446,11 @@ begin
   AppendString(lMessage, #13#10);
   AddToOutput(TMemoryOutput.Create(Self, lMessage.Memory, 0,
     lMessage.Pos-lMessage.Memory, true));
-  AddToOutput(FCurrentInput);
+  AddToOutput(TClientOutput.Create(Self));
+  SetLength(FMethods, Length(FMethods)+1);
+  FMethods[High(FMethods)] := FRequest^.Method;
 
-  PrepareNextRequest;
+  // arti-studio: also began with the next response, although this one may still be under way
   WriteBlock;
 end;
 
@@ -2283,7 +2463,11 @@ begin
   if not FStatusDone then
   begin
     FStatusDone := true;
-    ParseStatusLine(pLineEnd);
+    // arti-studio: nobody has asked. It must not be the response to the next request.
+    if Length(FMethods) = 0 then
+      Cancel(ceMalformedResponse)
+    else
+      ParseStatusLine(pLineEnd);
     exit;
   end;
 
@@ -2319,28 +2503,64 @@ begin
 
   { status code }
   Inc(lPos);
-  if (lPos+3 >= pLineEnd) or (lPos[3] <> ' ') then
+  // arti-studio: some servers give no reason, and no space then
+  if (lPos+3 > pLineEnd) or not (lPos[0] in ['1'..'9']) or not (lPos[1] in ['0'..'9'])
+    or not (lPos[2] in ['0'..'9']) or ((lPos+3 < pLineEnd) and (lPos[3] <> ' ')) then
   begin
     Cancel(ceMalformedStatusLine);
     exit;
   end;
-  FResponse^.Status := CodeToHTTPStatus((ord(lPos[0])-ord('0'))*100
-    + (ord(lPos[1])-ord('0'))*10 + (ord(lPos[2])-ord('0')));
-  if FResponse^.Status = hsUnknown then
-  begin
-    Cancel(ceMalformedStatusLine);
-    exit;
-  end;
+  FResponse^.StatusCode := (ord(lPos[0])-ord('0'))*100
+    + (ord(lPos[1])-ord('0'))*10 + (ord(lPos[2])-ord('0'));
+  FResponse^.Status := CodeToHTTPStatus(FResponse^.StatusCode);
 
   Inc(lPos, 4);
+  FResponse^.Reason := '';
   if lPos < pLineEnd then
     FResponse^.Reason := lPos;
 end;
 
 procedure TLHTTPClientSocket.ProcessHeaders;
+var
+  lConnParam: pchar;
 begin
+  // arti-studio: the real response comes after the ones of 1xx
+  if (FResponse^.StatusCode < 200) and (FResponse^.StatusCode <> 101) then
+  begin
+    FRequestHeaderDone := false;
+    FRequestPos := FBufferPos;
+    FillDWord(FParameters, sizeof(FParameters) div 4, 0);
+    ResetDefaults;
+    exit;
+  end;
+
+  lConnParam := FParameters[hpConnection];
+  if FResponse^.Version > 10 then
+    FCloseAfter := (lConnParam <> nil) and (StrIComp(lConnParam, 'close') = 0)
+  else
+    FCloseAfter := (lConnParam = nil) or (StrIComp(lConnParam, 'keep-alive') <> 0);
+
+  if (FMethods[0] = hmHead) or (FResponse^.StatusCode < 200)
+    or (FResponse^.StatusCode = 204) or (FResponse^.StatusCode = 304) then
+  begin
+    // arti-studio: there is no body, whatever the header says about its length
+    FParseBuffer := @ParseEntityPlain;
+    FInputRemaining := 0;
+  end else
   if not ProcessEncoding then
-    Cancel(ceUnsupportedEncoding);
+  begin
+    if FInputStatus = hsNotImplemented then
+      Cancel(ceUnsupportedEncoding)
+    else
+      Cancel(ceMalformedResponse);
+  end else
+  if FRequestInputDone then
+  begin
+    FRequestInputDone := false;
+    FUntilClose := true;
+    FParseBuffer := @ParseEntityPlain;
+    FInputRemaining := high(FInputRemaining);
+  end;
 
   TLHTTPClient(FCreator).DoProcessHeaders(Self);
 end;
@@ -2350,6 +2570,8 @@ begin
   inherited;
 
   FStatusDone := false;
+  FUntilClose := false;
+  FCloseAfter := false;
   FError := ceNone;
 end;
 
@@ -2399,12 +2621,42 @@ end;
 procedure TLHTTPClient.ConnectEvent(aSocket: TLHandle);
 begin
   inherited;
-  InternalSendRequest;
+  // arti-studio: OnConnect may have ended the connection
+  if (FIterator = aSocket) and not aSocket.Freeing then
+    InternalSendRequest;
+end;
+
+procedure TLHTTPClient.DisconnectEvent(aSocket: TLHandle);
+var
+  lSocket: TLHTTPClientSocket;
+begin
+  lSocket := TLHTTPClientSocket(aSocket);
+  // arti-studio: nobody told that the connection has ended before the response did
+  if (Length(lSocket.FMethods) > 0) and (lSocket.FError = ceNone) then
+  begin
+    lSocket.FError := ceIncompleteResponse;
+    if lSocket.FInputEnded then
+      lSocket.LogError('The connection was closed before the end of the response', 0);
+    if aSocket.Freeing then exit;
+  end;
+  inherited;
+  if aSocket.Freeing or (FIterator <> aSocket) then exit;
+  // arti-studio: these responses do not come anymore
+  FPendingResponses := 0;
+  FState := hcsIdle;
+end;
+
+procedure TLHTTPClient.Disconnect(const Forced: Boolean = True);
+begin
+  inherited Disconnect(Forced);
+  FPendingResponses := 0;
+  FState := hcsIdle;
 end;
 
 procedure TLHTTPClient.DoDoneInput(ASocket: TLHTTPClientSocket);
 begin
-  Dec(FPendingResponses);
+  if FPendingResponses > 0 then
+    Dec(FPendingResponses);
   if FPendingResponses = 0 then
     FState := hcsIdle
   else
@@ -2447,10 +2699,11 @@ end;
 procedure TLHTTPClient.InternalSendRequest;
 begin
   FOutputEof := false;
-  TLHTTPClientSocket(FIterator).SendRequest;
+  // arti-studio: before, as the connection may end while it sends
   Inc(FPendingResponses);
   if FState = hcsIdle then
     FState := hcsWaiting;
+  TLHTTPClientSocket(FIterator).SendRequest;
 end;
 
 procedure TLHTTPClient.ResetRange;
