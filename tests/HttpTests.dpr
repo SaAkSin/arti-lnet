@@ -466,6 +466,9 @@ begin
   if Session <> nil then
     Http.Session := Session;
   Http.OnError := Error;
+  { The one that came last is asked first. }
+  Handler := THandler.Create;
+  Http.RegisterHandler(Handler);
   Files := TFileHandler.Create;
   Files.DocumentRoot := Dir + 'root';
   Files.Methods := [hmGet, hmHead];
@@ -477,8 +480,6 @@ begin
   Cgi.FScriptPathPrefix := 'cgi/';
   Cgi.FEnvPath := '/bin:/usr/bin';
   Http.RegisterHandler(Cgi);
-  Handler := THandler.Create;
-  Http.RegisterHandler(Handler);
   Check(Http.Listen(0, '127.0.0.1'), 'the server listens');
   Port := PortOf(Http);
 end;
@@ -1440,6 +1441,195 @@ begin
   end;
 end;
 
+{ Programs that the server starts }
+
+{$ifdef UNIX}
+procedure SaveScript(const Name, Text: string);
+begin
+  SaveText(Dir + 'cgi' + PathDelim + Name, '#!/bin/sh' + #10 + Text + #10);
+  fpChmod(Dir + 'cgi' + PathDelim + Name, &755);
+end;
+
+procedure DeleteScripts;
+var
+  Info: TSearchRec;
+begin
+  if FindFirst(Dir + 'cgi' + PathDelim + '*', faAnyFile and not faDirectory, Info) = 0 then
+    repeat
+      DeleteFile(Dir + 'cgi' + PathDelim + Info.Name);
+    until FindNext(Info) <> 0;
+  FindClose(Info);
+end;
+
+const
+  Header = 'printf "Content-Type: text/plain\r\n\r\n"; ';
+  { Waits until the file go is there, but not for ever }
+  WaitGo = 'i=0; while [ ! -e go ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; ';
+
+procedure TestCGI;
+var
+  Server: TServer;
+  Peer, Other: TEnd;
+  Text, Big: string;
+  I: Integer;
+  Code: cint;
+begin
+  Fresh;
+  EnableWriteln := False;
+  Server := TServer.Create;
+  Peer := nil;
+  Other := nil;
+  SaveText(Dir + 'root' + PathDelim + 'small.txt', 'small');
+  try
+    SaveScript('simple', 'printf "Content-Type: text/x\r\n\r\nhello $QUERY_STRING"');
+    Text := Server.Ask(Request('GET /cgi/simple?a=b', 'Connection: close' + CRLF));
+    CheckHas('HTTP/1.1 200 ', Text, 'a script');
+    CheckHas('Content-Type: text/x' + CRLF, Text, 'its type');
+    CheckEquals('hello a=b', Unchunk(Text), 'header and body in one piece');
+    Text := Server.Ask('GET /cgi/simple?a=b HTTP/1.0' + CRLF + CRLF);
+    CheckEquals('hello a=b', Body(Text), 'for HTTP/1.0');
+    Text := Server.Ask(Request('HEAD /cgi/simple', 'Connection: close' + CRLF));
+    CheckHas('HTTP/1.1 200 ', Text, 'HEAD');
+    CheckEquals('', Body(Text), 'HEAD without a body');
+    { The header of a script }
+    SaveScript('head', 'printf "$QUERY_STRING\r\nX-Mine: 1\r\n\r\nbody"');
+    Text := Server.Ask(Request('GET /cgi/head?Status:503%20Too%20Busy', 'Connection: close' + CRLF));
+    { The address is not decoded here. }
+    CheckHas('HTTP/1.1 500 ', Text, 'a status that is no number');
+    SaveScript('head', 'printf "Status:503 Too Busy\r\nX-Mine: 1\r\n\r\nbody"');
+    Text := Server.Ask(Request('GET /cgi/head', 'Connection: close' + CRLF));
+    CheckHas('HTTP/1.1 503 Too Busy' + CRLF, Text, 'a status that the library does not know');
+    CheckHas('X-Mine: 1' + CRLF, Text, 'another line');
+    CheckEquals('body', Unchunk(Text), 'the body with it');
+    SaveScript('head', 'printf "Location: /there\r\n\r\n"');
+    Text := Server.Ask(Request('GET /cgi/head', 'Connection: close' + CRLF));
+    CheckHas('HTTP/1.1 302 Found' + CRLF, Text, 'another address');
+    CheckHas('Location: /there' + CRLF, Text, 'which one');
+    SaveScript('head', 'printf "Status: 307 Later\r\nLocation: http://a/there\r\nContent-Length: 4\r\n\r\nbody"');
+    Text := Server.Ask(Request('GET /cgi/head', 'Connection: close' + CRLF));
+    CheckHas('HTTP/1.1 307 Later' + CRLF, Text, 'another address for now');
+    CheckHas('Content-Length: 4' + CRLF, Text, 'the length of the script');
+    CheckEquals('body', Body(Text), 'the body of this length');
+    SaveScript('head', 'printf "Content-Length: 5000000000\r\n\r\nbody"');
+    Text := Server.Ask(Request('GET /cgi/head', ''));
+    CheckHas('Content-Length: 5000000000' + CRLF, Text, 'less than the script has said');
+    { Wrong ones }
+    CheckHas(' 404 ', Server.Ask(Request('GET /cgi/none', 'Connection: close' + CRLF)), 'no such script');
+    SaveScript('wrong', 'exit 0');
+    CheckHas(' 500 ', Server.Ask(Request('GET /cgi/wrong')), 'a script that says nothing');
+    SaveScript('wrong', 'echo; echo hello');
+    CheckHas(' 200 ', Server.Ask(Request('GET /cgi/wrong', 'Connection: close' + CRLF)), 'an empty header');
+    SaveScript('wrong', 'echo hello; echo; echo hello');
+    CheckHas(' 500 ', Server.Ask(Request('GET /cgi/wrong')), 'a script without a header');
+    SaveScript('wrong', 'printf "X: "; head -c 50000 /dev/zero | tr "\\0" x; echo; echo');
+    CheckHas(' 500 ', Server.Ask(Request('GET /cgi/wrong')), 'a header that is too long');
+    SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+    CheckHas(' 500 ', Server.Ask(Request('GET /a.php')), 'a program that is not there');
+    RenameFile(Dir + 'root' + PathDelim + 'a.php', Dir + 'root' + PathDelim + 'a.PHP');
+    Server.Php.AppName := Dir + 'cgi' + PathDelim + 'php';
+    SaveScript('php', Header + 'echo "file: $SCRIPT_FILENAME"');
+    Text := Server.Ask(Request('GET /a.PHP', 'Connection: close' + CRLF));
+    CheckHas('file: ' + Dir + 'root', Text, 'a script in capital letters is not shown');
+    DeleteFile(Dir + 'root' + PathDelim + 'a.PHP');
+    { A script that works for a while does not stop the others. }
+    Peer := TEnd.Connect(Server.Port);
+    Other := TEnd.Connect(Server.Port);
+    SaveScript('slow', Header + 'echo start; ' + WaitGo + 'echo end');
+    Peer.Send(Request('GET /cgi/slow'));
+    Check(WaitFor(Peer, 'start'), 'the start of a slow script');
+    CheckEquals(0, Pos('end', Peer.Got), 'it is not ready');
+    Other.Send(Request('GET /small.txt'));
+    Check(WaitFor(Other, 'small'), 'another visitor');
+    CheckEquals(0, Pos('end', Peer.Got), 'it is still not ready');
+    Check(Idle < 20, 'the server has nothing to do');
+    { One that waits for the end of its input. The slow one does not hold it open. }
+    SaveScript('cat', Header + 'cat');
+    Other.Got := '';
+    Other.Send(Request('POST /cgi/cat', 'Content-Length: 10' + CRLF) + '12345');
+    Settle;
+    Peer.Free;
+    Peer := TEnd.Connect(Server.Port);
+    Peer.Send(Request('GET /cgi/slow'));
+    Check(WaitFor(Peer, 'start'), 'a slow script again');
+    Other.Send('67890');
+    Check(WaitFor(Other, '0' + CRLF + CRLF), 'the end of the input');
+    CheckEquals('1234567890', Unchunk(Other.Got), 'what came in two parts');
+    CheckEquals(0, Pos('end', Peer.Got), 'the slow one is not ready');
+    SaveText(Dir + 'cgi' + PathDelim + 'go', '');
+    Check(WaitFor(Peer, 'end'), 'the slow one ends');
+    { Much in both directions at once }
+    Big := LongText(1000000);
+    Other.Got := '';
+    Other.Send(Request('POST /cgi/cat', 'Content-Length: 1000000' + CRLF) + Big);
+    Check(WaitFor(Other, CRLF + '0' + CRLF + CRLF), 'much input');
+    CheckSame(Big, Unchunk(Other.Got), 'much input');
+    { A script that complains a lot }
+    SaveScript('complain', 'head -c 300000 /dev/zero | tr "\\0" e >&2; ' + Header + 'echo done');
+    Other.Got := '';
+    Other.Send(Request('GET /cgi/complain'));
+    Check(WaitFor(Other, 'done'), 'much to stderr');
+    WaitFor(Other, '0' + CRLF + CRLF);
+    { One that does not read its input }
+    for I := 1 to 2 do
+    begin
+      SaveScript('deaf', 'exec < /dev/null; ' + Header + 'echo done');
+      Other.Got := '';
+      Other.Send(Request('POST /cgi/deaf', 'Content-Length: 1000000' + CRLF) + Big);
+      Check(WaitFor(Other, 'done'), 'a script that does not read');
+      Check(WaitFor(Other, '0' + CRLF + CRLF), 'its end');
+    end;
+    Other.Got := '';
+    Other.Send(Request('GET /small.txt'));
+    Check(WaitFor(Other, 'small'), 'the connection goes on');
+    { A visitor that does not read, and one that goes }
+    SaveScript('much', Header + 'head -c 20000000 /dev/zero; printf X');
+    Peer.Free;
+    Peer := TEnd.Connect(Server.Port);
+    Peer.Keep := 300;
+    Peer.Send(Request('GET /cgi/much', 'Connection: close' + CRLF));
+    Check(WaitFor(Peer, CRLF + CRLF), 'a script with much to say');
+    Peer.Pause(True);
+    Settle(200);
+    Check(Idle < 20, 'nobody reads, and the server waits');
+    Peer.Pause(False);
+    Check(WaitClosed(Peer), 'all of it');
+    Check(Peer.Count > 20000000, 'not less');
+    FreeAndNil(Peer);
+    for I := 1 to 5 do
+    begin
+      Peer := TEnd.Connect(Server.Port);
+      Peer.Send(Request('GET /cgi/much', 'Connection: close' + CRLF));
+      Check(WaitFor(Peer, CRLF + CRLF), 'once more');
+      FreeAndNil(Peer);
+      Settle(20);
+    end;
+    { Those that have ended are no longer in the list of the system. One may be there, until the
+      next one starts. }
+    Settle(100);
+    Server.Ask(Request('GET /cgi/simple', 'Connection: close' + CRLF));
+    Settle(100);
+    I := 0;
+    while fpWaitPid(-1, @Code, WNOHANG) > 0 do
+      Inc(I);
+    Check(I <= 2, Format('%d processes that nobody has asked', [I]));
+  finally
+    Peer.Free;
+    Other.Free;
+    Server.Free;
+    Done;
+    DeleteScripts;
+    DeleteFile(Dir + 'root' + PathDelim + 'small.txt');
+  end;
+end;
+{$endif}
+
+{ The second parameter is the name of the only test to run. }
+procedure Run(const Name: string; Test: TProcedure);
+begin
+  if (ParamStr(2) = '') or (ParamStr(2) = Name) then
+    Testing.Run(Name, Test);
+end;
+
 begin
   Dir := IncludeTrailingPathDelimiter(GetTempDir) + 'arti-http-' + IntToStr(GetProcessID) + PathDelim;
   ForceDirectories(Dir + 'root');
@@ -1455,8 +1645,11 @@ begin
   Run('bodies of answers', TestBodies);
   Run('requests one after another', TestPipeline);
   Run('an upload', TestUpload);
-  if KeyFile <> '' then
+  if (KeyFile <> '') and (KeyFile <> '-') then
     Run('TLS', TestTLS);
+  {$ifdef UNIX}
+  Run('scripts', TestCGI);
+  {$endif}
   RemoveDir(Dir + 'root');
   RemoveDir(Dir + 'cgi');
   RemoveDir(Dir);
