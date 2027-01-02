@@ -269,10 +269,14 @@ var
   lInfo: Windows.TIME_ZONE_INFORMATION;
 begin
   { lInfo.Bias is in minutes }
-  if Windows.GetTimeZoneInformation(@lInfo) <> $FFFFFFFF then
-    Result := lInfo.Bias * 60
+  // arti-studio: it is what has to be added to the local time to get GMT, so the sign was wrong
+  case Windows.GetTimeZoneInformation(@lInfo) of
+    0: Result := -lInfo.Bias * 60;
+    1: Result := -(lInfo.Bias + lInfo.StandardBias) * 60;
+    2: Result := -(lInfo.Bias + lInfo.DaylightBias) * 60;
   else
     Result := 0;
+  end;
 end;
 
 {$ELSE}
