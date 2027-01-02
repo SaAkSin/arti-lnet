@@ -555,7 +555,10 @@ begin
     Dec(FInputSize, lWritten);
     if FInputSize = 0 then
     begin
+      // arti-studio: another request may send only when the whole record is out
       AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
+      if not SendPrivateBuffer then
+        exit;
       { the others get their turn }
       FClient.RemoveFromSendQueue(Self);
     end;

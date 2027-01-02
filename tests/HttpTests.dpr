@@ -2421,6 +2421,64 @@ begin
   end;
 end;
 
+{ Two visitors send a lot over one connection, while the program reads slowly. Their records must not
+  get into each other. Each record has padding here. }
+procedure TestFastCGITwoUploads;
+const
+  Size = 4500001;
+var
+  Server: TAppServer;
+  App: TApp;
+  Peers: array[0..1] of TEnd;
+  Input: array[0..1] of string;
+  Socket: TLSocket;
+  I, First: Integer;
+  Start: QWord;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  Fresh;
+  Server := TAppServer.Create;
+  App := Server.App;
+  FillChar(Peers, SizeOf(Peers), 0);
+  try
+    Server.Fcgi.Pool.MaxRequestsConn := 1000;
+    App.Values := Pair('FCGI_MPXS_CONNS', '1') + Pair('FCGI_MAX_REQS', '10') + Pair('FCGI_MAX_CONNS', '1');
+    for I := 0 to 1 do
+    begin
+      Peers[I] := TEnd.Connect(Server.Port);
+      Input[I] := StringOfChar(Chr(Ord('A') + I), Size);
+    end;
+    Peers[0].Send(Request('GET /a.php?300'));
+    Check(WaitFor(Peers[0], CRLF + '0' + CRLF + CRLF), 'a request');
+    App.Manual := True;
+    First := Length(App.Requests);
+    for I := 0 to 1 do
+      Peers[I].Send(Request('POST /a.php?echo', Format('Content-Length: %d' + CRLF, [Size])) + Input[I]);
+    Start := GetTickCount64;
+    repeat
+      Loop.CallAction;
+      if Length(App.Requests) <= First then Continue;
+      { Fills the connection, and then empties it a bit }
+      Socket := App.Requests[First].Socket;
+      Socket.IgnoreRead := not Socket.IgnoreRead;
+      if Socket.IgnoreRead then
+        Idle(1);
+    until (App.Errors <> '') or (GetTickCount64 - Start > MaxWait) or (Length(App.Requests) = First + 2) and
+      App.Requests[First].InputDone and App.Requests[First + 1].InputDone;
+    CheckEquals('', App.Errors, 'what the program complains about');
+    CheckEquals(2, Length(App.Requests) - First, 'two requests');
+    CheckEquals(1, App.Accepts, 'one connection');
+    for I := First to High(App.Requests) do
+      CheckSame(Input[Ord(Pos('B', App.Requests[I].Input) = 1)], App.Requests[I].Input,
+        'the input of one visitor');
+  finally
+    for I := 0 to 1 do
+      Peers[I].Free;
+    Server.Free;
+    Done;
+  end;
+end;
+
 { PHP ends the connection after it has answered what it can do. }
 procedure TestFastCGIPhp;
 const
@@ -2647,6 +2705,7 @@ begin
   {$endif}
   Run('FastCGI', TestFastCGI);
   Run('FastCGI with one connection', TestFastCGIKept);
+  Run('FastCGI with two uploads at once', TestFastCGITwoUploads);
   Run('FastCGI like PHP', TestFastCGIPhp);
   Run('FastCGI without a program', TestFastCGINone);
   {$ifdef UNIX}
