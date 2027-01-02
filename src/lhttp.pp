@@ -161,7 +161,7 @@ type
 
   PHeaderOutInfo = ^THeaderOutInfo;
   THeaderOutInfo = record
-    ContentLength: integer;
+    ContentLength: int64;
     TransferEncoding: TLHTTPTransferEncoding;
     ExtraHeaders: TStringBuffer;
     Version: dword;
@@ -212,19 +212,23 @@ type
     FPrepareBuffer: TProcMethod;
     FFinishBuffer: TProcMethod;
     FBufferMemSize: integer;
+    FChunked: boolean;
+    FLimited: boolean;  // arti-studio: FRemaining is what is missing of the announced length
+    FRemaining: int64;
 
     procedure PrepareBuffer;
     procedure PrepareChunk;
     procedure FinishBuffer;
     procedure FinishChunk;
     procedure SelectChunked;
-    procedure SelectBuffered;
     procedure SelectPlain;
+    procedure NewBuffer(MinBufferSize: integer);
     procedure PrependBufferOutput(MinBufferSize: integer);
     procedure PrependStreamOutput(AStream: TStream; AFree: boolean);
+    procedure PrependText(const AText: string);
+    function TakeLength(ASize: int64): int64;
     function FillBuffer: TWriteBlockStatus; virtual; abstract;
     function WriteChunk: TWriteBlockStatus;
-    function WriteBuffer: TWriteBlockStatus;
     function WritePlain: TWriteBlockStatus;
     function WriteBlock: TWriteBlockStatus; override;
   public
@@ -249,7 +253,7 @@ type
   protected
     FStream: TStream;
     FFreeStream: boolean;
-    FStreamSize: integer;
+    FStreamSize: int64;
 
     function FillBuffer: TWriteBlockStatus; override;
   public
@@ -296,24 +300,26 @@ type
     FRequestInputDone: boolean;
     FRequestHeaderDone: boolean;
     FOutputDone: boolean;
-    FInputRemaining: integer;
+    FInputRemaining: int64;
+    FHeaderSize: integer; // arti-studio: of a header in the big buffer, else 0
+    FInputStatus: TLHTTPStatus; // arti-studio: what ProcessEncoding says to a wrong request
     FChunkState: TChunkState;
     FCurrentInput: TOutputItem;
     FCurrentOutput: TOutputItem;
     FLastOutput: TOutputItem;
     FKeepAlive: boolean;
+    FLengthUnknown: boolean; // arti-studio: the header says no length
     FParseBuffer: TParseBufferMethod;
     FParameters: TLHTTPParameterArray;
     FDelayFreeItems: TOutputItem;
 
-    procedure AddContentLength(ALength: integer); virtual; abstract;
     function  CalcAvailableBufferSpace: integer;
     procedure DelayFree(AOutputItem: TOutputItem);
-    procedure DoneBuffer(AOutput: TBufferOutput); virtual;
     procedure FreeDelayFreeItems;
     procedure LogAccess(const AMessage: string); virtual;
     procedure LogMessage; virtual;
     procedure FlushRequest; virtual;
+    procedure InputError; virtual;
     procedure PackRequestBuffer;
     procedure PackInputBuffer;
     function  ParseRequest: boolean;
@@ -353,8 +359,6 @@ type
     FLogMessage: TStringBuffer;
     FSetupEncodingState: TSetupEncodingState;
 
-    procedure AddContentLength(ALength: integer); override;
-    procedure DoneBuffer(AOutput: TBufferOutput); override;
     procedure FlushRequest; override;
     function  HandleURI: TOutputItem; virtual;
     procedure LogAccess(const AMessage: string); override;
@@ -425,7 +429,6 @@ type
     FError: TLHTTPClientError;
     FStatusDone: boolean; // arti-studio: the status line of this response is read
 
-    procedure AddContentLength(ALength: integer); override;
     function  GetResponseReason: string;
     function  GetResponseStatus: TLHTTPStatus;
     procedure Cancel(AError: TLHTTPClientError);
@@ -480,7 +483,7 @@ type
     procedure ResetRange;
     procedure SendRequest;
 
-    property ContentLength: integer read FHeaderOut.ContentLength write FHeaderOut.ContentLength;
+    property ContentLength: int64 read FHeaderOut.ContentLength write FHeaderOut.ContentLength;
     property Method: TLHTTPMethod read FRequest.Method write FRequest.Method;
     property PendingResponses: integer read FPendingResponses;
     property RangeStart: qword read FRequest.RangeStart write FRequest.RangeStart;
@@ -551,30 +554,44 @@ begin
   until AValue = 0;
 end;
 
-procedure HexToInt(ABuffer: pchar; out AValue: dword; out ACode: integer);
+// arti-studio: false when there is no number, when it is too big, or when something else than an
+// extension of the chunk follows
+function ParseChunkSize(ABuffer: pchar; out AValue: int64): boolean;
 var
-  Val, Incr: dword;
-  Start: pchar;
+  lDigit: integer;
+  lStart: pchar;
 begin
-  Val := 0;
-  ACode := 0;
-  Start := ABuffer;
-  while ABuffer^ <> #0 do
-  begin
-    if (ABuffer^ >= '0') and (ABuffer^ <= '9') then
-      Incr := ord(ABuffer^) - ord('0')
-    else if (ABuffer^ >= 'A') and (ABuffer^ <= 'F') then
-      Incr := ord(ABuffer^) - ord('A') + 10
-    else if (ABuffer^ >= 'a') and (ABuffer^ <= 'f') then
-      Incr := ord(ABuffer^) - ord('a') + 10
-    else begin
-      ACode := ABuffer - Start + 1;
+  AValue := 0;
+  lStart := ABuffer;
+  repeat
+    case ABuffer^ of
+      '0'..'9': lDigit := ord(ABuffer^) - ord('0');
+      'A'..'F': lDigit := ord(ABuffer^) - ord('A') + 10;
+      'a'..'f': lDigit := ord(ABuffer^) - ord('a') + 10;
+    else
       break;
     end;
-    Val := (Val shl 4) + Incr;
+    if AValue > high(AValue) shr 4 then
+      exit(false);
+    AValue := (AValue shl 4) + lDigit;
+    Inc(ABuffer);
+  until false;
+  Result := (ABuffer > lStart) and (ABuffer^ in [#0, ' ', #9, ';']);
+end;
+
+// arti-studio: Val takes '$10' and '+5' as well, which another server in front reads differently
+function ParseLength(ABuffer: pchar; out AValue: int64): boolean;
+begin
+  AValue := 0;
+  Result := ABuffer^ <> #0;
+  while ABuffer^ <> #0 do
+  begin
+    if not (ABuffer^ in ['0'..'9'])
+      or (AValue > (high(AValue) - (ord(ABuffer^) - ord('0'))) div 10) then
+      exit(false);
+    AValue := AValue * 10 + (ord(ABuffer^) - ord('0'));
     Inc(ABuffer);
   end;
-  AValue := Val;
 end;
 
 function EscapeCookie(const AInput: string): string;
@@ -674,12 +691,20 @@ procedure TBufferOutput.Add(ABuf: pointer; ASize: integer);
 var
   copySize: integer;
 begin
+  // arti-studio: what waits to be sent was overwritten
+  if FOutputPending then
+  begin
+    FSocket.PrependOutput(TMemoryOutput.Create(FSocket, FBuffer, FBufferPos, FBufferSize, true), Self);
+    FOutputPending := false;
+    NewBuffer(ASize);
+  end;
   repeat
     copySize := FBufferSize-FBufferPos;
     if copySize > ASize then
       copySize := ASize;
     Move(ABuf^, FBuffer[FBufferPos], copySize);
     Inc(FBufferPos, copySize);
+    Inc(ABuf, copySize); // arti-studio: the start was sent again and again
     Dec(ASize, copySize);
     if ASize = 0 then
       break;
@@ -692,37 +717,86 @@ begin
   Add(PChar(AStr), Length(AStr));
 end;
 
-procedure TBufferOutput.PrependStreamOutput(AStream: TStream; AFree: boolean);
+// arti-studio: how many of these bytes belong to the length that was announced
+function TBufferOutput.TakeLength(ASize: int64): int64;
 begin
+  Result := ASize;
+  if not FLimited then exit;
+  if Result > FRemaining then
+    Result := FRemaining;
+  Dec(FRemaining, Result);
+end;
+
+procedure TBufferOutput.PrependText(const AText: string);
+var
+  lBuffer: pchar;
+begin
+  lBuffer := GetMem(Length(AText));
+  Move(AText[1], lBuffer^, Length(AText));
+  FSocket.PrependOutput(TMemoryOutput.Create(FSocket, lBuffer, 0, Length(AText), true), Self);
+end;
+
+procedure TBufferOutput.PrependStreamOutput(AStream: TStream; AFree: boolean);
+var
+  lSize: int64;
+  lOutput: TStreamOutput;
+begin
+  lSize := AStream.Size-AStream.Position;
+  if lSize <= 0 then
+  begin
+    if AFree then
+      AStream.Free;
+    exit;
+  end;
+  // arti-studio: the stream was sent between the chunks without being one
+  if FChunked then
+    PrependText(IntToHex(lSize, 1)+#13#10);
+  if TakeLength(lSize) < lSize then
+    FSocket.FKeepAlive := false;
   if AStream is TMemoryStream then
     FSocket.PrependOutput(TMemoryStreamOutput.Create(FSocket, TMemoryStream(AStream), AFree), Self)
-  else
-    FSocket.PrependOutput(TStreamOutput.Create(FSocket, AStream, AFree), Self);
+  else begin
+    lOutput := TStreamOutput.Create(FSocket, AStream, AFree);
+    lOutput.FLimited := true;
+    lOutput.FRemaining := lSize;
+    FSocket.PrependOutput(lOutput, Self);
+  end;
+  if FChunked then
+    PrependText(#13#10);
 end;
 
 procedure TBufferOutput.Add(AStream: TStream; AQueue: boolean = false;
   AFree: boolean = true);
 var
-  size, copySize: integer;
+  size: int64;
+  copySize: integer;
 begin
   size := AStream.Size - AStream.Position;
-  repeat
+  // arti-studio: went on to copy and to queue the same stream again and again
+  if AQueue and (size > FBufferSize-FBufferPos) then
+  begin
+    PrependBufferOutput(0);
+    PrependStreamOutput(AStream, AFree);
+    exit;
+  end;
+  while size > 0 do
+  begin
     copySize := FBufferSize-FBufferPos;
-    if copySize > size then
-      copySize := size;
-    AStream.Read(FBuffer[FBufferPos], copySize);
-    Inc(FBufferPos, copySize);
-    Dec(size, copySize);
-    if size = 0 then
-      break;
-    if AQueue then
+    if copySize = 0 then
     begin
       PrependBufferOutput(0);
-      PrependStreamOutput(AStream, AFree);
-    end else begin
-      PrependBufferOutput(size);
+      continue;
     end;
-  until false;
+    if copySize > size then
+      copySize := size;
+    copySize := AStream.Read(FBuffer[FBufferPos], copySize);
+    if copySize <= 0 then
+      break;
+    Inc(FBufferPos, copySize);
+    Dec(size, copySize);
+  end;
+  if AQueue and AFree then
+    AStream.Free;
 end;
 
 procedure TBufferOutput.PrepareChunk;
@@ -756,19 +830,32 @@ end;
 
 procedure TBufferOutput.FinishBuffer;
 begin
-  { nothing to do }
+  FBufferSize := FBufferPos;
+  FBufferPos := FBufferOffset;
 end;
 
-procedure TBufferOutput.PrependBufferOutput(MinBufferSize: integer);
+procedure TBufferOutput.NewBuffer(MinBufferSize: integer);
 begin
-  FFinishBuffer();
-  FSocket.PrependOutput(TMemoryOutput.Create(FSocket, FBuffer, FBufferOffset,
-    FBufferPos, true), Self);
   FBufferMemSize := MinBufferSize;
   if FBufferMemSize < DataBufferSize then
     FBufferMemSize := DataBufferSize;
   FBuffer := GetMem(FBufferMemSize);
   FPrepareBuffer();
+end;
+
+procedure TBufferOutput.PrependBufferOutput(MinBufferSize: integer);
+begin
+  FBufferPos := FBufferOffset + TakeLength(FBufferPos-FBufferOffset);
+  // arti-studio: a chunk without anything in it would end the answer
+  if FBufferPos > FBufferOffset then
+  begin
+    // arti-studio: FinishChunk changes the position and the size, and the item got the wrong ones
+    FFinishBuffer();
+    FSocket.PrependOutput(TMemoryOutput.Create(FSocket, FBuffer, FBufferPos,
+      FBufferSize, true), Self);
+  end else
+    FreeMem(FBuffer);
+  NewBuffer(MinBufferSize);
 end;
 
 function TBufferOutput.WriteChunk: TWriteBlockStatus;
@@ -797,6 +884,9 @@ begin
       FBuffer[FBufferSize+4] := #10;
       inc(FBufferSize, 5);
     end;
+    // arti-studio: what Add has put before this item goes first
+    if FSocket.FCurrentOutput <> Self then
+      exit(wsPendingData);
   end else
     Result := EofToWriteStatus[FEof];
   if FOutputPending then
@@ -810,51 +900,24 @@ begin
   end;
 end;
 
-function TBufferOutput.WriteBuffer: TWriteBlockStatus;
-begin
-  if not FOutputPending then
-  begin
-    Result := FillBuffer;
-    FEof := Result = wsDone;
-    FOutputPending := FEof;
-    if FOutputPending or (FBufferPos = FBufferSize) then
-    begin
-      if FBufferPos > FBufferOffset then
-      begin
-        FSocket.AddContentLength(FBufferPos-FBufferOffset);
-        if not FEof then
-          PrependBufferOutput(0)
-        else begin
-          FBufferSize := FBufferPos;
-          FBufferPos := FBufferOffset;
-        end;
-      end else begin
-        FBufferPos := 0;
-        FBufferSize := 0;
-      end;
-      if FEof then
-        FSocket.DoneBuffer(Self);
-    end;
-  end else
-    Result := EofToWriteStatus[FEof];
-  if Result = wsDone then
-    Result := inherited WriteBlock;
-end;
-
 function TBufferOutput.WritePlain: TWriteBlockStatus;
 begin
-  if not FOutputPending then
+  if not FOutputPending and not FEof then
   begin
     Result := FillBuffer;
-    FEof := Result = wsDone;
-    if FBufferPos > FBufferOffset then
+    // arti-studio: no more than the announced length, or the client takes the rest for the next
+    // answer
+    FBufferSize := FBufferOffset + TakeLength(FBufferPos-FBufferOffset);
+    FBufferPos := FBufferOffset;
+    FOutputPending := FBufferSize > FBufferPos;
+    FEof := (Result = wsDone) or (FLimited and (FRemaining = 0));
+    if FSocket.FCurrentOutput <> Self then
+      exit(wsPendingData);
+    // arti-studio: asked for more without an end when there was nothing yet
+    if (Result = wsWaitingData) and not FOutputPending and not FEof then
     begin
-      FOutputPending := true;
-      FBufferSize := FBufferPos;
-      FBufferPos := FBufferOffset;
-    end else begin
-      FBufferSize := 0;
-      FBufferPos := 0;
+      PrepareBuffer;
+      exit;
     end;
   end;
   Result := inherited WriteBlock;
@@ -862,7 +925,9 @@ begin
   begin
     PrepareBuffer;
     if not FEof then
-      Result := wsPendingData;
+      Result := wsPendingData
+    else if FLimited and (FRemaining > 0) then
+      FSocket.FKeepAlive := false;
   end;
 end;
 
@@ -873,22 +938,16 @@ end;
 
 procedure TBufferOutput.SelectChunked;
 begin
+  FChunked := true;
   FPrepareBuffer := @PrepareChunk;
   FWriteBlock := @WriteChunk;
   FFinishBuffer := @FinishChunk;
   PrepareChunk;
 end;
 
-procedure TBufferOutput.SelectBuffered;
-begin
-  FPrepareBuffer := @PrepareBuffer;
-  FWriteBlock := @WriteBuffer;
-  FFinishBuffer := @FinishBuffer;
-  PrepareBuffer;
-end;
-
 procedure TBufferOutput.SelectPlain;
 begin
+  FChunked := false;
   FPrepareBuffer := @PrepareBuffer;
   FWriteBlock := @WritePlain;
   FFinishBuffer := @FinishBuffer;
@@ -939,7 +998,8 @@ var
 begin
   lRead := FStream.Read(FBuffer[FBufferPos], FBufferSize-FBufferPos);
   Inc(FBufferPos, lRead);
-  Result := BufferEmptyToWriteStatus[FStream.Position >= FStreamSize];
+  // arti-studio: a stream that has become shorter never ended
+  Result := BufferEmptyToWriteStatus[(lRead <= 0) or (FStream.Position >= FStreamSize)];
 end;
 
 { TMemoryStreamOutput }
@@ -962,16 +1022,18 @@ end;
 
 function TMemoryStreamOutput.WriteBlock: TWriteBlockStatus;
 var
-  lWritten: integer;
+  lSize: int64;
 begin
-  if not FOutputPending then
-    exit(wsDone);
-
-  lWritten := FSocket.Send(PByte(FStream.Memory)[FStream.Position], FStream.Size-FStream.Position);
-  FStream.Position := FStream.Position + lWritten;
+  lSize := FStream.Size-FStream.Position;
+  if lSize > high(integer) then
+    lSize := high(integer);
+  if lSize > 0 then
+    FStream.Position := FStream.Position
+      + FSocket.Send(PByte(FStream.Memory)[FStream.Position], lSize);
   FOutputPending := FStream.Position < FStream.Size;
   FEof := not FOutputPending;
-  Result := EofToWriteStatus[FEof];
+  // arti-studio: waited for an event after a part was sent, which only comes when nothing fits in
+  Result := BufferEmptyToWriteStatus[FEof];
 end;
 
 { TLHTTPSocket }
@@ -990,26 +1052,25 @@ end;
 
 destructor TLHTTPSocket.Destroy;
 begin
-  FreeDelayFreeItems;
   inherited;
+  FreeDelayFreeItems; // arti-studio: after Disconnect, which adds to them
   FreeMem(FBuffer);
   FreeMem(FRequestBuffer); // arti-studio: was lost when the socket closed amid a big request
 end;
 
 procedure TLHTTPSocket.Disconnect(const Forced: Boolean = True);
-var
-  lOutput: TOutputItem;
 begin
   inherited Disconnect(Forced);
 
+  // arti-studio: an item that finds out while it sends was freed under its feet
   while FCurrentOutput <> nil do
   begin
-    lOutput := FCurrentOutput;
+    DelayFree(FCurrentOutput);
     FCurrentOutput := FCurrentOutput.FNext;
-    lOutput.Free;
   end;
-  if FCurrentInput <> nil then
-    FreeAndNil(FCurrentInput);
+  FLastOutput := nil;
+  DelayFree(FCurrentInput);
+  FCurrentInput := nil;
 end;
 
 procedure TLHTTPSocket.FreeDelayFreeItems;
@@ -1034,10 +1095,6 @@ begin
     FDelayFreeItems.FPrevDelayFree := AOutputItem;
   AOutputItem.FNextDelayFree := FDelayFreeItems;
   FDelayFreeItems := AOutputItem;
-end;
-
-procedure TLHTTPSocket.DoneBuffer(AOutput: TBufferOutput);
-begin
 end;
 
 procedure TLHTTPSocket.LogMessage;
@@ -1068,6 +1125,9 @@ procedure TLHTTPSocket.PrependOutput(ANewItem, AItem: TOutputItem);
 begin
   ANewItem.FPrev := AItem.FPrev;
   ANewItem.FNext := AItem;
+  // arti-studio: the item before did not know of the new one
+  if ANewItem.FPrev <> nil then
+    ANewItem.FPrev.FNext := ANewItem;
   AItem.FPrev := ANewItem;
   if FCurrentOutput = AItem then
     FCurrentOutput := ANewItem;
@@ -1090,6 +1150,9 @@ end;
 procedure TLHTTPSocket.ResetDefaults;
 begin
   FParseBuffer := @ParseRequest;
+  FInputStatus := hsOK;
+  FHeaderSize := 0;
+  FLengthUnknown := false;
 end;
 
 procedure TLHTTPSocket.FlushRequest;
@@ -1148,7 +1211,12 @@ var
   lBytesLeft: integer;
   lFreeBuffer: pchar;
 begin
-  if (FRequestBuffer <> nil) and (FBufferEnd-FBufferPos <= RequestBufferSize) then
+  if FRequestPos = nil then
+    FRequestPos := FBuffer;
+  lBytesLeft := FBufferEnd-FRequestPos;
+  { include null-terminator, where FBufferEnd is pointing at }
+  // arti-studio: only looked at what comes after FBufferPos. The rest of a request did not fit in.
+  if (FRequestBuffer <> nil) and (lBytesLeft+1 <= RequestBufferSize) then
   begin
     { switch back to normal size buffer }
     lFreeBuffer := FBuffer;
@@ -1157,16 +1225,14 @@ begin
     FRequestBuffer := nil;
   end else
     lFreeBuffer := nil;
-  if FRequestPos <> nil then
+  if FRequestPos <> FBuffer then
   begin
-    lBytesLeft := FBufferEnd-FRequestPos;
     FBufferEnd := FBuffer+lBytesLeft;
     RelocateVariable(FBufferPos);
     RelocateVariables;
-    { include null-terminator, where FBufferEnd is pointing at }
     Move(FRequestPos^, FBuffer^, lBytesLeft+1);
-    FRequestPos := nil;
   end;
+  FRequestPos := nil;
   if lFreeBuffer <> nil then
     FreeMem(lFreeBuffer);
 end;
@@ -1174,6 +1240,7 @@ end;
 procedure TLHTTPSocket.PackInputBuffer;
 var
   lBytesLeft: integer;
+  lBuffer: pchar;
 begin
   { use bigger buffer for more speed }
   if FRequestBuffer = nil then
@@ -1181,11 +1248,27 @@ begin
     FRequestBuffer := FBuffer;
     FBuffer := GetMem(DataBufferSize);
     FBufferSize := DataBufferSize;
-    FRequestPos := nil;
+  end else
+  if FHeaderSize > 0 then
+  begin
+    // arti-studio: the header is in this buffer, too, when the request came right behind another
+    // one. The body overwrote it, and the address of the request became what the body said.
+    if FRequestPos = nil then
+      FRequestPos := FBuffer;
+    if FHeaderSize > RequestBufferSize then
+      ReallocMem(FRequestBuffer, FHeaderSize);
+    Move(FRequestPos^, FRequestBuffer^, FHeaderSize);
+    lBuffer := FBuffer;
+    FBuffer := FRequestBuffer;
+    RelocateVariables;
+    FBuffer := lBuffer;
   end;
+  FHeaderSize := 0;
+  FRequestPos := nil;
   lBytesLeft := FBufferEnd-FBufferPos;
   Move(FBufferPos^, FBuffer^, lBytesLeft);
   FBufferEnd := FBuffer+lBytesLeft;
+  FBufferEnd^ := #0;
   FBufferPos := FBuffer;
 end;
 
@@ -1203,14 +1286,21 @@ begin
   dec(FInputRemaining, lNumBytes);
   Result := FInputRemaining > 0;
   { prepare for more data, if more data coming }
-  if Result and (FBufferPos+FInputRemaining > FBuffer+FBufferSize) then
+  // arti-studio: one byte of the buffer is for the #0, so a body that ended with the buffer never
+  // ended
+  if Result and (FInputRemaining >= FBuffer+FBufferSize-FBufferPos) then
     PackInputBuffer;
+end;
+
+// arti-studio: what follows cannot be understood anymore
+procedure TLHTTPSocket.InputError;
+begin
+  Disconnect;
 end;
 
 function TLHTTPSocket.ParseEntityChunked: boolean;
 var
   lLineEnd, lNextLine: pchar;
-  lCode: integer;
 begin
   repeat
     if FChunkState = csFinished then
@@ -1223,7 +1313,20 @@ begin
 
     lLineEnd := StrScan(FBufferPos, #10);
     if lLineEnd = nil then
+    begin
+      // arti-studio: nothing more was read when the line began at the end of a full buffer
+      if CalcAvailableBufferSpace = 0 then
+      begin
+        PackInputBuffer;
+        if CalcAvailableBufferSpace = 0 then
+        begin
+          FChunkState := csFinished;
+          InputError;
+          exit(false);
+        end;
+      end;
       exit(true);
+    end;
 
     lNextLine := lLineEnd+1;
     if (lLineEnd > FBufferPos) and ((lLineEnd-1)^ = #13) then
@@ -1232,12 +1335,11 @@ begin
       csInitial:
       begin
         lLineEnd^ := #0;
-        HexToInt(FBufferPos, dword(FInputRemaining), lCode);
         // arti-studio: a negative length moved the buffer back
-        if (lCode = 1) or (FInputRemaining < 0) then
+        if not ParseChunkSize(FBufferPos, FInputRemaining) then
         begin
           FChunkState := csFinished;
-          Disconnect;
+          InputError;
           exit(false);
         end;
         if FInputRemaining = 0 then
@@ -1248,15 +1350,21 @@ begin
       csDataEnd:
       begin
         { skip empty line }
+        if lLineEnd <> FBufferPos then
+        begin
+          FChunkState := csFinished;
+          InputError;
+          exit(false);
+        end;
         FChunkState := csInitial;
       end;
       csTrailer:
       begin
         { trailer is optional, empty line indicates end }
+        // arti-studio: its lines replaced the ones of the header, although the request was
+        // accepted with those
         if lLineEnd = FBufferPos then
-          FChunkState := csFinished
-        else
-          ParseParameterLine(lLineEnd);
+          FChunkState := csFinished;
       end;
     end;
     FBufferPos := lNextLine;
@@ -1273,8 +1381,9 @@ begin
     if pLineEnd = nil then
     begin
       if (FRequestBuffer <> nil) or (FRequestPos <> nil) then
-        PackRequestBuffer
-      else if CalcAvailableBufferSpace = 0 then
+        PackRequestBuffer;
+      // arti-studio: nobody noticed when the big buffer was full
+      if CalcAvailableBufferSpace = 0 then
         WriteError(hsRequestTooLong);
       exit(true);
     end;
@@ -1283,6 +1392,12 @@ begin
     if (pLineEnd > FBufferPos) and ((pLineEnd-1)^ = #13) then
       dec(pLineEnd);
     pLineEnd^ := #0;
+    if FRequestBuffer <> nil then
+    begin
+      FHeaderSize := pNextLine-FBuffer;
+      if FRequestPos <> nil then
+        FHeaderSize := pNextLine-FRequestPos;
+    end;
     ParseLine(pLineEnd);
     FBufferPos := pNextLine;
     if FRequestHeaderDone then
@@ -1296,24 +1411,35 @@ var
   I: TLHTTPParameter;
   lLen: integer;
 begin
-  lPos := StrScan(FBufferPos, ' ');
-  if (lPos = nil) or (lPos = FBufferPos) or ((lPos-1)^ <> ':') then
+  // arti-studio: looked for the space after the colon, which may be missing like the value
+  lPos := FBufferPos;
+  while not (lPos^ in [#0, ':', ' ', #9]) do
+    inc(lPos);
+  if (lPos = FBufferPos) or (lPos^ <> ':') then
   begin
     WriteError(hsBadRequest);
     exit;
   end;
 
   { null-terminate at colon }
-  (lPos-1)^ := #0;
+  lPos^ := #0;
   StrUpper(FBufferPos);
-  lLen := lPos-FBufferPos-1;
+  lLen := lPos-FBufferPos;
   for I := Low(TLHTTPParameter) to High(TLHTTPParameter) do
     if (Length(HTTPParameterStrings[I]) = lLen)
     and CompareMem(FBufferPos, PChar(HTTPParameterStrings[I]), lLen) then
     begin
       repeat
         inc(lPos);
-      until lPos^ <> ' ';
+      until not (lPos^ in [' ', #9]);
+      while (pLineEnd > lPos) and ((pLineEnd-1)^ in [' ', #9]) do
+        dec(pLineEnd);
+      pLineEnd^ := #0;
+      // arti-studio: who decides for one of two different lengths reads another request in it than
+      // a server in front
+      if (I in [hpContentLength, hpTransferEncoding]) and (FParameters[I] <> nil)
+        and (StrComp(FParameters[I], lPos) <> 0) then
+        FInputStatus := hsBadRequest;
       FParameters[I] := lPos;
       break;
     end;
@@ -1348,43 +1474,29 @@ begin
 end;
 
 function TLHTTPSocket.ProcessEncoding: boolean;
-var
-  lCode: integer;
-  lParam: pchar;
 begin
-  Result := true;
-  lParam := FParameters[hpContentLength];
-  if lParam <> nil then
+  if FParameters[hpTransferEncoding] <> nil then
   begin
-    FParseBuffer := @ParseEntityPlain;
-    Val(lParam, FInputRemaining, lCode);
-    // arti-studio: a negative length moved the buffer back
-    if (lCode <> 0) or (FInputRemaining < 0) then
-    begin
-      FInputRemaining := 0;
-      WriteError(hsBadRequest);
-    end;
-    exit;
-  end;
-
-  lParam := FParameters[hpTransferEncoding];
-  if lParam <> nil then
-  begin
-    if StrIComp(lParam, 'chunked') = 0 then
+    if StrIComp(FParameters[hpTransferEncoding], 'chunked') = 0 then
     begin
       FParseBuffer := @ParseEntityChunked;
       FChunkState := csInitial;
     end else
-      Result := false;
-    exit;
-  end;
-
-  { only if keep-alive, then user must specify either of above headers to
-    indicate next header's start }
-  lParam := FParameters[hpConnection];
-  FRequestInputDone := (lParam <> nil) and (StrIComp(lParam, 'keep-alive') = 0);
-  if not FRequestInputDone then
+      FInputStatus := hsNotImplemented;
+  end else
+  if FParameters[hpContentLength] <> nil then
   begin
+    FParseBuffer := @ParseEntityPlain;
+    if not ParseLength(FParameters[hpContentLength], FInputRemaining) then
+      FInputStatus := hsBadRequest;
+  end else
+    // arti-studio: nothing says that more follows. The server took the next request for the body
+    // of this one, unless the client had asked to keep the connection.
+    FRequestInputDone := true;
+  Result := FInputStatus = hsOK;
+  if not Result then
+  begin
+    { nobody knows where this one ends }
     FParseBuffer := @ParseEntityPlain;
     FInputRemaining := high(FInputRemaining);
   end;
@@ -1400,16 +1512,18 @@ begin
       AHeaderOut^.TransferEncoding := teChunked;
       AOutputItem.SelectChunked;
     end else begin
-      { we need to buffer the response to find its length }
+      // arti-studio: the end of the connection is the end of the response. To find the length, the
+      // response was kept in memory, but parts of it were lost or came before the header.
       AHeaderOut^.TransferEncoding := teIdentity;
-      AOutputItem.SelectBuffered;
-      { need to accumulate data before starting header output }
-      AddToOutput(AOutputItem);
-      exit(false);
+      AOutputItem.SelectPlain;
+      FLengthUnknown := true;
+      FKeepAlive := false;
     end;
   end else begin
     AHeaderOut^.TransferEncoding := teIdentity;
     AOutputItem.SelectPlain;
+    AOutputItem.FLimited := true;
+    AOutputItem.FRemaining := AHeaderOut^.ContentLength;
   end;
   Result := true;
 end;
@@ -1428,8 +1542,10 @@ begin
 end;
 
 procedure TLHTTPSocket.WriteBlock;
+var
+  lOutput: TOutputItem;
 begin
-  while true do
+  while FConnectionStatus = scConnected do
   begin
     if FCurrentOutput = nil then
     begin
@@ -1457,8 +1573,11 @@ begin
     if (FConnectionStatus <> scConnected) or not (ssCanSend in FSocketState) then
       break;
 
-    case FCurrentOutput.WriteBlock of
+    lOutput := FCurrentOutput;
+    case lOutput.WriteBlock of
       wsDone:
+      // arti-studio: there is none left when the connection was lost
+      if FCurrentOutput = lOutput then
       begin
         if FCurrentOutput = FLastOutput then
           FLastOutput := nil;
@@ -1473,7 +1592,7 @@ begin
       end;
     end;
     { nothing left to write, request was busy and now completed }
-    if FCurrentOutput = nil then
+    if (FCurrentOutput = nil) and (FConnectionStatus = scConnected) then
     begin
       LogMessage;
       FOutputDone := true;
@@ -1497,22 +1616,6 @@ begin
   FreeMem(FLogMessage.Memory);
   FreeMem(FHeaderOut.ExtraHeaders.Memory);
   inherited;
-end;
-
-procedure TLHTTPServerSocket.AddContentLength(ALength: integer);
-begin
-  Inc(FHeaderOut.ContentLength, ALength);
-end;
-
-procedure TLHTTPServerSocket.DoneBuffer(AOutput: TBufferOutput);
-begin
-  if FCurrentOutput <> AOutput then
-  begin
-    RemoveOutput(AOutput);
-    AOutput.FNext := FCurrentOutput;
-    FCurrentOutput := AOutput;
-  end;
-  WriteHeaders(AOutput, nil);
 end;
 
 procedure TLHTTPServerSocket.LogAccess(const AMessage: string);
@@ -1592,7 +1695,7 @@ end;
 
 procedure TLHTTPServerSocket.ParseRequestLine(pLineEnd: pchar);
 var
-  lPos: pchar;
+  lPos, lHost: pchar;
   I: TLHTTPMethod;
   NowLocal: TDateTime;
 begin
@@ -1603,7 +1706,7 @@ begin
   FLogMessage.Pos := FLogMessage.Memory;
   AppendString(FLogMessage, PeerAddress);
   AppendString(FLogMessage, ' - [');
-  AppendString(FLogMessage, FormatDateTime('dd/mmm/yyyy:hh:nn:ss', NowLocal));
+  AppendString(FLogMessage, HTTPFormatDateTime('dd/mmm/yyyy:hh:nn:ss', NowLocal));
   AppendString(FLogMessage, TLHTTPServer(FCreator).FLogMessageTZString);
   AppendString(FLogMessage, FBufferPos, pLineEnd-FBufferPos);
   AppendString(FLogMessage, '" ');
@@ -1664,15 +1767,29 @@ begin
     end;
   end;
 
-  if ((pLineEnd-FRequestInfo.Argument) > 7) and (StrIComp(FRequestInfo.Argument, 'http://') = 0) then
+  // arti-studio: this looked for an address that is nothing but 'http://', and then crashed
+  if StrLIComp(FRequestInfo.Argument, 'http://', 7) = 0 then
   begin
     { absolute URI }
     lPos := FRequestInfo.Argument+7;
     while (lPos^ = '/') do
       Inc(lPos);
-    FParameters[hpHost] := lPos;
-    lPos := StrScan(lPos, '/');
+    lHost := lPos;
+    while not (lPos^ in ['/', '?', #0]) do
+      Inc(lPos);
     FRequestInfo.Argument := lPos;
+    if lPos = lHost then
+    begin
+      WriteError(hsBadRequest);
+      exit;
+    end;
+    { one to the left, where there is a slash, to make room for the #0 }
+    Move(lHost^, (lHost-1)^, lPos-lHost);
+    (lPos-1)^ := #0;
+    FParameters[hpHost] := lHost-1;
+    { no path is the same as '/' }
+    if lPos^ <> '/' then
+      exit;
   end;
   { FRequestInfo.Argument now points to an "abs_path" }
   if FRequestInfo.Argument[0] <> '/' then
@@ -1721,9 +1838,14 @@ begin
   begin
     WriteError(hsForbidden);
   end else begin
+    // arti-studio: a wrong length was answered twice, and after an unknown encoding the connection
+    // stayed open for ever
+    if (FParameters[hpContentLength] <> nil) and (FParameters[hpTransferEncoding] <> nil) then
+      FInputStatus := hsBadRequest;
     if not ProcessEncoding then
     begin
-      WriteError(hsNotImplemented);
+      FKeepAlive := false;
+      WriteError(FInputStatus);
       exit;
     end;
 
@@ -1753,10 +1875,8 @@ begin
     begin
       if TryHTTPDateStrToDateTime(FParameters[hpIfModifiedSince], lDateTime) then
       begin
-        if lDateTime > FRequestInfo.DateTime then
-          FResponseInfo.Status := hsBadRequest
-        else
-        if FResponseInfo.LastModified <= lDateTime then
+        // arti-studio: a date to come is to be ignored, and no reason to refuse the page
+        if (lDateTime <= FRequestInfo.DateTime) and (FResponseInfo.LastModified <= lDateTime) then
           FResponseInfo.Status := hsNotModified;
       end;
     end else
@@ -1791,7 +1911,7 @@ begin
   if PrepareResponse(AOutputItem, ACustomErrorMessage) then
   begin
     if FRequestInfo.RequestType <> hmHead then
-      FHeaderOut.ContentLength := AOutputItem.FBufferSize
+      FHeaderOut.ContentLength := AOutputItem.FBufferSize-AOutputItem.FBufferPos
     else
       FHeaderOut.ContentLength := 0;
     WriteHeaders(nil, AOutputItem);
@@ -1832,6 +1952,7 @@ begin
   FResponseInfo.Status := AStatus;
   FHeaderOut.ContentLength := Length(lMessage);
   FHeaderOut.TransferEncoding := teIdentity;
+  FLengthUnknown := false;
   if Length(lMessage) > 0 then
   begin
     FResponseInfo.ContentType := 'text/html';
@@ -1857,7 +1978,7 @@ begin
   AppendChar(lMessage, ' ');
   AppendString(lMessage, HTTPTexts[FResponseInfo.Status]);
   AppendString(lMessage, #13#10+'Date: ');
-  AppendString(lMessage, FormatDateTime(HTTPDateFormat, FRequestInfo.DateTime));
+  AppendString(lMessage, HTTPFormatDateTime(HTTPDateFormat, FRequestInfo.DateTime));
   AppendString(lMessage, ' GMT');
   tempStr := TLHTTPServer(FCreator).ServerSoftware;
   if Length(tempStr) > 0 then
@@ -1877,9 +1998,13 @@ begin
   end;
   if FHeaderOut.TransferEncoding = teIdentity then
   begin
-    AppendString(lMessage, #13#10+'Content-Length: ');
-    Str(FHeaderOut.ContentLength, lTemp);
-    AppendString(lMessage, lTemp);
+    // arti-studio: 0 is not the length of what the client has, and is forbidden with 204
+    if not FLengthUnknown and not (FResponseInfo.Status in [hsNoContent, hsNotModified]) then
+    begin
+      AppendString(lMessage, #13#10+'Content-Length: ');
+      Str(FHeaderOut.ContentLength, lTemp);
+      AppendString(lMessage, lTemp);
+    end;
   end else begin
     { only other possibility: teChunked }
     AppendString(lMessage, #13#10+'Transfer-Encoding: chunked');
@@ -1887,7 +2012,7 @@ begin
   if FResponseInfo.LastModified <> 0.0 then
   begin
     AppendString(lMessage, #13#10+'Last-Modified: ');
-    AppendString(lMessage, FormatDateTime(HTTPDateFormat, FResponseInfo.LastModified));
+    AppendString(lMessage, HTTPFormatDateTime(HTTPDateFormat, FResponseInfo.LastModified));
     AppendString(lMessage, ' GMT');
   end;
   AppendString(lMessage, #13#10+'Connection: ');
@@ -2075,11 +2200,6 @@ begin
     FreeAndNil(FCurrentInput);
   end;
   inherited;
-end;
-
-procedure TLHTTPClientSocket.AddContentLength(ALength: integer);
-begin
-  Inc(TLHTTPClient(FCreator).FHeaderOut.ContentLength, ALength);
 end;
 
 procedure TLHTTPClientSocket.Cancel(AError: TLHTTPClientError);

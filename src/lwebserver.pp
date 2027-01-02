@@ -1201,7 +1201,7 @@ var
 begin
   headers := @TLHTTPServerSocket(FSocket).FHeaderOut.ExtraHeaders;
   AppendString(headers^, 'Set-Cookie: ' + HTTPEncode(AName) + '=' + HTTPEncode(AValue));
-  AppendString(headers^, ';path=' + APath + ';expires=' + FormatDateTime(HTTPDateFormat, AExpires));
+  AppendString(headers^, ';path=' + APath + ';expires=' + HTTPFormatDateTime(HTTPDateFormat, AExpires));
   if Length(ADomain) > 0 then
   begin
     AppendString(headers^, ';domain=');
