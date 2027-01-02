@@ -1250,6 +1250,52 @@ begin
   Once(False);
 end;
 
+{ The server closes the connection without an answer, or with one. }
+procedure TestServerCloses;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Loader.Ftp.MakeDirectory('x'); // which this server does not answer
+  while Going(Server.Lines.Count = 1) do;
+  Server.Socket.Disconnect(True);
+  Server.Socket := nil;
+  while Going(Loader.Errors > 0) do;
+  CheckEquals('con no-mkd ', Loader.Log, 'the command has failed');
+  CheckEquals('Connection lost|', Loader.AllErrors, 'and one error');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Errors > 1) do;
+  CheckEquals('con no-mkd no-pwd ', Loader.Log, 'the next one fails as well');
+  Check(Loader.Idle, 'nothing waits');
+  Loader.Free;
+
+  { After QUIT nothing has failed. }
+  Loader := NewLoader(Server);
+  Loader.Ftp.Quit;
+  while Going(Loader.Happened('quit')) do;
+  Server.Socket.Disconnect(True);
+  Server.Socket := nil;
+  while Going(Loader.Errors > 0) do;
+  CheckEquals('con quit ', Loader.Log, 'the events of a normal end');
+  CheckEquals('Connection lost|', Loader.AllErrors, 'the end');
+  Loader.Free;
+
+  { A file that the server has sent still comes. }
+  Server.Early := True;
+  Loader := NewLoader(Server);
+  Loader.Ftp.Retrieve('one');
+  while Going(Pos('226 done', Loader.Text) > 0) do;
+  Server.Socket.Disconnect(True);
+  Server.Socket := nil;
+  while Going(Loader.Idle) do;
+  Check(Loader.Got = FileOf('one'), 'the file, got ' + IntToStr(Length(Loader.Got)));
+  CheckEquals('con retr ', Loader.Log, 'the events');
+  Loader.Free;
+  Server.Free;
+end;
+
 { Telnet }
 
 type
@@ -1524,6 +1570,7 @@ begin
   RunOne('ftp: connects in an error', TestConnectInError);
   RunOne('ftp: one answer too many', TestExtraAnswer);
   RunOne('ftp: broken data connection', TestBrokenData);
+  RunOne('ftp: server closes', TestServerCloses);
   RunOne('telnet: get', TestTelnetGet);
   RunOne('telnet: commands', TestTelnetCommands);
   RunOne('telnet: send', TestTelnetSend);

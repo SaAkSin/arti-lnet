@@ -1081,6 +1081,52 @@ begin
   end;
 end;
 
+{ The server closes the connection without an answer, or with one. }
+procedure TestServerCloses;
+var
+  Server: TSmtpServer;
+  Mailer: TMailer;
+begin
+  Server := TSmtpServer.Create;
+  Server.Hello := '';
+  Mailer := NewMailer(Server);
+  Mailer.Smtp.OnDisconnect := Mailer.Disconnect;
+  Mailer.Smtp.Ehlo('me');
+  while Going(Server.Lines.Count = 1) do;
+  Server.Socket.Disconnect(True);
+  while Going(Mailer.Happened('gone')) do;
+  CheckEquals('connect con no-ehlo gone ', Mailer.Log, 'the command has failed');
+  Check(Mailer.Idle, 'nothing waits');
+  Mailer.Smtp.Rset;
+  while Going(Mailer.Errors > 0) do;
+  CheckEquals('connect con no-ehlo gone no-rset error ', Mailer.Log, 'the next one fails as well');
+
+  { After the answer to QUIT nothing has failed. }
+  Server.Leaves := True;
+  Mailer.Smtp.Connect('127.0.0.1', Server.Port);
+  while Going(Mailer.Idle) do;
+  Mailer.Log := '';
+  Mailer.Smtp.Quit;
+  while Going(Mailer.Happened('gone')) do;
+  CheckEquals('quit gone ', Mailer.Log, 'the events of a normal end');
+
+  { What the program does in the event counts. }
+  Mailer.Smtp.Connect('127.0.0.1', Server.Port);
+  while Going(Mailer.Idle) do;
+  Mailer.Log := '';
+  Server.Lines.Clear;
+  Mailer.DoOn := 'no-ehlo';
+  Mailer.Doing := doConnect;
+  Mailer.Smtp.Ehlo('me');
+  while Going(Server.Lines.Count = 1) do;
+  Server.Socket.Disconnect(True);
+  while Going(Mailer.Happened('con')) do;
+  Settle(5);
+  CheckEquals('no-ehlo connect con ', Mailer.Log, 'the events after it has connected again');
+  Mailer.Free;
+  Server.Free;
+end;
+
 { A stream that counts how often it is read }
 type
   TCountedStream = class(TStringStream)
@@ -1231,6 +1277,7 @@ begin
   RunOne('smtp: connects in an event', TestConnectInEvent);
   RunOne('smtp: connects in an error', TestConnectInError);
   RunOne('smtp: old connection', TestOldConnection);
+  RunOne('smtp: server closes', TestServerCloses);
   RunOne('smtp: refused early', TestEarlyRefusal);
 end;
 

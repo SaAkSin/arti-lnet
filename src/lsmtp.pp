@@ -463,7 +463,8 @@ end;
 
 procedure TLSMTPClient.OnDs(aSocket: TLSocket);
 begin
-  if not IsOld(aSocket) and Assigned(FOnDisconnect) then
+  // arti-studio: for what has gone out comes no answer any more. The program may connect again in one of these events.
+  if not IsOld(aSocket) and FailAll(aSocket, False) and not IsOld(aSocket) and Assigned(FOnDisconnect) then
     FOnDisconnect(aSocket);
 end;
 

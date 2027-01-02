@@ -547,11 +547,13 @@ begin
     FOnConnect(aSocket);
 end;
 
+// arti-studio: for what has gone out comes no answer any more. Only the rest of a file that the server has sent still
+// comes, and OnDs goes on.
 procedure TLFTPClient.OnControlDs(aSocket: TLSocket);
 begin
-  StopSending;
-
-  if Assigned(FOnError) then
+  if not FDataFirst then
+    OnControlEr('Connection lost', aSocket)
+  else if Assigned(FOnError) then
     FOnError('Connection lost', aSocket);
 end;
 
