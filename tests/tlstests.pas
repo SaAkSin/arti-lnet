@@ -1,9 +1,465 @@
+{ TLS: both ends in one loop, and peers that do something else }
 unit TlsTests;
+
 {$mode delphi}{$H+}
+
 interface
+
+uses
+  {$IFDEF LINUX}BaseUnix,{$ENDIF}
+  SysUtils, Classes, OpenSSL, Testing, MailTools, SmtpTests, lNet, lNetSSL, lSMTP;
+
 procedure TestTls;
+
 implementation
-procedure TestTls;
+
+const
+  CRLF = #13#10;
+
+{ A server, a client and a secure connection }
+procedure OpenPair(out Server: TPeer; out Client: TCaller; out Its, Mine: TLSSLSession);
+begin
+  Its := TLSSLSession.Create(nil);
+  Its.KeyFile := KeyFile;
+  Mine := TLSSLSession.Create(nil);
+  Server := TPeer.Create(Its);
+  Client := TCaller.Create(Mine);
+  Client.Tcp.Eventer := Server.Tcp.Eventer; // which stays when the client is freed in an event
+  Client.Call(Server.Port);
+  while Going((Client.Connected = 1) and (Server.Accepted = 1)) do;
+end;
+
+procedure ClosePair(Server: TPeer; Client: TCaller; Its, Mine: TLSSLSession);
+begin
+  Client.Free;
+  Server.Free;
+  Its.Free;
+  Mine.Free;
+end;
+
+function Pattern(Size: Integer): string;
+var
+  i: Integer;
+begin
+  SetLength(Result, Size);
+  for i := 1 to Size do
+    Result[i] := Char((i * 7 + i div 256) and 255);
+end;
+
+{ The rest of a record comes without waiting for the next one. }
+procedure TestRest;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+  Text: string;
+begin
+  OpenPair(Server, Client, Its, Mine);
+  Text := Pattern(10000);
+  Client.Piece := 1000;
+  Server.Say(Text);
+  while Going(Length(Client.Got) >= 10000) do;
+  Check(Client.Got = Text, 'the record');
+  Client.Got := '';
+  Text := Pattern(1000000);
+  Client.Piece := 30011;
+  Server.Say(Text);
+  while Going(Length(Client.Got) >= Length(Text)) do;
+  Check(Client.Got = Text, 'many records');
+  CheckEquals(0, Client.Errors + Server.Errors, 'no error');
+  ClosePair(Server, Client, Its, Mine);
+end;
+
+{ A handler that does not read, pauses, closes or frees }
+procedure TestHandlers;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+begin
+  OpenPair(Server, Client, Its, Mine);
+  Client.Piece := -1;
+  Server.Say(Pattern(5000));
+  while Going(Client.Reads > 0) do;
+  Settle(5); // it would hang here
+  Client.Piece := 0;
+  while Going(Length(Client.Got) = 5000) do;
+  Client.Got := '';
+  Client.Piece := 1000;
+  Client.PauseAt := Client.Reads + 3;
+  Server.Say(Pattern(5000));
+  while Going(Length(Client.Got) >= 3000) do;
+  Settle(10);
+  CheckEquals(3000, Length(Client.Got), 'nothing while it pauses');
+  Client.Tcp.Iterator.IgnoreRead := False;
+  Server.Say('more');
+  while Going(Length(Client.Got) >= 5004) do;
+  Check(Client.Got = Pattern(5000) + 'more', 'all of it afterwards');
+  Client.Got := '';
+  Client.CloseAt := Client.Reads + 2;
+  Server.Say(Pattern(5000));
+  while Going(Server.Closed = 1) do;
+  CheckEquals(2000, Length(Client.Got), 'nothing after it was closed');
+  ClosePair(Server, Client, Its, Mine);
+
+  OpenPair(Server, Client, Its, Mine);
+  Client.Piece := 1000;
+  Client.FreeAt := 2;
+  Server.Say(Pattern(5000));
+  while Going(Server.Closed = 1) do;
+  ClosePair(Server, nil, Its, Mine);
+end;
+
+{ One error that says what is wrong, and no connection }
+procedure TestRubbish;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+begin
+  Its := TLSSLSession.Create(nil);
+  Its.KeyFile := KeyFile;
+  Server := TPeer.Create(Its);
+  Client := TCaller.Create;
+  Client.Greeting := 'GET / HTTP/1.0' + CRLF + CRLF;
+  Client.Call(Server.Port);
+  while Going(Client.Closed + Client.Errors > 0) do;
+  Settle(5);
+  CheckEquals(1, Server.Errors, 'one error at the server: ' + Server.Log);
+  CheckHas('SSL accept error: error:', Server.LastError, 'the text');
+  CheckHas('http request', LowerCase(Server.LastError), 'the text');
+  CheckEquals(0, Server.Accepted, 'nobody was accepted');
+  Server.Free;
+  Client.Free;
+  Its.Free;
+
+  Mine := TLSSLSession.Create(nil);
+  Server := TPeer.Create;
+  Client := TCaller.Create(Mine);
+  Client.Call(Server.Port);
+  while Going(Assigned(Server.Socket)) do;
+  Server.Say('220 I only speak plain text, and a lot of it' + CRLF);
+  while Going(Client.Errors > 0) do;
+  Settle(5);
+  CheckEquals(1, Client.Errors, 'one error at the client');
+  CheckHas('SSL connect error: error:', Client.LastError, 'the text');
+  CheckEquals(0, Client.Connected, 'no connection');
+  Client.Free;
+  { The other side closes in the middle of the handshake. }
+  Client := TCaller.Create(Mine);
+  Server.Socket := nil;
+  Client.Call(Server.Port);
+  while Going(Assigned(Server.Socket)) do;
+  Server.Socket.Disconnect(True);
+  while Going(Client.Errors > 0) do;
+  Settle(5);
+  CheckEquals(1, Client.Errors, 'one error when it has closed');
+  CheckHas('SSL connect error: ', Client.LastError, 'the text');
+  Check(Pos('not permitted', Client.LastError) = 0, 'it is not about permissions: ' + Client.LastError);
+  CheckEquals(0, Client.Connected, 'no connection');
+  Client.Free;
+  Server.Free;
+  Mine.Free;
+end;
+
+{ What a stranger sends is no error of another connection. }
+procedure TestStranger;
+var
+  Server: TPeer;
+  Client, Stranger: TCaller;
+  Its, Mine: TLSSLSession;
+  Good: TLSocket;
+  s: string;
+  i: Integer;
+begin
+  OpenPair(Server, Client, Its, Mine);
+  Good := Server.Socket;
+  for i := 1 to 3 do
+  begin
+    Stranger := TCaller.Create;
+    Stranger.Greeting := 'rubbish rubbish rubbish' + CRLF;
+    Stranger.Call(Server.Port);
+    while Going(Server.Errors = i) do;
+    Good.SetState(ssCanReceive);
+    Good.GetMessage(s); // nothing there, which is no error
+    CheckEquals('', s, 'nothing');
+    Check(Good.ConnectionStatus = scConnected, 'the connection is as good as before');
+    Stranger.Free;
+  end;
+  if Good.ConnectionStatus = scConnected then
+  begin
+    Client.Tcp.SendMessage('hello');
+    while Going(Server.Got = 'hello') do;
+  end;
+  ClosePair(Server, Client, Its, Mine);
+end;
+
+{ Sends after the other side has closed. The system would end the program with SIGPIPE. }
+procedure TestPipe;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+  i: Integer;
+  {$IFDEF LINUX}
+  Old: SigActionRec;
+  Mask: TSigSet;
+  {$ENDIF}
+begin
+  OpenPair(Server, Client, Its, Mine);
+  Settle(5);
+  Server.Deaf := True;
+  Server.Socket.Disconnect(True);
+  for i := 1 to 100 do
+    if Client.Tcp.Connected then
+    begin
+      Client.Tcp.SendMessage('hello');
+      Sleep(1);
+    end;
+  CheckEquals(1, Client.Errors, 'the error comes once');
+  CheckHas('SSLWrite error', Client.LastError, 'the text');
+  Settle(5);
+  Check(not Client.Tcp.Connected, 'not connected any more');
+  {$IFDEF LINUX}
+  fpSigAction(SIGPIPE, nil, @Old);
+  Check(not Assigned(Old.sa_handler), 'the program keeps its way with SIGPIPE');
+  fpSigProcMask(SIG_BLOCK, nil, @Mask);
+  CheckEquals(0, fpSigIsMember(Mask, SIGPIPE), 'and it is not held back');
+  {$ENDIF}
+  ClosePair(Server, Client, Its, Mine);
+end;
+
+{ The name of the server in the first message }
+procedure TestServerName;
+
+  function Hello(const Host: string): string;
+  var
+    Server: TPeer;
+    Client: TCaller;
+    Mine: TLSSLSession;
+  begin
+    Mine := TLSSLSession.Create(nil);
+    Server := TPeer.Create;
+    Client := TCaller.Create(Mine);
+    Client.Call(Server.Port, Host);
+    while Going(Length(Server.Got) > 100) do;
+    Settle(5);
+    Result := Server.Got;
+    Client.Free;
+    Server.Free;
+    Mine.Free;
+  end;
+
+begin
+  { host_name, a length of two bytes, and the name }
+  CheckHas(#0#0#9'localhost', Hello('localhost'), 'a name');
+  Check(Pos('127.0.0.1', Hello('127.0.0.1')) = 0, 'an address is none');
+end;
+
+{ Whether the session is used at once or later }
+procedure TestContext;
+var
+  Session: TLSSLSession;
+  i: Integer;
+begin
+  Session := TLSSLSession.Create(nil);
+  Check(Assigned(Session.SSLContext), 'there is one from the start');
+  for i := 1 to 3 do
+  begin
+    Session.SSLActive := False;
+    Session.KeyFile := KeyFile;
+    Check(not Assigned(Session.SSLContext), 'none without TLS');
+    Session.KeyFile := '';
+    Session.Password := 'x';
+    Check(not Assigned(Session.SSLContext), 'still none');
+  end;
+  Session.SSLActive := True;
+  Check(Assigned(Session.SSLContext), 'there it is again');
+  Session.Free;
+end;
+
+{ Sessions and connections give their memory back. }
+procedure TestMemory;
+{$IFDEF LINUX}
+  function Pages: Integer;
+  var
+    s: string;
+    Text: TextFile;
+  begin
+    AssignFile(Text, '/proc/self/statm');
+    Reset(Text);
+    ReadLn(Text, s);
+    CloseFile(Text);
+    Delete(s, 1, Pos(' ', s));
+    Result := StrToInt(Copy(s, 1, Pos(' ', s) - 1));
+  end;
+
+  procedure Make(Count: Integer);
+  var
+    Session: TLSSLSession;
+  begin
+    while Count > 0 do
+    begin
+      Session := TLSSLSession.Create(nil);
+      Session.KeyFile := KeyFile;
+      Session.Free;
+      Dec(Count);
+    end;
+  end;
+
+var
+  Before: Integer;
+begin
+  Make(50);
+  Before := Pages;
+  Make(300);
+  Check(Pages - Before < 200, '300 sessions have taken ' + IntToStr(Pages - Before) + ' pages');
+end;
+{$ELSE}
 begin
 end;
+{$ENDIF}
+
+{ What the client says about itself on the way }
+procedure TestStatus;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+begin
+  Its := TLSSLSession.Create(nil);
+  Its.KeyFile := KeyFile;
+  Mine := TLSSLSession.Create(nil);
+  Server := TPeer.Create(Its);
+  Client := TCaller.Create(Mine);
+  Client.Call(Server.Port);
+  Check(Client.Tcp.Iterator.ConnectionStatus = scConnecting, 'it is connecting');
+  Check(not Client.Tcp.Connected, 'and not connected');
+  while Client.Connected = 0 do
+  begin
+    Check(not Client.Tcp.Connected, 'not connected before the event');
+    if not Going(False) then
+      Break;
+  end;
+  Going(True);
+  Check(Client.Tcp.Connected, 'connected');
+  ClosePair(Server, Client, Its, Mine);
+
+  { Nobody listens. }
+  Mine := TLSSLSession.Create(nil);
+  Client := TCaller.Create(Mine);
+  Client.Call(1);
+  while Going(Client.Errors > 0) do;
+  Settle(5);
+  CheckEquals(1, Client.Errors, 'refused once: ' + Client.LastError);
+  CheckEquals(0, Client.Connected, 'no connection');
+  Client.Free;
+  Mine.Free;
+end;
+
+{ After Disconnect(False) this side only listens, and understands what it hears. }
+procedure TestHalfClosed;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+begin
+  OpenPair(Server, Client, Its, Mine);
+  Settle(5);
+  Client.Tcp.Iterator.Disconnect(False);
+  Server.Socket.SendMessage('a last word');
+  while Going(Client.Closed > 0) do;
+  if Client.Got <> '' then
+    CheckEquals('a last word', Client.Got, 'in plain text');
+  CheckEquals(0, Client.Errors, 'no error: ' + Client.LastError);
+  ClosePair(Server, Client, Its, Mine);
+end;
+
+{ STARTTLS }
+procedure StartTls(Queue: Boolean);
+var
+  Server: TSmtpServer;
+  Mailer: TMailer;
+  Its: TLaterSession;
+  Mine: TLSSLSession;
+begin
+  Its := TLaterSession.Create(nil);
+  Its.KeyFile := KeyFile;
+  Mine := TLSSLSession.Create(nil);
+  Mine.SSLActive := False;
+  Server := TSmtpServer.Create(Its, TLaterSocket);
+  Server.Hello := '250-test' + CRLF + '250 STARTTLS' + CRLF;
+  { Anybody on the way can add this. }
+  Server.Inject := '250-AUTH PLAIN' + CRLF + '250 CHEAP' + CRLF + '250 CHEAPER' + CRLF + '25';
+  Mailer := NewMailer(Server, Mine);
+  Mailer.Smtp.Ehlo('plain');
+  if Queue then
+  begin
+    Mailer.Smtp.StartTLS;
+    Mailer.Smtp.Ehlo('secret');
+    Mailer.Smtp.SendMail('a@b', 'c@d', 'x', 'this is secret');
+  end
+  else
+  begin
+    while Going(Mailer.Idle) do;
+    Check(Mailer.Smtp.HasFeature('STARTTLS'), 'the features in plain text');
+    Mailer.DoOn := 'tls';
+    Mailer.Doing := doHello;
+    Mailer.Smtp.StartTLS;
+  end;
+  Server.Hello := '250-test' + CRLF + '250 EXPENSIVE' + CRLF;
+  if Queue then
+    while Going(Mailer.Idle or (Mailer.Errors > 0)) do
+  else
+    while Going((Server.Lines.Count = 3) and Mailer.Idle or (Mailer.Errors > 0)) do;
+  CheckEquals(0, Mailer.Errors, 'no error: ' + Mailer.LastError);
+  CheckEquals(0, Server.Errors, 'no error at the server: ' + Server.LastError);
+  if Server.Lines.Count > 2 then
+    CheckEquals('EHLO secret', Server.Lines[2], 'the first command in TLS');
+  Check(Mailer.Smtp.HasFeature('EXPENSIVE'), 'the features from TLS');
+  Check(not Mailer.Smtp.HasFeature('CHEAP') and not Mailer.Smtp.HasFeature('AUTH'), 'and none from plain text');
+  if Queue then
+  begin
+    CheckEquals('connect con ehlo tls ehlo mail rcpt data ', Mailer.Log, 'the events');
+    CheckEquals(1, Length(Server.Mails), 'the mail');
+  end
+  else
+    CheckEquals('connect con ehlo tls ehlo ', Mailer.Log, 'the events');
+  Mailer.Free;
+  Server.Free;
+  Its.Free;
+  Mine.Free;
+end;
+
+procedure TestStartTls;
+begin
+  StartTls(False);
+end;
+
+procedure TestStartTlsQueue;
+begin
+  StartTls(True);
+end;
+
+procedure TestTls;
+begin
+  if (KeyFile = '') or not IsSSLLoaded then
+  begin
+    WriteLn('TLS is not tested without OpenSSL and a file with a key and a certificate.');
+    Exit;
+  end;
+  RunOne('tls: rest of a record', TestRest);
+  RunOne('tls: handlers', TestHandlers);
+  RunOne('tls: rubbish', TestRubbish);
+  RunOne('tls: a stranger', TestStranger);
+  RunOne('tls: sigpipe', TestPipe);
+  RunOne('tls: server name', TestServerName);
+  RunOne('tls: context', TestContext);
+  RunOne('tls: memory', TestMemory);
+  RunOne('tls: status', TestStatus);
+  RunOne('tls: half closed', TestHalfClosed);
+  RunOne('tls: starttls', TestStartTls);
+  RunOne('tls: starttls in the queue', TestStartTlsQueue);
+end;
+
 end.

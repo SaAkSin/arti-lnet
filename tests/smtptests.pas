@@ -208,7 +208,7 @@ begin
   else
   begin
     n := Smtp.Get(Buffer, PieceSize);
-    s := Copy(Buffer, 1, n);
+    s := Part(Buffer, n);
   end;
   Got := Got + s;
 end;

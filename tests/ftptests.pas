@@ -255,7 +255,7 @@ begin
   else
     repeat
       n := Ftp.Get(Buffer, PieceSize);
-      Text := Text + Copy(Buffer, 1, n);
+      Text := Text + Part(Buffer, n);
     until n <= 0;
 end;
 
@@ -782,7 +782,7 @@ begin
   else if PieceSize > 0 then
   begin
     n := Telnet.Get(Buffer, PieceSize);
-    Got := Got + Copy(Buffer, 1, n);
+    Got := Got + Part(Buffer, n);
   end;
 end;
 
@@ -804,7 +804,7 @@ begin
   while Going(Client.Reads = 2) do;
   CheckEquals('01234567', Client.Got, 'the second part');
   n := Client.Telnet.Get(Buffer, 100);
-  CheckEquals('89abc', Copy(Buffer, 1, n), 'the rest');
+  CheckEquals('89abc', Part(Buffer, n), 'the rest');
   CheckEquals(0, Client.Telnet.Get(Buffer, 100), 'no more');
   Server.Say('new');
   while Going(Client.Reads = 3) do;

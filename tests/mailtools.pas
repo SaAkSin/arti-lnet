@@ -6,7 +6,7 @@ unit MailTools;
 interface
 
 uses
-  SysUtils, Classes, Sockets, Testing, lNet;
+  SysUtils, Classes, Math, Sockets, Testing, lNet;
 
 const
   CRLF = #13#10;
@@ -75,6 +75,7 @@ var
   KeyFile: string; // with the certificate, empty without TLS
   Filter: string;  // only tests that have this in the name
 
+function Part(const Buffer: array of Char; Count: Integer): string;
 procedure Pump;
 function Going(Done: Boolean): Boolean;
 procedure Settle(Count: Integer = 30);
@@ -85,6 +86,12 @@ implementation
 var
   Deadline: QWord;
   Turns: Integer;
+
+{ Copy would end at the first #0. }
+function Part(const Buffer: array of Char; Count: Integer): string;
+begin
+  SetString(Result, PChar(@Buffer[0]), Max(Count, 0));
+end;
 
 constructor TPlayer.Create;
 begin
@@ -318,7 +325,7 @@ begin
     if n = 0 then
       n := SizeOf(Buffer);
     n := Socket.Get(Buffer, n);
-    Got := Got + Copy(Buffer, 1, n);
+    Got := Got + Part(Buffer, n);
   end;
   if Reads = PauseAt then
     Socket.IgnoreRead := True;
