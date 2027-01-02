@@ -139,6 +139,8 @@ type
     FDropInput: Boolean;  // arti-studio: what comes after the line that is being looked at does not count
     FMultiCode: string;   // arti-studio: of an answer with several lines, as long as it lasts
     FDataFirst: Boolean;  // arti-studio: the server has sent a file or list, but not all of it has been read
+    FDataComes: Boolean;  // arti-studio: the server has said that it opens the data connection
+    FAlone: Boolean;      // arti-studio: nothing goes out behind the last command before its answer, see CanContinue
     FGone: PBoolean;      // arti-studio: set when this is freed in an event
     procedure OnRe(aSocket: TLSocket);
     procedure OnDs(aSocket: TLSocket);
@@ -182,7 +184,7 @@ type
     function DataReady: Boolean;
     function DataWaits: Boolean;
 
-    procedure PasvPort;
+    function PasvPort: Boolean;
 
     function User(const aUserName: string): Boolean;
     function Password(const aPassword: string): Boolean;
@@ -503,31 +505,29 @@ procedure TLFTPClient.OnControlEr(const msg: string; aSocket: TLSocket);
 var
   Gone: Boolean = False;
   Outer: PBoolean;
+  Failed: TLFTPStatusFront;
 begin
   StopSending;
   FDataFirst := False;
-
-  if Assigned(FOnFailure) then begin
-    Outer := FGone;
-    FGone := @Gone;
-    try
-      while not Gone and not FStatus.Empty do
-        FOnFailure(aSocket, FStatus.Remove.Status);
-    finally
-      if not Gone then
-        FGone := Outer
-      else if Assigned(Outer) then
-        Outer^ := True;
-    end;
-    if Gone then
-      Exit;
-  end else
-    FStatus.Clear;
-    
   ClearStatusFlags;
 
-  if Assigned(FOnError) then
-    FOnError(msg, aSocket);
+  // arti-studio: taken away first, so that what the program does in an event, as connecting again, counts
+  Failed := FStatus;
+  FStatus := TLFTPStatusFront.Create(EMPTY_REC);
+  Outer := FGone;
+  FGone := @Gone;
+  try
+    while not Gone and Assigned(FOnFailure) and not Failed.Empty do
+      FOnFailure(aSocket, Failed.Remove.Status);
+    if not Gone and Assigned(FOnError) then
+      FOnError(msg, aSocket);
+  finally
+    Failed.Free;
+    if not Gone then
+      FGone := Outer
+    else if Assigned(Outer) then
+      Outer^ := True;
+  end;
 end;
 
 procedure TLFTPClient.OnControlRe(aSocket: TLSocket);
@@ -597,8 +597,12 @@ begin
   CheckArgument(Arg1);
   CheckArgument(Arg2);
 
-  Result := FPipeLine or FStatus.Empty;
-  if not Result then
+  // arti-studio: also with PipeLine, a transfer has the data connection and the file for itself, and the password comes
+  // right after USER. And no command overtakes another one that waits.
+  Result := FStatus.Empty or (FPipeLine and not FAlone and FCommandFront.Empty);
+  if Result then
+    FAlone := aStatus in [fsUser, fsList, fsRetr, fsStor]
+  else
     FCommandFront.Insert(MakeStatusRec(aStatus, Arg1, Arg2));
 end;
 
@@ -610,7 +614,8 @@ begin
 end;
 
 { arti-studio: the program reads what has come, and there may be more. The server closes the data connection after
-  the last byte, and OnDs will know. A program that reads in another way than in OnReceive must not wait for that. }
+  the last byte, and OnDs will know. A program that reads in another way than in OnReceive must not wait for that.
+  In active mode the connection of the server may still wait to be accepted, unless it has never said that it opens one. }
 function TLFTPClient.DataWaits: Boolean;
 var
   Event: TLSocketEvent;
@@ -618,7 +623,7 @@ begin
   Event := FData.OnDisconnect;
   Result := Assigned(FOnReceive) and (TMethod(Event).Data = Pointer(Self)) and Assigned(FData.Iterator)
         and (FData.Iterator.ConnectionStatus in [scConnecting, scConnected])
-        and not (ssServerSocket in FData.Iterator.SocketState);
+        and (FDataComes or not (ssServerSocket in FData.Iterator.SocketState));
 end;
 
 function TLFTPClient.CleanInput(var s: string): Integer;
@@ -980,7 +985,7 @@ begin
                  end;
 
         fsRetr : case x of
-                   125, 150: begin { Do nothing } end;
+                   125, 150: FDataComes := True;
                    226, 250: Received;
                    else
                      begin
@@ -1046,7 +1051,7 @@ begin
                  end;
 
         fsList : case x of
-                   125, 150: begin { do nothing } end;
+                   125, 150: FDataComes := True;
                    226, 250: Received;
                    else
                      begin
@@ -1144,7 +1149,11 @@ begin
     end;
 end;
 
-procedure TLFTPClient.PasvPort;
+// arti-studio: False when the program has freed this in the event of an error
+function TLFTPClient.PasvPort: Boolean;
+var
+  Gone: Boolean = False;
+  Outer: PBoolean;
 
   function StringPair(const aPort: Word): string;
   begin
@@ -1168,7 +1177,9 @@ procedure TLFTPClient.PasvPort;
       FLastPort := FStartPort;
   end;
 
-  // arti-studio: another program can have the port, and would get the file. Only the last try tells its error.
+  { arti-studio: another program can have the port, and would get the file. Only the last try tells its error.
+    After an upload, the system holds the port for a minute. ReuseAddress gives it back, on Linux only when it was set
+    before as well, and never where somebody listens. On macOS that could happen, so it is for the last try there. }
   function ListenSomewhere: Boolean;
   var
     i: Integer;
@@ -1177,6 +1188,7 @@ procedure TLFTPClient.PasvPort;
     Result := False;
     Temp := FData.OnError;
     FData.OnError := nil;
+    FData.ReuseAddress := {$ifdef LINUX}True{$else}False{$endif};
     try
       for i := 2 to MAX_TRIES do begin
         Result := FData.Listen(FLastPort);
@@ -1187,22 +1199,41 @@ procedure TLFTPClient.PasvPort;
     finally
       FData.OnError := Temp;
     end;
+    {$ifdef UNIX}
+    FData.ReuseAddress := True;
+    {$endif}
     Result := FData.Listen(FLastPort);
   end;
   
 begin
-  if FTransferMethod = ftActive then begin
-    Writedbg(['Sent PORT']);
+  Outer := FGone;
+  FGone := @Gone;
+  try
+    // arti-studio: the one of the last transfer may still be there, and its end would be taken for the one of this
     FData.Disconnect(True);
-    if not ListenSomewhere then
-      Exit; // arti-studio: the server has no port to connect to, so the transfer fails
-    FStatus.Insert(MakeStatusRec(fsPort, '', ''));
-    FControl.SendMessage('PORT ' + StringIP + StringPair(FLastPort) + FLE);
-    NextPort;
-  end else begin
-    Writedbg(['Sent PASV']);
-    FStatus.Insert(MakeStatusRec(fsPasv, '', ''));
-    FControl.SendMessage('PASV' + FLE);
+    FDataComes := False;
+    if Gone then
+      Exit;
+
+    if FTransferMethod = ftActive then begin
+      Writedbg(['Sent PORT']);
+      if not ListenSomewhere then
+        Exit; // arti-studio: the server has no port to connect to, so the transfer fails
+      FStatus.Insert(MakeStatusRec(fsPort, '', ''));
+      FControl.SendMessage('PORT ' + StringIP + StringPair(FLastPort) + FLE);
+      if not Gone then
+        NextPort;
+    end else begin
+      Writedbg(['Sent PASV']);
+      FStatus.Insert(MakeStatusRec(fsPasv, '', ''));
+      FControl.SendMessage('PASV' + FLE);
+    end;
+  finally
+    Result := not Gone;
+    if Result then
+      FGone := Outer
+    else if Assigned(Outer) then
+      Outer^ := True;
   end;
 end;
 
@@ -1365,6 +1396,7 @@ begin
     FHost := aHost;
     FPort := aPort;
     FStatus.Insert(MakeStatusRec(fsCon, '', ''));
+    FAlone := True;
     Result := True;
   end;
   if FData.Eventer <> FControl.Connection.Eventer then
@@ -1387,7 +1419,8 @@ function TLFTPClient.Retrieve(const FileName: string): Boolean;
 begin
   Result := not FPipeLine;
   if CanContinue(fsRetr, FileName, '') then begin
-    PasvPort;
+    if not PasvPort then
+      Exit(True);
     FStatus.Insert(MakeStatusRec(fsRetr, '', ''));
     FControl.SendMessage('RETR ' + FileName + FLE);
     Result := True;
@@ -1404,7 +1437,8 @@ begin
   if CanContinue(fsStor, FileName, '') then begin
     StopSending; // arti-studio: closes a file whose transfer has never begun
     FStoreFile := TFileStream.Create(FileName, fmOpenRead);
-    PasvPort;
+    if not PasvPort then
+      Exit(True);
     FStatus.Insert(MakeStatusRec(fsStor, '', ''));
     FControl.SendMessage('STOR ' + ExtractFileName(FileName) + FLE);
     Result := True;
@@ -1456,12 +1490,26 @@ begin
 end;
 
 function TLFTPClient.Rename(const FromName, ToName: string): Boolean;
+var
+  Gone: Boolean = False;
+  Outer: PBoolean;
 begin
   Result := not FPipeLine;
   if CanContinue(fsRNFR, FromName, ToName) then begin
     FStatus.Insert(MakeStatusRec(fsRNFR, '', ''));
     FStatusFlags[fsRNFR] := False;
-    FControl.SendMessage('RNFR ' + FromName + FLE);
+    Outer := FGone;
+    FGone := @Gone;
+    try
+      FControl.SendMessage('RNFR ' + FromName + FLE);
+    finally
+      if not Gone then
+        FGone := Outer
+      else if Assigned(Outer) then
+        Outer^ := True;
+    end;
+    if Gone then // arti-studio: in the event of an error
+      Exit(True);
 
     FStatus.Insert(MakeStatusRec(fsRNTO, '', ''));
     FStatusFlags[fsRNTO] := False;
@@ -1474,7 +1522,8 @@ end;
 procedure TLFTPClient.List(const FileName: string = '');
 begin
   if CanContinue(fsList, FileName, '') then begin
-    PasvPort;
+    if not PasvPort then
+      Exit;
     FStatus.Insert(MakeStatusRec(fsList, '', ''));
     if Length(FileName) > 0 then
       FControl.SendMessage('LIST ' + FileName + FLE)
@@ -1486,7 +1535,8 @@ end;
 procedure TLFTPClient.Nlst(const FileName: string);
 begin
   if CanContinue(fsList, FileName, USE_NLST) then begin
-    PasvPort;
+    if not PasvPort then
+      Exit;
     FStatus.Insert(MakeStatusRec(fsList, '', ''));
     if Length(FileName) > 0 then
       FControl.SendMessage('NLST ' + FileName + FLE)

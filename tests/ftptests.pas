@@ -14,17 +14,22 @@ type
   TFtpServer = class(TPeer)
   protected
     FWork: TWork;
-    FClosed, FWait: Integer;
+    FClosed, FWait, FHold: Integer;
     FPort: Word; // of PORT
     FFile: string;
     procedure Greet; override;
     procedure Line(const Text: string); override;
     function DataOpen: Boolean;
+    procedure Hold(Yes: Boolean);
   public
     Data: TPeer;         // for PASV
     Caller: TCaller;     // for PORT
     Banner, Pasv, Before, After: string;
     Early: Boolean;      // says that all has been sent, and sends it later
+    FileSize: Integer;   // answers as soon as it has so much of a file, and closes the data connection later
+    Later: Integer;      // after so many turns
+    LateCaller: Boolean; // opens the data connection of PORT only after all its answers
+    NoCaller: Boolean;   // never opens it
     Refuse: Boolean;     // does not want the file
     Files: TStringList;  // what it has got
     constructor Create;
@@ -39,6 +44,7 @@ type
 
   TLoader = class(TPlayer)
   protected
+    procedure Happens(const Name: string);
     procedure Control(Socket: TLSocket);
     procedure Receive(Socket: TLSocket);
     procedure Success(Socket: TLSocket; const Status: TLFTPStatus);
@@ -47,7 +53,8 @@ type
     procedure Sent(Socket: TLSocket; const Bytes: Integer);
   public
     Ftp: TOpenFtp;
-    Log, LastError, AllErrors, Got, Text, FreeOn: string;
+    Log, LastError, AllErrors, Got, Text, FreeOn, ConnectOn: string;
+    Port: Word; // for ConnectOn
     Errors, Bytes: Integer;
     PieceSize: Integer;
     constructor Create;
@@ -101,6 +108,14 @@ begin
     Result := Assigned(Data.Socket);
 end;
 
+{ As long as it does not read, it does not see the end of the connection. }
+procedure TFtpServer.Hold(Yes: Boolean);
+begin
+  Data.Tcp.IterReset;
+  while Data.Tcp.IterNext do
+    Data.Tcp.Iterator.IgnoreRead := Yes;
+end;
+
 { The file with the name "three" has the word three in many lines. }
 procedure TFtpServer.Step;
 var
@@ -108,8 +123,19 @@ var
   i: Integer;
 begin
   inherited Step;
+  if FHold > 0 then
+  begin
+    Dec(FHold);
+    if FHold = 0 then
+      Hold(False);
+  end;
   if FWait > 0 then
     Dec(FWait)
+  else if (FWork = woSend) and LateCaller and (FPort > 0) then
+  begin
+    Caller.Call(FPort);
+    FPort := 0;
+  end
   else if (FWork = woSend) and DataOpen then
   begin
     FWork := woNothing;
@@ -126,7 +152,7 @@ begin
       Data.Socket.SendMessage(s);
       Data.Socket.Disconnect(False);
     end;
-    if not Early then
+    if not (Early or LateCaller) then
       Say(After);
   end
   else if FWork = woReceive then
@@ -137,6 +163,17 @@ begin
         FWork := woNothing;
         Files.Add(Caller.Got);
         Say(After);
+      end;
+    end
+    else if FileSize > 0 then
+    begin
+      if Length(Data.Got) = FileSize then
+      begin
+        FWork := woNothing;
+        Files.Add(Data.Got);
+        Say(After);
+        Hold(True);
+        FHold := Later;
       end;
     end
     else if Data.Closed > FClosed then
@@ -180,12 +217,14 @@ begin
     FFile := Name;
     FWait := 0;
     Say(Before);
-    if Early then
+    if Early or LateCaller or NoCaller then
     begin
       Say(After);
       FWait := 20;
     end;
-    if Assigned(Caller) then
+    if NoCaller then
+      FWork := woNothing
+    else if Assigned(Caller) and not LateCaller then
       Caller.Call(FPort);
   end
   else if Command = 'STOR' then
@@ -267,18 +306,26 @@ begin
   Got := Got + Ftp.GetDataMessage;
 end;
 
+procedure TLoader.Happens(const Name: string);
+begin
+  Log := Log + Name + ' ';
+  if Name = FreeOn then
+    FreeAndNil(Ftp)
+  else if Name = ConnectOn then
+  begin
+    ConnectOn := '';
+    Check(Ftp.Connect('127.0.0.1', Port), 'connects in the event');
+  end;
+end;
+
 procedure TLoader.Success(Socket: TLSocket; const Status: TLFTPStatus);
 begin
-  Log := Log + NAMES[Status] + ' ';
-  if NAMES[Status] = FreeOn then
-    FreeAndNil(Ftp);
+  Happens(NAMES[Status]);
 end;
 
 procedure TLoader.Failure(Socket: TLSocket; const Status: TLFTPStatus);
 begin
-  Log := Log + 'no-' + NAMES[Status] + ' ';
-  if 'no-' + NAMES[Status] = FreeOn then
-    FreeAndNil(Ftp);
+  Happens('no-' + NAMES[Status]);
 end;
 
 procedure TLoader.Error(const Text: string; Socket: TLSocket);
@@ -311,6 +358,7 @@ function NewLoader(Server: TFtpServer): TLoader;
 begin
   Result := TLoader.Create;
   Result.Ftp.ControlConnection.Connection.Eventer := Server.Tcp.Eventer; // stays when the client is freed in an event
+  Result.Port := Server.Port;
   Check(Result.Ftp.Connect('127.0.0.1', Server.Port), 'connects');
   while Going(Result.Happened('con') or (Result.Errors > 0)) do;
 end;
@@ -371,6 +419,39 @@ begin
   while Going(Loader.Idle and (Length(Loader.Got) >= 5000)) do;
   CheckEquals('con sys pwd retr feat cwd ', Loader.Log, 'the events');
   Check(Loader.Got = FileOf('one'), 'the file');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ The transfers, and the password, which belongs to the name before, stay in their order all the same. }
+procedure TestPipeLineTransfers;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  SaveText(Dir + 'big.txt', StringOfChar('x', 300000));
+  SaveText(Dir + 'small.txt', 'small');
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  Loader.Ftp.PipeLine := True;
+  Loader.Ftp.Authenticate('me', 'secret');
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.Retrieve('two');
+  Loader.Ftp.Put(Dir + 'big.txt');
+  Loader.Ftp.Put(Dir + 'small.txt');
+  Loader.Ftp.List('three');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  CheckEquals('USER me|PASS secret|PASV|RETR one|PASV|RETR two|PASV|STOR big.txt|PASV|STOR small.txt|PASV|LIST three|PWD',
+    Server.AllLines, 'the commands');
+  CheckEquals('con pass retr retr stor stor list pwd ', Loader.Log, 'the events');
+  Check(Loader.Got = FileOf('one') + FileOf('two') + FileOf('three'), 'all files, got ' + IntToStr(Length(Loader.Got)));
+  CheckEquals(2, Server.Files.Count, 'uploads');
+  if Server.Files.Count = 2 then
+  begin
+    CheckEquals(300000, Length(Server.Files[0]), 'the big file');
+    CheckEquals('small', Server.Files[1], 'the small file');
+  end;
   Loader.Free;
   Server.Free;
 end;
@@ -507,6 +588,66 @@ begin
   Server.Free;
 end;
 
+{ In active mode, the connection of the server may wait to be accepted when its last answer is read. }
+procedure TestActiveEarly;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Server.LateCaller := True;
+  Loader := NewLoader(Server);
+  Loader.Ftp.TransferMethod := ftActive;
+  Loader.Ftp.Retrieve('one');
+  Loader.Ftp.Retrieve('two');
+  Loader.Ftp.List('three');
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  Check(Loader.Got = FileOf('one') + FileOf('two') + FileOf('three'), 'all files, got ' + IntToStr(Length(Loader.Got)));
+  CheckEquals('con port retr port retr port list pwd ', Loader.Log, 'the events');
+  CheckEquals('', Loader.AllErrors, 'no error');
+  { One that has never said that it opens a connection is not waited for. }
+  Server.LateCaller := False;
+  Server.NoCaller := True;
+  Server.Before := '';
+  Loader.Ftp.Retrieve('four');
+  while Going(Loader.Idle) do;
+  CheckEquals('con port retr port retr port list pwd port retr ', Loader.Log, 'the events without a connection');
+  Loader.Free;
+  Server.Free;
+end;
+
+{ The answer to an upload may come before the server closes its data connection. }
+procedure TestLateClose;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  i, j: Integer;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  SaveText(Dir + 'other.txt', 'other');
+  Server := TFtpServer.Create;
+  Server.FileSize := 5;
+  Loader := NewLoader(Server);
+  for i := 1 to 8 do
+  begin
+    Server.Later := i;
+    Server.Files.Clear;
+    Loader.Log := '';
+    Loader.Ftp.Put(Dir + 'small.txt');
+    Loader.Ftp.Put(Dir + 'other.txt');
+    Loader.Ftp.Put(Dir + 'small.txt');
+    for j := 1 to 1000 do
+      if not Loader.Idle then
+        Pump;
+    CheckEquals('stor stor stor ', Loader.Log, 'the events after ' + IntToStr(i));
+    CheckEquals('small,other,small', Server.Files.CommaText, 'the files after ' + IntToStr(i));
+  end;
+  CheckEquals(0, Loader.Errors, 'no error');
+  Loader.Free;
+  Server.Free;
+end;
+
 { 250 is as good as 226. }
 procedure Test250;
 var
@@ -585,6 +726,33 @@ end;
 procedure TestActive;
 begin
   Uploads(ftActive);
+end;
+
+{ Each upload leaves a port that the system holds for a minute. Another client begins with the same ones. }
+procedure TestManyActive;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  i, Round: Integer;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  Server := TFtpServer.Create;
+  for Round := 1 to 2 do
+  begin
+    Loader := NewLoader(Server);
+    Loader.Ftp.TransferMethod := ftActive;
+    for i := 1 to 110 do
+    begin
+      Loader.Ftp.Put(Dir + 'small.txt');
+      while Going(Loader.Idle) do;
+      if Loader.Errors > 0 then
+        Break;
+    end;
+    CheckEquals('', Loader.LastError, 'no error with client ' + IntToStr(Round));
+    CheckEquals(110 * Round, Server.Files.Count, 'files with client ' + IntToStr(Round));
+    Loader.Free;
+  end;
+  Server.Free;
 end;
 
 { Servers that do not play by the rules when they get a file }
@@ -748,6 +916,105 @@ begin
   Once('error', StringOfChar('2', 20000));
 end;
 
+{ The server has gone, a command finds out, and the program frees the client in the event of that error. }
+procedure TestFreeWhileSending;
+
+  procedure Once(Command: Integer; const Event: string);
+  var
+    Server: TFtpServer;
+    Loader: TLoader;
+  begin
+    Server := TFtpServer.Create;
+    Loader := NewLoader(Server);
+    Loader.Ftp.PipeLine := True; // or the next command waits
+    Server.Deaf := True;
+    Loader.Ftp.SystemInfo;
+    Settle(3);
+    Server.Socket.Disconnect(True); // resets the connection, as there is something to read
+    Loader.FreeOn := Event;
+    case Command of
+      0: Loader.Ftp.Retrieve('one');
+      1: Loader.Ftp.Put(Dir + 'small.txt');
+      2: Loader.Ftp.List;
+      3: Loader.Ftp.Nlst('x');
+      4: Loader.Ftp.Rename('x', 'y');
+      5: Loader.Ftp.PresentWorkingDirectory;
+      6: begin
+           Loader.Ftp.TransferMethod := ftActive;
+           Loader.Ftp.Retrieve('one');
+         end;
+      7: Loader.Ftp.Quit;
+    end;
+    while Going(not Assigned(Loader.Ftp)) do;
+    Settle(3);
+    Loader.Free;
+    Server.Free;
+  end;
+
+var
+  i: Integer;
+begin
+  SaveText(Dir + 'small.txt', 'small');
+  for i := 0 to 7 do
+  begin
+    Once(i, 'error');
+    Once(i, 'no-sys');
+  end;
+end;
+
+{ No port for the data connection of active mode }
+procedure TestFreeWhileListening;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+  Holder: TLTcp;
+begin
+  Holder := TLTcp.Create(nil);
+  Holder.Listen(65535); // the last port, so there is no other one to try
+  Server := TFtpServer.Create;
+  Loader := TLoader.Create;
+  Loader.Ftp.StartPort := 65535;
+  Loader.Ftp.ControlConnection.Connection.Eventer := Server.Tcp.Eventer;
+  Loader.Ftp.TransferMethod := ftActive;
+  Loader.Ftp.Connect('127.0.0.1', Server.Port);
+  while Going(Loader.Happened('con')) do;
+  Loader.FreeOn := 'error';
+  Loader.Ftp.Retrieve('one');
+  Check(not Assigned(Loader.Ftp), 'freed in the event');
+  Loader.Free;
+  Server.Free;
+  Holder.Free;
+end;
+
+{ A connection that is opened in an event is not taken for the one that has just ended. }
+procedure TestConnectInEvent;
+var
+  Server: TFtpServer;
+  Loader: TLoader;
+begin
+  Server := TFtpServer.Create;
+  Loader := NewLoader(Server);
+  { The second command finds out that the connection was reset. }
+  Server.Deaf := True;
+  Loader.Ftp.SystemInfo;
+  Loader.Ftp.ListFeatures;
+  Settle(3);
+  Server.Socket.SendMessage('215 UNIX' + CRLF);
+  Server.Socket.Disconnect(True);
+  Loader.ConnectOn := 'no-feat';
+  while Going(Loader.Happened('no-feat')) do;
+  Server.Deaf := False;
+  Loader.Log := '';
+  Server.Lines.Clear;
+  while Going(Loader.Happened('con')) do;
+  Loader.Ftp.PresentWorkingDirectory;
+  while Going(Loader.Idle) do;
+  CheckEquals('con pwd ', Loader.Log, 'the events');
+  CheckEquals('PWD', Server.AllLines, 'the commands');
+  Loader.Free;
+  Server.Free;
+end;
+
 { Telnet }
 
 type
@@ -760,6 +1027,7 @@ type
     Got: string;
     Reads: Integer;
     PieceSize: Integer; // 0: GetMessage, less than 0: nothing
+    FreeOnError: Boolean;
     constructor Create(Server: TPeer);
     destructor Destroy; override;
     procedure Step; override;
@@ -769,6 +1037,7 @@ constructor TTelnet.Create(Server: TPeer);
 begin
   inherited Create;
   Telnet := TLTelnetClient.Create(nil);
+  Telnet.Connection.Eventer := Server.Tcp.Eventer; // stays when the client is freed in an event
   Telnet.Timeout := 0;
   Telnet.OnReceive := Receive;
   Telnet.OnError := Error; // or the errors are in the text
@@ -784,11 +1053,14 @@ end;
 
 procedure TTelnet.Step;
 begin
-  Telnet.CallAction;
+  if Assigned(Telnet) then
+    Telnet.CallAction;
 end;
 
 procedure TTelnet.Error(const Text: string; Socket: TLSocket);
 begin
+  if FreeOnError then
+    FreeAndNil(Telnet);
 end;
 
 procedure TTelnet.Receive(Socket: TLSocket);
@@ -915,27 +1187,70 @@ begin
   Server.Free;
 end;
 
+{ The server has gone, and the program frees the client in the event of the error. }
+procedure TestTelnetFree;
+
+  procedure Once(Answer: Boolean);
+  var
+    Server: TPeer;
+    Client: TTelnet;
+    s: string;
+    i: Integer;
+  begin
+    Server := TPeer.Create;
+    Client := TTelnet.Create(Server);
+    Client.FreeOnError := True;
+    Server.Deaf := True;
+    Client.Telnet.SendMessage('not read');
+    Settle(3);
+    { Its questions are read before the end, and nobody can take the answers. }
+    s := '';
+    for i := 1 to 20 do
+      s := s + #255#253#1'text';
+    Server.Socket.SendMessage(s);
+    Server.Socket.Disconnect(True);
+    if not Answer then
+      Client.Telnet.SendMessage('hello');
+    while Going(not Assigned(Client.Telnet)) do;
+    Settle(3);
+    Client.Free;
+    Server.Free;
+  end;
+
+begin
+  Once(False);
+  Once(True);
+end;
+
 procedure TestFtp;
 begin
   RunOne('ftp: commands at once', TestQueue);
   RunOne('ftp: pipeline', TestPipeLine);
+  RunOne('ftp: pipeline with files', TestPipeLineTransfers);
   RunOne('ftp: answers in pieces', TestPieces);
   RunOne('ftp: small reads', TestGet);
   RunOne('ftp: pasv', TestPasv);
   RunOne('ftp: no pasv', TestNoPasv);
   RunOne('ftp: early end', TestEarly);
+  RunOne('ftp: early end in active mode', TestActiveEarly);
+  RunOne('ftp: late close', TestLateClose);
   RunOne('ftp: 250', Test250);
   RunOne('ftp: put', TestPut);
   RunOne('ftp: active', TestActive);
+  RunOne('ftp: active again and again', TestManyActive);
   RunOne('ftp: bad server', TestBadPut);
   RunOne('ftp: injection', TestInjection);
   RunOne('ftp: connects again', TestReconnect);
   RunOne('ftp: endless answer', TestEndless);
   RunOne('ftp: freed in an event', TestFreeInEvent);
+  RunOne('ftp: freed while sending', TestFreeWhileSending);
+  RunOne('ftp: freed while listening', TestFreeWhileListening);
+  RunOne('ftp: connects in an event', TestConnectInEvent);
   RunOne('telnet: get', TestTelnetGet);
   RunOne('telnet: commands', TestTelnetCommands);
   RunOne('telnet: send', TestTelnetSend);
   RunOne('telnet: connects again', TestTelnetReconnect);
+  RunOne('telnet: freed in an event', TestTelnetFree);
 end;
 
 end.
