@@ -18,6 +18,9 @@ type
 
   TLPasswordCB = function(buf: pChar; num, rwflag: cInt; userdata: Pointer): cInt; cdecl;
 
+  // arti-studio: what TLSSLSocket.CallSSL does
+  TLSSLCall = (slcRead, slcWrite, slcConnect, slcAccept, slcShutdown);
+
   { TLSSLSocket }
 
   TLSSLSocket = class(TLSocket)
@@ -26,6 +29,10 @@ type
     FSSLContext: PSSL_CTX;
     FSSLStatus: TLSSLStatus;
     FIsAcceptor: Boolean;
+    FSystemError: cInt;   // arti-studio: of the last CallSSL
+    FGotSome: Boolean;    // arti-studio: Get had something for the handler
+    FSendWaits: Boolean;  // arti-studio: Send can go on when something has been read
+    FGetWaits: Boolean;   // arti-studio: Get can go on when something has been written
     function GetConnected: Boolean; override; deprecated;
     function GetConnectionStatus: TLSocketConnectionStatus; override;
 
@@ -36,6 +43,12 @@ type
 
     function SetActiveSSL(const AValue: Boolean): Boolean;
 
+    function CallSSL(const aCall: TLSSLCall; aData: Pointer = nil; const aSize: Integer = 0): Integer;
+    function ErrorText(const aError: cInt): string;
+    function UsesSSL: Boolean;
+    function InHandshake: Boolean;
+    function ServerName: string;
+
     procedure SetupSSLSocket;
     procedure ActivateTLSEvent;
     procedure ConnectEvent;
@@ -43,8 +56,6 @@ type
     procedure ConnectSSL;
     procedure AcceptSSL;
     procedure ShutdownSSL;
-
-    function LogError(const msg: string; const ernum: Integer): Boolean; override;
    public
     destructor Destroy; override;
     
@@ -80,8 +91,13 @@ type
     procedure SetPasswordCallback(const AValue: TLPasswordCB);
     
     procedure CreateSSLContext; virtual;
+    procedure NewSSLContext;
+    function NeedSSLContext: PSSL_CTX;
+    procedure Handshake(aSocket: TLSSLSocket);
+    procedure GoOn(aSocket: TLSSLSocket);
    public
     constructor Create(aOwner: TComponent); override;
+    destructor Destroy; override;
     
     procedure RegisterWithComponent(aConnection: TLConnection); override;
     
@@ -89,6 +105,7 @@ type
     
     procedure ConnectEvent(aHandle: TLHandle); override;
     procedure ReceiveEvent(aHandle: TLHandle); override;
+    procedure SendEvent(aHandle: TLHandle); override;
     procedure AcceptEvent(aHandle: TLHandle); override;
     function HandleSSLConnection(aSocket: TLSSLSocket; const DoAccept: Boolean = False): Boolean;
    public
@@ -109,7 +126,10 @@ type
 implementation
 
 uses
-  {Math,} lCommon;
+  {$ifdef LINUX}BaseUnix,{$endif}
+  {$ifdef DARWIN}Sockets,{$endif}
+  {$ifdef UNIX}initc,{$endif}
+  lCommon;
 
 function PasswordCB(buf: pChar; num, rwflag: cInt; userdata: Pointer): cInt; cdecl;
 var
@@ -146,6 +166,100 @@ end;
 
 { TLSSLSocket }
 
+{ arti-studio: every call goes through here. OpenSSL takes an error that is still in its queue for one of
+  this call, so what a stranger sent on one connection would end another one.
+  And it writes without MSG_NOSIGNAL: on a connection that the other side has closed, the system sends SIGPIPE,
+  which ends the program. The signal is held back in this thread for the time of the call and taken away, so that
+  the program keeps its own way with it. SSL_read writes as well, and SSL_accept may return 1 after a write has failed. }
+function TLSSLSocket.CallSSL(const aCall: TLSSLCall; aData: Pointer; const aSize: Integer): Integer;
+{$ifdef LINUX}
+var
+  PipeSignal, OldMask: TSigSet;
+  NoTime: TTimeSpec;
+{$endif}
+begin
+  {$ifdef LINUX}
+  fpSigEmptySet(PipeSignal);
+  fpSigAddSet(PipeSignal, SIGPIPE);
+  fpSigProcMask(SIG_BLOCK, @PipeSignal, @OldMask);
+  {$endif}
+
+  ErrClearError;
+  Result := -1;
+  case aCall of
+    slcRead     : Result := SSLRead(FSSL, aData, aSize);
+    slcWrite    : Result := SSLWrite(FSSL, aData, aSize);
+    slcConnect  : Result := SSLConnect(FSSL);
+    slcAccept   : Result := SSLAccept(FSSL);
+    slcShutdown : Result := SSLShutdown(FSSL);
+  end;
+  {$ifdef UNIX}
+  FSystemError := fpgetCerrno; // OpenSSL uses the one of libc
+  {$else}
+  FSystemError := LSocketError;
+  {$endif}
+
+  {$ifdef LINUX}
+  NoTime.tv_sec := 0;
+  NoTime.tv_nsec := 0;
+  repeat
+  until (fpSigTimedWait(PipeSignal, nil, @NoTime) >= 0) or (fpGetErrno <> ESysEINTR);
+  fpSigProcMask(SIG_SETMASK, @OldMask, nil);
+  {$endif}
+end;
+
+// arti-studio: what has gone wrong in the last CallSSL. aError is what SSL_get_error says about it.
+function TLSSLSocket.ErrorText(const aError: cInt): string;
+var
+  Code: cInt;
+begin
+  Result := '';
+  Code := ErrGetError;
+  if Code <> 0 then begin
+    ErrErrorString(Code, Result, 256);
+    Result := ': ' + Result;
+  end else if (aError = SSL_ERROR_SYSCALL) and (FSystemError <> 0) then
+    Result := LStrError(FSystemError)
+  else
+    Result := ': the other side has closed the connection';
+  ErrClearError;
+end;
+
+// arti-studio: after Disconnect(False) the other side still sends, and that is encrypted
+function TLSSLSocket.UsesSSL: Boolean;
+begin
+  Result := (ssSSLActive in FSocketState)
+         or ((FSSLStatus = slShutdown) and (FConnectionStatus = scDisconnecting) and Assigned(FSSL));
+end;
+
+function TLSSLSocket.InHandshake: Boolean;
+begin
+  Result := (ssSSLActive in FSocketState) and (FSSLStatus in [slConnect, slActivateTLS]);
+end;
+
+// arti-studio: the name that was given to Connect, for SNI. An address is no name.
+function TLSSLSocket.ServerName: string;
+var
+  i: Integer;
+  HasLetter: Boolean = False;
+begin
+  Result := '';
+  if not Assigned(FConnection) then
+    Exit;
+  Result := FConnection.Host;
+  if (Length(Result) > 0) and (Result[Length(Result)] = '.') then
+    SetLength(Result, Length(Result) - 1);
+  for i := 1 to Length(Result) do
+    case Result[i] of
+      'a'..'z', 'A'..'Z', '-', '_' : HasLetter := True;
+      '0'..'9', '.'                : begin end;
+    else
+      Exit('');
+    end;
+  if not HasLetter or (Length(Result) > TLSEXT_MAXLEN_host_name) then
+    Result := '';
+end;
+
 function TLSSLSocket.SetActiveSSL(const AValue: Boolean): Boolean;
 begin
   Result := False;
@@ -170,26 +284,60 @@ begin
 end;
 
 procedure TLSSLSocket.SetupSSLSocket;
+var
+  Name: string;
+  {$ifdef DARWIN}
+  Arg: Integer;
+  {$endif}
 begin
-  if Assigned(FSSL) then
+  if Assigned(FSSL) then begin
     SslFree(FSSL);
+    FSSL := nil;
+  end;
 
-  FSSL := SSLNew(FSSLContext);
+  // arti-studio: the session may have made another context since InitHandle, or none yet
+  if FSession is TLSSLSession then
+    try
+      FSSLContext := TLSSLSession(FSession).NeedSSLContext;
+    except
+      on E: Exception do begin
+        Bail(E.Message, -1);
+        Exit;
+      end;
+    end;
+
+  if Assigned(FSSLContext) then
+    FSSL := SSLNew(FSSLContext);
   if not Assigned(FSSL) then begin
     Bail('SSLNew error', -1);
     Exit;
   end;
 
+  {$ifdef DARWIN}
+  // arti-studio: here the socket keeps SIGPIPE away. One that was accepted does not have it from the listening one.
+  Arg := 1;
+  fpsetsockopt(FHandle, SOL_SOCKET, SO_NOSIGPIPE, @Arg, SizeOf(Arg));
+  {$endif}
+
   if SslSetFd(FSSL, FHandle) = 0 then begin
-    FSSL := nil;
     Bail('SSL setFD error', -1);
+    SslFree(FSSL);
+    FSSL := nil;
     Exit;
+  end;
+
+  if not FIsAcceptor then begin
+    Name := ServerName;
+    if Length(Name) > 0 then
+      SslCtrl(FSSL, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, PChar(Name));
   end;
 end;
 
 procedure TLSSLSocket.ActivateTLSEvent;
 begin
   SetupSSLSocket;
+  if not Assigned(FSSL) then
+    Exit;
   FSSLStatus := slActivateTLS;
   ConnectSSL;
 end;
@@ -204,7 +352,8 @@ end;
 
 function TLSSLSocket.GetConnectionStatus: TLSocketConnectionStatus;
 begin
-  if ssSSLActive in FSocketState then case FSSLStatus of
+  // arti-studio: before the connection is there, and when it has gone, it is as without TLS
+  if (ssSSLActive in FSocketState) and (FConnectionStatus = scConnected) then case FSSLStatus of
     slNone        : if Assigned(FSSL) then
                       Result := scConnected
                     else
@@ -218,58 +367,55 @@ end;
 
 function TLSSLSocket.DoSend(const aData; const aSize: Integer): Integer;
 begin
-  if ssSSLActive in FSocketState then begin
-{    if FSSLSendSize = 0 then begin
-      FSSLSendSize := Min(aSize, Length(FSSLSendBuffer));
-      Move(aData, FSSLSendBuffer[0], FSSLSendSize);
-    end;
-      
-    Result := SSLWrite(FSSL, @FSSLSendBuffer[0], FSSLSendSize);
-    if Result > 0 then
-      FSSLSendSize := 0;}
-
-    Result := SSLWrite(FSSL, @aData, aSize);
-  end else
+  if InHandshake then
+    Result := -1 // arti-studio: HandleResult knows why
+  else if ssSSLActive in FSocketState then
+    Result := CallSSL(slcWrite, @aData, aSize)
+  else
     Result := inherited DoSend(aData, aSize);
 end;
 
 function TLSSLSocket.DoGet(out aData; const aSize: Integer): Integer;
 begin
-  if ssSSLActive in FSocketState then
-    Result := SSLRead(FSSL, @aData, aSize)
-  else
+  if InHandshake then
+    Result := -1
+  else if UsesSSL then begin
+    Result := CallSSL(slcRead, @aData, aSize);
+    if Result > 0 then
+      FGotSome := True;
+  end else
     Result := inherited DoGet(aData, aSize);
 end;
 
 function TLSSLSocket.HandleResult(const aResult: Integer; aOp: TLSocketOperation): Integer;
 const
   GSStr: array[TLSocketOperation] of string = ('SSLWrite', 'SSLRead');
+  GSState: array[TLSocketOperation] of TLSocketState = (ssCanSend, ssCanReceive);
 var
   LastError: cInt;
 begin
-  if not (ssSSLActive in FSocketState) then
+  if not UsesSSL then
     Exit(inherited HandleResult(aResult, aOp));
     
   Result := aResult;
   if Result <= 0 then begin
-    LastError := SslGetError(FSSL, Result);
-    if IsSSLBlockError(LastError) then case aOp of
-      soSend:
-         begin
-           FSocketState := FSocketState - [ssCanSend];
-           IgnoreWrite := False;
-         end;
-      soReceive:
-         begin
-           FSocketState := FSocketState - [ssCanReceive];
-           IgnoreRead := False;
-         end;
-    end else if IsSSLNonFatalError(LastError, Result) then
-      LogError(GSStr[aOp] + ' error', LastError)
-    else if (aOp = soSend) and (IsPipeError(LastError)) then
-      HardDisconnect(True)
+    if InHandshake then
+      LastError := SSL_ERROR_WANT_READ
     else
-      Bail(GSStr[aOp] + ' error', LastError);
+      LastError := SslGetError(FSSL, Result);
+    // arti-studio: in a handshake, also a later one, a write can wait for the other side, and a read for
+    // room to answer. TLSSLSession.GoOn and SendEvent go on then.
+    if IsSSLBlockError(LastError) then begin
+      FSocketState := FSocketState - [GSState[aOp]];
+      if LastError = SSL_ERROR_WANT_WRITE then begin
+        FGetWaits := FGetWaits or (aOp = soReceive);
+        IgnoreWrite := False;
+      end else if aOp = soSend then
+        FSendWaits := True
+      else
+        IgnoreRead := False;
+    end else
+      Bail(GSStr[aOp] + ' error' + ErrorText(LastError), -1);
     Result := 0;
   end;
 end;
@@ -277,6 +423,8 @@ end;
 procedure TLSSLSocket.ConnectEvent;
 begin
   SetupSSLSocket;
+  if not Assigned(FSSL) then
+    Exit;
   FSSLStatus := slConnect;
   ConnectSSL;
 end;
@@ -284,31 +432,17 @@ end;
 procedure TLSSLSocket.AcceptEvent;
 begin
   SetupSSLSocket;
+  if not Assigned(FSSL) then
+    Exit;
   FSSLStatus := slConnect;
   AcceptSSL;
-end;
-
-function TLSSLSocket.LogError(const msg: string; const ernum: Integer): Boolean;
-var
-  s: string;
-begin
-  Result := False;
-  if not (ssSSLActive in FSocketState) then
-    Result := inherited LogError(msg, ernum)
-  else if Assigned(FOnError) then begin
-    if ernum > 0 then begin
-      SetLength(s, 1024);
-      ErrErrorString(ernum, s, Length(s));
-      FOnError(Self, msg + ': ' + s);
-    end else
-      FOnError(Self, msg);
-  end;
 end;
 
 destructor TLSSLSocket.Destroy;
 begin
   inherited Destroy;
-  SslFree(FSSL);
+  if Assigned(FSSL) and IsSSLloaded then // arti-studio: at the end of the program OpenSSL may be gone already
+    SslFree(FSSL);
 end;
 
 function TLSSLSocket.SetState(const aState: TLSocketState; const TurnOn: Boolean
@@ -325,7 +459,7 @@ procedure TLSSLSocket.ConnectSSL;
 var
   c, e: cInt;
 begin
-  c := SSLConnect(FSSL);
+  c := CallSSL(slcConnect);
   if c <= 0 then begin
     e := SslGetError(FSSL, c);
     case e of
@@ -339,7 +473,7 @@ begin
                              end;
     else
       begin
-        Bail('SSL connect error', e);
+        Bail('SSL connect error' + ErrorText(e), -1);
         Exit;
       end;
     end;
@@ -353,7 +487,7 @@ procedure TLSSLSocket.AcceptSSL;
 var
   c, e: cInt;
 begin
-  c := SSLAccept(FSSL);
+  c := CallSSL(slcAccept);
   if c <= 0 then begin
     e := SslGetError(FSSL, c);
     case e of
@@ -367,7 +501,7 @@ begin
                              end;
     else
       begin
-        Bail('SSL accept error', e);
+        Bail('SSL accept error' + ErrorText(e), -1);
         Exit;
       end;
     end;
@@ -378,22 +512,12 @@ begin
 end;
 
 procedure TLSSLSocket.ShutdownSSL;
-var
-  n: Integer;
 begin
   if Assigned(FSSL) then begin
     FSSLStatus := slNone; // for now
-    n := SSLShutdown(FSSL); // don't care for now, unless it fails badly
-    if n <= 0 then begin
-      n := SslGetError(FSSL, n);
-      case n of
-        SSL_ERROR_WANT_READ,
-        SSL_ERROR_WANT_WRITE,
-        SSL_ERROR_SYSCALL     : begin end; // ignore
-      else
-        Bail('SSL shutdown error', n);
-      end;
-    end;
+    // arti-studio: the connection ends anyway. An error here, as after a handshake that has failed, is no news.
+    CallSSL(slcShutdown);
+    ErrClearError;
   end;
 end;
 
@@ -402,6 +526,7 @@ begin
   if ssSSLActive in FSocketState then begin
     FSSLStatus := slShutdown;
     SetActiveSSL(False);
+    FSSLStatus := slShutdown; // arti-studio: see UsesSSL, and a handshake that has failed has not ended well
   end;
   
   inherited Disconnect(Forced);
@@ -467,19 +592,24 @@ begin
 end;
 
 procedure TLSSLSession.CreateSSLContext;
-var
-  aMethod: PSSL_METHOD;
 begin
   // To be sure, to be sure...
   if not IsSSLloaded then
     raise Exception.Create('Unable to initialize SSL library, check your LibreSSL or OpenSSL installation');
 
-  if Assigned(FSSLContext) then
+  if Assigned(FSSLContext) then begin
     SSLCTXFree(FSSLContext);
+    FSSLContext := nil;
+  end;
     
-  if not FSSLActive then
-    Exit;
+  if FSSLActive then
+    NewSSLContext;
+end;
 
+procedure TLSSLSession.NewSSLContext;
+var
+  aMethod: PSSL_METHOD;
+begin
   // Preferred order is set in the type definition of TLSSLMethod above
   case FMethod of
     msTLSv1_2  : aMethod := SslMethodTLSV1_2;
@@ -516,12 +646,35 @@ begin
   OPENSSLaddallalgorithms;
 end;
 
+// arti-studio: TLS can also begin later on a connection, as with STARTTLS. Then SSLActive is False.
+function TLSSLSession.NeedSSLContext: PSSL_CTX;
+begin
+  if not Assigned(FSSLContext) then
+    try
+      NewSSLContext;
+    except // one without its key is of no use the next time
+      if Assigned(FSSLContext) then
+        SSLCTXFree(FSSLContext);
+      FSSLContext := nil;
+      raise;
+    end;
+  Result := FSSLContext;
+end;
+
 constructor TLSSLSession.Create(aOwner: TComponent);
 begin
   inherited Create(aOwner);
   FPasswordCallback := @PasswordCB;
   FSSLActive := True;
   CreateSSLContext;
+end;
+
+destructor TLSSLSession.Destroy;
+begin
+  // arti-studio: connections that still use it keep it
+  if Assigned(FSSLContext) and IsSSLloaded then
+    SSLCTXFree(FSSLContext);
+  inherited Destroy;
 end;
 
 procedure TLSSLSession.RegisterWithComponent(aConnection: TLConnection);
@@ -548,22 +701,81 @@ begin
     CallConnectEvent(aHandle);
 end;
 
-procedure TLSSLSession.ReceiveEvent(aHandle: TLHandle);
+procedure TLSSLSession.Handshake(aSocket: TLSSLSocket);
 begin
-  if not (ssSSLActive in TLSSLSocket(aHandle).SocketState) then
-    inherited ReceiveEvent(aHandle)
-  else case TLSSLSocket(aHandle).SSLStatus of
+  case aSocket.SSLStatus of
     slConnect:
-      if HandleSSLConnection(TLSSLSocket(aHandle)) then
+      if HandleSSLConnection(aSocket) then
       // arti-studio: was ssServerSocket, which only the listening socket has. OnAccept never came.
-      case TLSSLSocket(aHandle).FIsAcceptor of
-        True  : CallAcceptEvent(aHandle);
-        False : CallConnectEvent(aHandle);
+      case aSocket.FIsAcceptor of
+        True  : CallAcceptEvent(aSocket);
+        False : CallConnectEvent(aSocket);
       end;
     slActivateTLS:
-      HandleSSLConnection(TLSSLSocket(aHandle));
-  else
-    CallReceiveEvent(aHandle);
+      HandleSSLConnection(aSocket);
+  end;
+end;
+
+{ arti-studio: comes after the event of the program, which may have closed or freed everything but the socket.
+  OpenSSL reads whole records. When the program took only a part of one, the rest is here and not in the socket,
+  so there would be no event for it before the other side sends again. }
+procedure TLSSLSession.GoOn(aSocket: TLSSLSocket);
+
+  function Usable: Boolean;
+  begin
+    Result := not aSocket.Freeing and not aSocket.Dispose and (aSocket.ConnectionStatus = scConnected)
+          and (ssSSLActive in aSocket.SocketState);
+  end;
+
+begin
+  while Usable and aSocket.FGotSome and not aSocket.IgnoreRead and (SslPending(aSocket.FSSL) > 0) do begin
+    aSocket.FGotSome := False;
+    aSocket.SetState(ssCanReceive);
+    CallReceiveEvent(aSocket);
+  end;
+
+  if Usable and aSocket.FSendWaits then begin
+    aSocket.FSendWaits := False;
+    aSocket.SetState(ssCanSend);
+    CallSendEvent(aSocket);
+  end;
+end;
+
+procedure TLSSLSession.ReceiveEvent(aHandle: TLHandle);
+var
+  aSocket: TLSSLSocket absolute aHandle;
+begin
+  if not (ssSSLActive in aSocket.SocketState) then
+    inherited ReceiveEvent(aHandle)
+  else begin
+    aSocket.FGotSome := False;
+    if aSocket.InHandshake then
+      Handshake(aSocket)
+    else
+      CallReceiveEvent(aHandle);
+    GoOn(aSocket);
+  end;
+end;
+
+procedure TLSSLSession.SendEvent(aHandle: TLHandle);
+var
+  aSocket: TLSSLSocket absolute aHandle;
+begin
+  if not (ssSSLActive in aSocket.SocketState) then
+    inherited SendEvent(aHandle)
+  else begin
+    aSocket.FGotSome := False;
+    if aSocket.InHandshake then
+      Handshake(aSocket) // it had to wait for room
+    else if aSocket.FGetWaits then begin
+      aSocket.FGetWaits := False;
+      aSocket.SetState(ssCanReceive);
+      CallReceiveEvent(aHandle);
+      if not aSocket.Freeing and not aSocket.Dispose then
+        CallSendEvent(aHandle);
+    end else
+      CallSendEvent(aHandle);
+    GoOn(aSocket);
   end;
 end;
 
@@ -598,9 +810,6 @@ function TLSSLSession.HandleSSLConnection(aSocket: TLSSLSocket; const DoAccept: 
 begin
   Result := False;
   
-  if not Assigned(FSSLContext) then
-    raise Exception.Create('Context not created during SSL connect/accept');
-
   case aSocket.FSSLStatus of
     slNone        : HandleNone;
     slActivateTLS,
@@ -608,7 +817,7 @@ begin
     slShutdown    : raise Exception.Create('Got ConnectEvent or AcceptEvent on socket with ssShutdown status');
   end;
   
-  Result := aSocket.SSLStatus = slNone;
+  Result := aSocket.ConnectionStatus = scConnected;
 end;
 
 initialization
