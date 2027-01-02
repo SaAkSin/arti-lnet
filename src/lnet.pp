@@ -1844,10 +1844,12 @@ begin
   if not Assigned(aSocket) then
     Disconnect(True);
 
-  TellError(aSocket, msg);
-
-  if Assigned(aSocket) then
-    aSocket.Disconnect(True);
+  try
+    TellError(aSocket, msg);
+  finally // arti-studio: or the eventer tells it again and again
+    if Assigned(aSocket) then
+      aSocket.Disconnect(True);
+  end;
 end;
 
 // arti-studio: a thread looks up the name, and the socket connects in LookupAction. False when this
@@ -2064,8 +2066,11 @@ begin
       if Freeing then Exit;
       if not (FConnectionStatus = scConnected) then begin
         FLost := False;
-        DisconnectEvent(aSocket);
-        aSocket.Free;
+        try
+          DisconnectEvent(aSocket);
+        finally // arti-studio: or it comes again
+          aSocket.Free;
+        end;
       end;
     end;
   end;
