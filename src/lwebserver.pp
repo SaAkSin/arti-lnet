@@ -53,8 +53,10 @@ type
   TFileOutput = class(TBufferOutput)
   protected
     FFile: file;
+    FFileOpen: boolean; // arti-studio: FEof also tells that enough was sent
+    FOpenError: integer;
 
-    function GetSize: integer;
+    function GetSize: int64;
     function FillBuffer: TWriteBlockStatus; override;
   public
     constructor Create(ASocket: TLHTTPSocket);
@@ -62,7 +64,7 @@ type
 
     function  Open(const AFileName: string): boolean;
 
-    property Size: integer read GetSize;
+    property Size: int64 read GetSize;
   end;
 
   TCGIOutput = class(TBufferOutput)
@@ -246,6 +248,7 @@ type
     FOnExtraHeaders: TNotifyEvent;
     FOnFillBuffer: TFillBufferEvent;
     FHandleInput: THandleInputMethod;
+    FInputRest: string; // arti-studio: the start of a variable whose end has not come yet
 
     procedure DoneInput; override;
     function  FillBuffer: TWriteBlockStatus; override;
@@ -331,9 +334,13 @@ begin
       lOutput.FScriptName := Copy(lExecPath, Length(FCGIRoot),
         Length(lExecPath)-Length(FCGIRoot)+1);
       lOutput.StartRequest;
-    end else
+      Result := lOutput;
+    end else begin
+      // arti-studio: the output without a process crashed when the request was complete
       ASocket.FResponseInfo.Status := hsNotFound;
-    Result := lOutput;
+      lOutput.Free;
+      Result := nil;
+    end;
   end else
     Result := nil;
 end;
@@ -392,7 +399,8 @@ begin
       if lFileOutput.Open(ARequest.Document) then
       begin
         lRespInfo^.Status := hsOK;
-        lHeaderOut^.ContentLength := ARequest.Info.Size;
+        // arti-studio: the file may have changed since it was found
+        lHeaderOut^.ContentLength := lFileOutput.Size;
         lRespInfo^.LastModified := LocalTimeToGMT(FileDateToDateTime(ARequest.Info.Time));
         lIndex := -1;
         if Assigned(MimeList) then // arti-studio: there is none without MimeTypeFile
@@ -401,8 +409,13 @@ begin
           lRespInfo^.ContentType := TStringObject(MimeList.Objects[lIndex]).Str;
         Result := lFileOutput;
         ARequest.Socket.StartResponse(lFileOutput);
-      end else
+      end else begin
+        case lFileOutput.FOpenError of
+          4: lRespInfo^.Status := hsInternalError; { too many open files }
+          5: lRespInfo^.Status := hsForbidden;
+        end;
         lFileOutput.Free;
+      end;
     end;
   end;
 end;
@@ -477,7 +490,8 @@ function TPHPCGIHandler.HandleDocument(const ARequest: TDocumentRequest): TOutpu
 var
   lOutput: TSimpleCGIOutput;
 begin
-  if ExtractFileExt(ARequest.Document) = '.php' then
+  // arti-studio: where 'a.PHP' is the same file, it showed the source of the script
+  if SameText(ExtractFileExt(ARequest.Document), '.php') then
   begin
     lOutput := TSimpleCGIOutput.Create(ARequest.Socket);
     lOutput.FDocumentRoot := FFileHandler.DocumentRoot;
@@ -558,7 +572,8 @@ var
   lOutput: TFastCGIOutput;
   fcgiRequest: TLFastCGIRequest;
 begin
-  if ExtractFileExt(ARequest.Document) = '.php' then
+  // arti-studio: where 'a.PHP' is the same file, it showed the source of the script
+  if SameText(ExtractFileExt(ARequest.Document), '.php') then
   begin
     fcgiRequest := FPool.BeginRequest(FCGI_RESPONDER);
     if fcgiRequest <> nil then
@@ -574,8 +589,8 @@ begin
       lOutput.StartRequest;
       Result := lOutput;
     end else begin
+      // arti-studio: StartResponse was called here as well, which gave two responses
       ARequest.Socket.FResponseInfo.Status := hsInternalError;
-      ARequest.Socket.StartResponse(nil);
       Result := nil;
     end;
   end else
@@ -594,24 +609,34 @@ destructor TFileOutput.Destroy;
 begin
   inherited;
 
-  if not FEof then
+  if FFileOpen then
     Close(FFile);
 end;
 
 function TFileOutput.Open(const AFileName: string): boolean;
+var
+  lFileMode: byte;
 begin
-  {$I-}
+  {$push}{$I-}
+  // arti-studio: the other files of the program were opened read-only from then on
+  lFileMode := FileMode;
   FileMode := 0;
   Assign(FFile, AFileName);
   Reset(FFile,1);
-  {$I+}
-  Result := IOResult = 0;
-  FEof := false;
+  FileMode := lFileMode;
+  {$pop}
+  FOpenError := IOResult;
+  Result := FOpenError = 0;
+  // arti-studio: a file that could not be opened was closed, which raised an exception
+  FFileOpen := Result;
+  FEof := not Result;
 end;
 
-function TFileOutput.GetSize: integer; inline;
+function TFileOutput.GetSize: int64;
 begin
-  Result := FileSize(FFile);
+  Result := 0;
+  if FFileOpen then
+    Result := FileSize(FFile);
 end;
 
 function TFileOutput.FillBuffer: TWriteBlockStatus;
@@ -620,14 +645,14 @@ var
 begin
   if FEof then
     exit(wsDone);
+  {$push}{$I-}
   BlockRead(FFile, FBuffer[FBufferPos], FBufferSize-FBufferPos, lRead);
-  Inc(FBufferPos, lRead);
-  if lRead = 0 then
-  begin
+  {$pop}
+  // arti-studio: a file that cannot be read anymore is the same as one that has become shorter
+  if (IOResult <> 0) or (lRead <= 0) then
     { EOF reached }
-    Close(FFile);
     exit(wsDone);
-  end;
+  Inc(FBufferPos, lRead);
   Result := wsPendingData;
 end;
 
@@ -1077,14 +1102,32 @@ end;
 
 procedure TFormOutput.DoneInput;
 begin
+  AddVariables(pchar(FInputRest), Length(FInputRest), URIParamSepChar);
+  FInputRest := '';
   if Assigned(FOnExtraHeaders) then
     FOnExtraHeaders(Self);
   TLHTTPServerSocket(FSocket).StartResponse(Self);
 end;
 
 function TFormOutput.HandleInputFormURL(ABuffer: pchar; ASize: integer): integer;
+var
+  lSize: integer;
+  lText: string;
 begin
-  Result := ASize-AddVariables(ABuffer, ASize, URIParamSepChar)
+  // arti-studio: a variable that came in two parts became two wrong ones
+  lSize := ASize;
+  while (lSize > 0) and (ABuffer[lSize-1] <> URIParamSepChar) do
+    dec(lSize);
+  if lSize > 0 then
+  begin
+    SetString(lText, ABuffer, lSize);
+    FInputRest := FInputRest + lText;
+    AddVariables(pchar(FInputRest), Length(FInputRest), URIParamSepChar);
+    FInputRest := '';
+  end;
+  SetString(lText, ABuffer+lSize, ASize-lSize);
+  FInputRest := FInputRest + lText;
+  Result := ASize;
 end;
 
 procedure TFormOutput.ParseMultipartHeader(ABuffer, ALineEnd: pchar);
@@ -1248,7 +1291,11 @@ begin
   newFormOutput.AddVariables(ASocket.FRequestInfo.QueryParams, -1, URIParamSepChar);
   newFormOutput.AddVariables(ASocket.Parameters[hpCookie], -1, CookieSepChar);
   contentType := TLHTTPServerSocket(ASocket).Parameters[hpContentType];
-  if StrIComp(contentType, FormURLContentType) = 0 then
+  // arti-studio: there is no type without a body, and it may end with '; charset=UTF-8'
+  if contentType = nil then
+    newFormOutput.FHandleInput := @newFormOutput.HandleInputDiscard
+  else if (StrLIComp(contentType, FormURLContentType, StrLen(FormURLContentType)) = 0)
+    and (contentType[StrLen(FormURLContentType)] in [#0, ';', ' ', #9]) then
     newFormOutput.FHandleInput := @newFormOutput.HandleInputFormURL
   else if StrIComp(contentType, MultipartContentType) = 0 then
     SelectMultipart(newFormOutput, contentType)
