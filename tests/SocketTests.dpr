@@ -326,6 +326,34 @@ begin
   end;
 end;
 
+{$if defined(WITH_VCL) and not defined(WINDOWS)}
+var
+  { The timer of the last turn, and when it fires }
+  LastTimer: TObject;
+  NextTimer: QWord;
+
+{ Nobody fires the timers without a screen. The eventer has only one at a time. }
+procedure FireTimers;
+var
+  Timer: THeadlessTimer;
+begin
+  Timer := nil;
+  if Headless.Timers.Count > 0 then
+    Timer := THeadlessTimer(Headless.Timers[0]);
+  if Timer <> LastTimer then
+  begin
+    LastTimer := Timer;
+    if Timer <> nil then
+      NextTimer := GetTickCount64 + Timer.Interval;
+  end
+  else if (Timer <> nil) and (GetTickCount64 >= NextTimer) then
+  begin
+    LastTimer := nil;
+    Timer.Method();
+  end;
+end;
+{$endif}
+
 { One turn of the event loop. An exception of a handler comes to Events.Raised. }
 procedure Step(Timeout: Integer = 10);
 var
@@ -335,6 +363,9 @@ begin
   if Eventer = VclEventer then
   begin
     Application.ProcessMessages;
+    {$ifndef WINDOWS}
+    FireTimers;
+    {$endif}
     Sleep(1);
     Exit;
   end;
@@ -642,8 +673,12 @@ begin
 end;
 
 {$ifdef UNIX}
-procedure Nothing(Signal: cint); cdecl;
+var
+  Signals: Integer;
+
+procedure CountSignal(Signal: cint); cdecl;
 begin
+  Inc(Signals);
 end;
 
 function Ring(Data: Pointer): PtrInt;
@@ -658,11 +693,14 @@ var
   Id: TThreadID;
 begin
   if not Threads then Exit;
-  fpSignal(SIGUSR2, SignalHandler(@Nothing));
+  Signals := 0;
+  fpSignal(SIGUSR2, SignalHandler(@CountSignal));
   NewServer;
   BeginThread(@Ring, nil, Id);
   Step(300);
+  WaitFor(Signals, 1);
   Settle;
+  CheckEquals(1, Signals, 'the signal has come');
   fpSignal(SIGUSR2, SignalHandler(SIG_DFL));
   CheckEquals(0, Events.Errors, 'a signal is no error: ' + Events.Error);
 end;
