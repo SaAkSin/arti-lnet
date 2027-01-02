@@ -1,7 +1,25 @@
 diff --git a/src/lcommon.pp b/src/lcommon.pp
-index 6aff173..f607282 100644
+index 6aff173..5a2d3c0 100644
 --- a/src/lcommon.pp
 +++ b/src/lcommon.pp
+@@ -98,7 +98,7 @@ const
+   LPROTO_MAX    =   256;
+ 
+   { Multicast constants - IPv4 }
+-  {$IFDEF WINDOWS}
++  {$IF defined(WINDOWS) or defined(BSD)} // arti-studio: macOS has the numbers of Windows, and not those of Linux
+   IP_MULTICAST_IF      = 9;
+   IP_MULTICAST_TTL     = 10;
+   IP_MULTICAST_LOOP    = 11;
+@@ -113,7 +113,7 @@ const
+   {$ENDIF}
+ 
+   { Multicast constants - IPv6 }
+-  {$IFDEF WINDOWS}
++  {$IF defined(WINDOWS) or defined(BSD)} // arti-studio
+   IPV6_MULTICAST_IF    = 9;
+   IPV6_MULTICAST_HOPS  = 10;
+   IPV6_MULTICAST_LOOP  = 11;
 @@ -163,6 +163,7 @@ type
                      const timeout: PTimeVal): Integer; inline;
    function fpFD_ISSET(const Socket: Integer; var FDSet: TFDSet): Integer; inline;
@@ -430,7 +448,7 @@ index a401f56..f4a8301 100644
      FCount: Integer;
      function GetEmpty: Boolean;
 diff --git a/src/levents.pp b/src/levents.pp
-index d721616..95aa646 100644
+index d721616..cd99185 100644
 --- a/src/levents.pp
 +++ b/src/levents.pp
 @@ -38,6 +38,10 @@ uses
@@ -444,7 +462,7 @@ index d721616..95aa646 100644
    {$i sys/osunits.inc}
  
  type
-@@ -66,10 +70,19 @@ type
+@@ -66,15 +70,25 @@ type
      FNext: TLHandle;
      FFreeNext: TLHandle;
      FInternalData: Pointer;
@@ -465,7 +483,13 @@ index d721616..95aa646 100644
     public
      UserData: Pointer;
      constructor Create; virtual;
-@@ -84,7 +97,8 @@ type
+     destructor Destroy; override;
+     procedure Free; virtual;          // this is a trick
++    function Connects: Boolean; virtual; // arti-studio: select has to look for errors, see TLSelectEventer.CallAction
+     property Prev: TLHandle read FPrev write FPrev;
+     property Next: TLHandle read FNext write FNext;
+     property FreeNext: TLHandle read FFreeNext write FFreeNext;
+@@ -84,7 +98,8 @@ type
      property OnRead: TLHandleEvent read FOnRead write FOnRead;
      property OnWrite: TLHandleEvent read FOnWrite write FOnWrite;
      property OnError: TLHandleErrorEvent read FOnError write FOnError;
@@ -475,7 +499,7 @@ index d721616..95aa646 100644
      property Handle: THandle read FHandle write FHandle;
      property Eventer: TLEventer read FEventer;
    end;
-@@ -141,24 +155,39 @@ type
+@@ -141,24 +156,39 @@ type
      FFreeRoot: TLHandle; // the root of "free" list if any
      FFreeIter: TLHandle; // the last of "free" list if any
      FInLoop: Boolean;
@@ -515,7 +539,13 @@ index d721616..95aa646 100644
      procedure RemoveHandle(aHandle: TLHandle); virtual;
      procedure UnplugHandle(aHandle: TLHandle);
      procedure UnregisterHandle(aHandle: TLHandle); virtual;
-@@ -169,6 +198,8 @@ type
+@@ -166,9 +196,14 @@ type
+     procedure Clear;
+     procedure AddRef;
+     procedure DeleteRef;
++    // arti-studio: no event comes from another thread anymore. Only an eventer that has threads does something here,
++    // and only when nobody else uses it.
++    procedure StopThreads; virtual;
      property Timeout: Integer read GetTimeout write SetTimeout;
      property OnError: TLEventerErrorEvent read FOnError write FOnError;
      property Count: Integer read GetCount;
@@ -524,7 +554,7 @@ index d721616..95aa646 100644
    end;
    TLEventerClass = class of TLEventer;
    
-@@ -185,11 +216,13 @@ type
+@@ -185,13 +220,19 @@ type
      procedure ClearSets;
     public
      constructor Create; override;
@@ -537,8 +567,31 @@ index d721616..95aa646 100644
 +{$i sys/lafdeventerh.inc}
  
    function BestEventerClass: TLEventerClass;
++
++  // arti-studio: the lock that TLHandle.Free has. Nothing that calls an event may be done with it.
++  procedure LockHandles;
++  procedure UnlockHandles;
    
-@@ -224,6 +257,7 @@ end;
+ implementation
+ 
+@@ -201,6 +242,16 @@ uses
+   
+ var
+   CS: TCriticalSection;
++
++procedure LockHandles;
++begin
++  CS.Enter;
++end;
++
++procedure UnlockHandles;
++begin
++  CS.Leave;
++end;
+   
+ { TLHandle }
+ 
+@@ -224,6 +275,7 @@ end;
  
  procedure TLHandle.SetIgnoreRead(const aValue: Boolean);
  begin
@@ -546,7 +599,7 @@ index d721616..95aa646 100644
    if FIgnoreRead <> aValue then begin
      FIgnoreRead := aValue;
      if Assigned(FEventer) then
-@@ -231,6 +265,23 @@ begin
+@@ -231,6 +283,28 @@ begin
    end;
  end;
  
@@ -567,10 +620,15 @@ index d721616..95aa646 100644
 +  Result := False;
 +end;
 +
++function TLHandle.Connects: Boolean;
++begin
++  Result := not FIgnoreWrite; // TLSocket knows better
++end;
++
  constructor TLHandle.Create;
  begin
    FOnRead := nil;
-@@ -257,13 +308,15 @@ end;
+@@ -257,13 +331,15 @@ end;
  procedure TLHandle.Free;
  begin
    CS.Enter;
@@ -593,7 +651,7 @@ index d721616..95aa646 100644
  end;
  
  { TLTimer }
-@@ -310,6 +363,7 @@ end;
+@@ -310,6 +386,7 @@ end;
  
  destructor TLEventer.Destroy;
  begin
@@ -601,7 +659,7 @@ index d721616..95aa646 100644
    Clear;
  end;
  
-@@ -349,17 +403,116 @@ begin
+@@ -349,17 +426,116 @@ begin
  end;
  
  procedure TLEventer.FreeHandles;
@@ -725,7 +783,7 @@ index d721616..95aa646 100644
  end;
  
  procedure TLEventer.HandleIgnoreError(aHandle: TLHandle);
-@@ -377,6 +530,35 @@ begin
+@@ -377,6 +553,35 @@ begin
  
  end;
  
@@ -761,7 +819,7 @@ index d721616..95aa646 100644
  function TLEventer.GetInternalData(aHandle: TLHandle): Pointer;
  begin
    Result := aHandle.FInternalData;
-@@ -396,10 +578,13 @@ procedure TLEventer.InternalUnplugHandle(aHandle: TLHandle);
+@@ -396,10 +601,13 @@ procedure TLEventer.InternalUnplugHandle(aHandle: TLHandle);
  begin
    if aHandle.FEventer = Self then begin
      if aHandle.FEventer.FInLoop then begin
@@ -775,7 +833,7 @@ index d721616..95aa646 100644
      aHandle.FEventer := nil; // avoid recursive AV
      if Assigned(aHandle.FPrev) then begin
        aHandle.FPrev.FNext := aHandle.FNext;
-@@ -415,6 +600,19 @@ begin
+@@ -415,6 +623,19 @@ begin
    end;
  end;
  
@@ -795,7 +853,7 @@ index d721616..95aa646 100644
  function TLEventer.AddHandle(aHandle: TLHandle): Boolean;
  begin
    Result := False;
-@@ -430,6 +628,8 @@ begin
+@@ -430,6 +651,8 @@ begin
        aHandle.FPrev := FRoot;
      end;
      aHandle.FEventer := Self;
@@ -804,7 +862,7 @@ index d721616..95aa646 100644
      Inc(FCount);
      Result := True;
    end;
-@@ -449,10 +649,11 @@ end;
+@@ -449,10 +672,11 @@ end;
  procedure TLEventer.UnplugHandle(aHandle: TLHandle);
  begin
    CS.Enter;
@@ -820,7 +878,7 @@ index d721616..95aa646 100644
  end;
  
  procedure TLEventer.UnregisterHandle(aHandle: TLHandle);
-@@ -471,6 +672,8 @@ procedure TLEventer.Clear;
+@@ -471,6 +695,8 @@ procedure TLEventer.Clear;
  var
    Temp1, Temp2: TLHandle;
  begin
@@ -829,7 +887,7 @@ index d721616..95aa646 100644
    Temp1 := FRoot;
    Temp2 := FRoot;
    while Assigned(Temp2) do begin
-@@ -488,9 +691,11 @@ end;
+@@ -488,12 +714,19 @@ end;
  
  procedure TLEventer.DeleteRef;
  begin
@@ -844,7 +902,15 @@ index d721616..95aa646 100644
      Free;
  end;
  
-@@ -508,14 +713,14 @@ begin
++procedure TLEventer.StopThreads;
++begin
++
++end;
++
+ { TLSelectEventer }
+ 
+ constructor TLSelectEventer.Create;
+@@ -508,14 +741,14 @@ begin
    if FTimeout.tv_sec < 0 then
      Result := -1
    else
@@ -861,7 +927,7 @@ index d721616..95aa646 100644
    end else begin
      FTimeout.tv_sec := -1;
      FTimeout.tv_usec := 0;
-@@ -529,15 +734,32 @@ begin
+@@ -529,15 +762,32 @@ begin
    fpFD_ZERO(FErrorFDSet);
  end;
  
@@ -894,7 +960,7 @@ index d721616..95aa646 100644
  
    if not Assigned(FRoot) then begin
      Sleep(FTimeout.tv_sec * 1000 + FTimeout.tv_usec div 1000);
-@@ -545,65 +767,67 @@ begin
+@@ -545,65 +795,76 @@ begin
    end;
  
    FInLoop := True;
@@ -957,7 +1023,9 @@ index d721616..95aa646 100644
 +          fpFD_SET(Temp.FHandle, FWriteFDSet);
 +        if not Temp.IgnoreRead then
 +          fpFD_SET(Temp.FHandle, FReadFDSet);
-+        if not Temp.IgnoreError then
++        // arti-studio: Windows tells only here that a connection was refused. But on all systems this is also the
++        // place for urgent data, which nobody takes, so select would return at once from now on.
++        if not Temp.IgnoreError and Temp.Connects then
 +          fpFD_SET(Temp.FHandle, FErrorFDSet);
 +        if Temp.FHandle > MaxHandle then
 +          MaxHandle := Temp.FHandle;
@@ -973,6 +1041,13 @@ index d721616..95aa646 100644
 +    PTime := nil;
 +    if Limit >= 0 then
 +      PTime := @TempTime;
++    {$ifdef WINDOWS}
++    // arti-studio: without any socket, as when the only one is paused, select does not wait and gives an error there
++    if (FReadFDSet.fd_count = 0) and (FWriteFDSet.fd_count = 0) and (FErrorFDSet.fd_count = 0) then begin
++      n := 0;
++      Sleep(Cardinal(Limit)); // -1 is INFINITE
++    end else
++    {$endif}
 +    n := fpSelect(MaxHandle + 1, @FReadFDSet, @FWriteFDSet, @FErrorFDSet, PTime);
 +
 +    if (n < 0) and not IsInterruptError(LSocketError) then
@@ -2241,10 +2316,10 @@ index 9b73819..20a2601 100644
  
  end.
 diff --git a/src/lftp.pp b/src/lftp.pp
-index 1f5693f..830ee78 100644
+index 1f5693f..8c7c213 100644
 --- a/src/lftp.pp
 +++ b/src/lftp.pp
-@@ -135,10 +135,18 @@ type
+@@ -135,10 +135,19 @@ type
      FStartPort: Word;
      FStatusSet: TLFTPStatusSet;
      FSL: TStringList; // for evaluation, I want to prevent constant create/free
@@ -2252,6 +2327,7 @@ index 1f5693f..830ee78 100644
 +    FDropInput: Boolean;  // arti-studio: what comes after the line that is being looked at does not count
 +    FMultiCode: string;   // arti-studio: of an answer with several lines, as long as it lasts
 +    FDataFirst: Boolean;  // arti-studio: the server has sent a file or list, but not all of it has been read
++    FDataFailed: Boolean; // arti-studio: an error has ended the data connection of this transfer
 +    FDataComes: Boolean;  // arti-studio: the server has said that it opens the data connection
 +    FAlone: Boolean;      // arti-studio: nothing goes out behind the last command before its answer, see CanContinue
 +    FGone: PBoolean;      // arti-studio: set when this is freed in an event
@@ -2263,7 +2339,7 @@ index 1f5693f..830ee78 100644
  
      procedure OnControlEr(const msg: string; aSocket: TLSocket);
      procedure OnControlRe(aSocket: TLSocket);
-@@ -169,9 +177,14 @@ type
+@@ -169,9 +178,14 @@ type
      procedure SetStartPor(const Value: Word);
  
      procedure EvaluateFeatures;
@@ -2279,7 +2355,7 @@ index 1f5693f..830ee78 100644
  
      function User(const aUserName: string): Boolean;
      function Password(const aPassword: string): Boolean;
-@@ -244,10 +257,14 @@ type
+@@ -244,10 +258,14 @@ type
  implementation
  
  uses
@@ -2295,7 +2371,7 @@ index 1f5693f..830ee78 100644
  
    EMPTY_REC: TLFTPStatusRec = (Status: fsNone; Args: ('', ''));
  
-@@ -292,6 +309,13 @@ begin
+@@ -292,6 +310,13 @@ begin
    Result := FTPStatusStr[aStatus];
  end;
  
@@ -2309,7 +2385,7 @@ index 1f5693f..830ee78 100644
  {$i lcontainers.inc}
  
  { TLFTP }
-@@ -394,6 +418,8 @@ begin
+@@ -394,6 +419,8 @@ begin
    FData.OnDisconnect := @OnDs;
    FData.OnCanSend := @OnSe;
    FData.OnError := @OnEr;
@@ -2318,7 +2394,7 @@ index 1f5693f..830ee78 100644
  
    FStatusSet := [fsNone..fsLast]; // full Event set
    FPassWord := '';
-@@ -412,6 +438,13 @@ end;
+@@ -412,6 +439,13 @@ end;
  
  destructor TLFTPClient.Destroy;
  begin
@@ -2332,7 +2408,16 @@ index 1f5693f..830ee78 100644
    Disconnect(True);
    FSL.Free;
    FStatus.Free;
-@@ -429,38 +462,72 @@ end;
+@@ -423,44 +457,82 @@ end;
+ 
+ procedure TLFTPClient.OnRe(aSocket: TLSocket);
+ begin
++  if Assigned(FData.Iterator) and (aSocket <> FData.Iterator) then
++    Exit; // arti-studio: as in OnDs, or a text of the file before would get into this one
++
+   if Assigned(FOnReceive) then
+     FOnReceive(aSocket);
+ end;
  
  procedure TLFTPClient.OnDs(aSocket: TLSocket);
  begin
@@ -2366,6 +2451,7 @@ index 1f5693f..830ee78 100644
  begin
 -  StopSending;
 +  if Assigned(aSocket) and (aSocket = FData.Iterator) then begin
++    FDataFailed := True;
 +    StopSending;
 +    if FDataFirst then begin
 +      FDataFirst := False;
@@ -2417,7 +2503,24 @@ index 1f5693f..830ee78 100644
  end;
  
  procedure TLFTPClient.OnControlRe(aSocket: TLSocket);
-@@ -527,19 +594,43 @@ end;
+@@ -475,11 +547,13 @@ begin
+     FOnConnect(aSocket);
+ end;
+ 
++// arti-studio: for what has gone out comes no answer any more. Only the rest of a file that the server has sent still
++// comes, and OnDs goes on.
+ procedure TLFTPClient.OnControlDs(aSocket: TLSocket);
+ begin
+-  StopSending;
+-
+-  if Assigned(FOnError) then
++  if not FDataFirst then
++    OnControlEr('Connection lost', aSocket)
++  else if Assigned(FOnError) then
+     FOnError('Connection lost', aSocket);
+ end;
+ 
+@@ -527,19 +601,43 @@ end;
  function TLFTPClient.CanContinue(const aStatus: TLFTPStatus; const Arg1,
    Arg2: string): Boolean;
  begin
@@ -2467,7 +2570,7 @@ index 1f5693f..830ee78 100644
  
    s := StringReplace(s, FLE, LineEnding, [rfReplaceAll]);
    i := Pos('PASS', s);
-@@ -592,16 +683,20 @@ end;
+@@ -592,16 +690,20 @@ end;
  procedure TLFTPClient.ParsePWD(const s: string);
  var
    i: Integer;
@@ -2495,7 +2598,7 @@ index 1f5693f..830ee78 100644
    end;
  end;
  
-@@ -616,6 +711,75 @@ begin
+@@ -616,6 +718,75 @@ begin
    end;
  end;
  
@@ -2571,7 +2674,7 @@ index 1f5693f..830ee78 100644
  procedure TLFTPClient.EvaluateAnswer(const Ans: string);
  
    function GetNum: Integer;
-@@ -628,49 +792,74 @@ procedure TLFTPClient.EvaluateAnswer(const Ans: string);
+@@ -628,49 +799,74 @@ procedure TLFTPClient.EvaluateAnswer(const Ans: string);
        Result := StrToInt(Copy(Ans, 1, 3));
    end;
  
@@ -2671,14 +2774,14 @@ index 1f5693f..830ee78 100644
 +  // arti-studio: the end of a file or list that the server has sent
 +  procedure Received;
 +  begin
-+    if DataWaits then
++    if DataWaits and not FDataFailed then
 +      FDataFirst := True // OnDs goes on
 +    else
-+      Eventize(FStatus.First.Status, True);
++      Eventize(FStatus.First.Status, not FDataFailed); // arti-studio: a part of the file has never come
    end;
    
    function ValidResponse(const Answer: string): Boolean; inline;
-@@ -683,16 +872,18 @@ procedure TLFTPClient.EvaluateAnswer(const Ans: string);
+@@ -683,16 +879,18 @@ procedure TLFTPClient.EvaluateAnswer(const Ans: string);
      if Result then
        Result := (Length(Ans) = 3) or ((Length(Ans) > 3) and (Ans[4] = ' '));
    end;
@@ -2705,7 +2808,7 @@ index 1f5693f..830ee78 100644
      end;
    end;
    
-@@ -702,9 +893,18 @@ begin
+@@ -702,9 +900,22 @@ begin
    x := GetNum;
    Writedbg(['WOULD EVAL: ', FTPStatusStr[FStatus.First.Status], ' with value: ',
              x, ' from "', Ans, '"']);
@@ -2716,16 +2819,20 @@ index 1f5693f..830ee78 100644
 +  if not IsLast then
 +    Exit;
 +
-+  if FDataFirst and ValidResponse(Ans) then begin // arti-studio: this one is for the next command
-+    FDataFirst := False;
-+    if not Eventize(FStatus.First.Status, True) then
-+      Exit;
++  // arti-studio: nothing goes out behind a transfer, so this answers no command. It only ends the transfer when the
++  // program has closed the data connection itself, as there is no OnDs then.
++  if FDataFirst then begin
++    if ValidResponse(Ans) and not DataWaits then begin
++      FDataFirst := False;
++      Eventize(FStatus.First.Status, True);
++    end;
++    Exit;
 +  end;
 +
    if ValidResponse(Ans) then
      if not FStatus.Empty then begin
        Writedbg(['EVAL: ', FTPStatusStr[FStatus.First.Status], ' with value: ', x]);
-@@ -755,8 +955,9 @@ begin
+@@ -755,8 +966,9 @@ begin
                   end;
  
          fsPasv : case x of
@@ -2737,7 +2844,7 @@ index 1f5693f..830ee78 100644
                   end;
  
          fsPort : case x of
-@@ -784,11 +985,8 @@ begin
+@@ -784,11 +996,8 @@ begin
                   end;
  
          fsRetr : case x of
@@ -2751,7 +2858,7 @@ index 1f5693f..830ee78 100644
                     else
                       begin
                         FData.Disconnect(True);  // break on purpose, otherwise we get invalidated ugly
-@@ -800,12 +998,14 @@ begin
+@@ -800,12 +1009,14 @@ begin
          fsStor : case x of
                     125, 150: SendFile;
                     
@@ -2767,7 +2874,7 @@ index 1f5693f..830ee78 100644
                         Eventize(FStatus.First.Status, False);
                       end;
                   end;
-@@ -851,11 +1051,8 @@ begin
+@@ -851,11 +1062,8 @@ begin
                   end;
  
          fsList : case x of
@@ -2781,7 +2888,7 @@ index 1f5693f..830ee78 100644
                     else
                       begin
                         Eventize(FStatus.First.Status, False);
-@@ -925,6 +1122,18 @@ begin
+@@ -925,6 +1133,18 @@ begin
                         Eventize(FStatus.First.Status, False);
                       end;
                   end;
@@ -2800,7 +2907,7 @@ index 1f5693f..830ee78 100644
          fsQUIT : case x of
                     221:
                       begin
-@@ -938,11 +1147,13 @@ begin
+@@ -938,11 +1158,14 @@ begin
                   end;
        end;
      end;
@@ -2809,15 +2916,16 @@ index 1f5693f..830ee78 100644
  end;
  
 -procedure TLFTPClient.PasvPort;
-+// arti-studio: False when the program has freed this in the event of an error
++// arti-studio: False when the program has freed this in the event of an error, or has connected again
 +function TLFTPClient.PasvPort: Boolean;
 +var
++  Drop: Boolean;
 +  Gone: Boolean = False;
 +  Outer: PBoolean;
  
    function StringPair(const aPort: Word): string;
    begin
-@@ -952,26 +1163,77 @@ procedure TLFTPClient.PasvPort;
+@@ -952,26 +1175,82 @@ procedure TLFTPClient.PasvPort;
    
    function StringIP: string;
    begin
@@ -2861,6 +2969,7 @@ index 1f5693f..830ee78 100644
 +    Temp := FData.OnError;
 +    FData.OnError := nil;
 +    FData.ReuseAddress := {$ifdef LINUX}True{$else}False{$endif};
++    FData.ExclusiveAddress := True;
 +    try
 +      for i := 2 to MAX_TRIES do begin
 +        Result := FData.Listen(FLastPort);
@@ -2880,11 +2989,14 @@ index 1f5693f..830ee78 100644
 +begin
 +  Outer := FGone;
 +  FGone := @Gone;
++  Drop := FDropInput;
++  FDropInput := False;
 +  try
 +    // arti-studio: the one of the last transfer may still be there, and its end would be taken for the one of this
 +    FData.Disconnect(True);
 +    FDataComes := False;
-+    if Gone then
++    FDataFailed := False;
++    if Gone or FDropInput then
 +      Exit;
 +
 +    if FTransferMethod = ftActive then begin
@@ -2901,15 +3013,16 @@ index 1f5693f..830ee78 100644
 +      FControl.SendMessage('PASV' + FLE);
 +    end;
 +  finally
-+    Result := not Gone;
-+    if Result then
-+      FGone := Outer
-+    else if Assigned(Outer) then
++    Result := not Gone and not FDropInput;
++    if not Gone then begin
++      FGone := Outer;
++      FDropInput := FDropInput or Drop;
++    end else if Assigned(Outer) then
 +      Outer^ := True;
    end;
  end;
  
-@@ -1000,34 +1262,70 @@ var
+@@ -1000,34 +1279,70 @@ var
    Buf: array[0..65535] of Byte;
    n: Integer;
    Sent: Integer;
@@ -2999,7 +3112,7 @@ index 1f5693f..830ee78 100644
        fsCWD  : ChangeDirectory(Args[1]);
        fsMKD  : MakeDirectory(Args[1]);
        fsRMD  : RemoveDirectory(Args[1]);
-@@ -1038,21 +1336,21 @@ begin
+@@ -1038,21 +1353,21 @@ begin
        fsHelp : Help(Args[1]);
        fsType : SetBinary(StrToBool(Args[1]));
        fsFeat : ListFeatures;
@@ -3028,7 +3141,7 @@ index 1f5693f..830ee78 100644
    end;
  end;
  
-@@ -1077,7 +1375,9 @@ end;
+@@ -1077,7 +1392,9 @@ end;
  
  function TLFTPClient.GetData(out aData; const aSize: Integer): Integer;
  begin
@@ -3039,7 +3152,7 @@ index 1f5693f..830ee78 100644
  end;
  
  function TLFTPClient.GetDataMessage: string;
-@@ -1091,10 +1391,12 @@ function TLFTPClient.Connect(const aHost: string; const aPort: Word; const AIntf
+@@ -1091,10 +1408,12 @@ function TLFTPClient.Connect(const aHost: string; const aPort: Word; const AIntf
  begin
    Result := False;
    Disconnect(True);
@@ -3052,7 +3165,7 @@ index 1f5693f..830ee78 100644
      Result := True;
    end;
    if FData.Eventer <> FControl.Connection.Eventer then
-@@ -1108,6 +1410,7 @@ end;
+@@ -1108,6 +1427,7 @@ end;
  
  function TLFTPClient.Authenticate(const aUsername, aPassword: string): Boolean;
  begin
@@ -3060,7 +3173,7 @@ index 1f5693f..830ee78 100644
    FPassword := aPassWord;
    Result := User(aUserName);
  end;
-@@ -1116,7 +1419,8 @@ function TLFTPClient.Retrieve(const FileName: string): Boolean;
+@@ -1116,7 +1436,8 @@ function TLFTPClient.Retrieve(const FileName: string): Boolean;
  begin
    Result := not FPipeLine;
    if CanContinue(fsRetr, FileName, '') then begin
@@ -3070,7 +3183,7 @@ index 1f5693f..830ee78 100644
      FStatus.Insert(MakeStatusRec(fsRetr, '', ''));
      FControl.SendMessage('RETR ' + FileName + FLE);
      Result := True;
-@@ -1125,10 +1429,16 @@ end;
+@@ -1125,10 +1446,16 @@ end;
  
  function TLFTPClient.Put(const FileName: string): Boolean;
  begin
@@ -3089,11 +3202,12 @@ index 1f5693f..830ee78 100644
      FStatus.Insert(MakeStatusRec(fsStor, '', ''));
      FControl.SendMessage('STOR ' + ExtractFileName(FileName) + FLE);
      Result := True;
-@@ -1180,12 +1490,26 @@ begin
+@@ -1180,12 +1507,31 @@ begin
  end;
  
  function TLFTPClient.Rename(const FromName, ToName: string): Boolean;
 +var
++  Drop, Again: Boolean;
 +  Gone: Boolean = False;
 +  Outer: PBoolean;
  begin
@@ -3104,20 +3218,24 @@ index 1f5693f..830ee78 100644
 -    FControl.SendMessage('RNFR ' + FromName + FLE);
 +    Outer := FGone;
 +    FGone := @Gone;
++    Drop := FDropInput;
++    FDropInput := False;
 +    try
 +      FControl.SendMessage('RNFR ' + FromName + FLE);
 +    finally
-+      if not Gone then
-+        FGone := Outer
-+      else if Assigned(Outer) then
++      if not Gone then begin
++        FGone := Outer;
++        Again := FDropInput;
++        FDropInput := Again or Drop;
++      end else if Assigned(Outer) then
 +        Outer^ := True;
 +    end;
-+    if Gone then // arti-studio: in the event of an error
++    if Gone or Again then // arti-studio: freed in the event of an error, or connected again
 +      Exit(True);
  
      FStatus.Insert(MakeStatusRec(fsRNTO, '', ''));
      FStatusFlags[fsRNTO] := False;
-@@ -1198,7 +1522,8 @@ end;
+@@ -1198,7 +1544,8 @@ end;
  procedure TLFTPClient.List(const FileName: string = '');
  begin
    if CanContinue(fsList, FileName, '') then begin
@@ -3127,7 +3245,7 @@ index 1f5693f..830ee78 100644
      FStatus.Insert(MakeStatusRec(fsList, '', ''));
      if Length(FileName) > 0 then
        FControl.SendMessage('LIST ' + FileName + FLE)
-@@ -1209,8 +1534,9 @@ end;
+@@ -1209,8 +1556,9 @@ end;
  
  procedure TLFTPClient.Nlst(const FileName: string);
  begin
@@ -3139,7 +3257,7 @@ index 1f5693f..830ee78 100644
      FStatus.Insert(MakeStatusRec(fsList, '', ''));
      if Length(FileName) > 0 then
        FControl.SendMessage('NLST ' + FileName + FLE)
-@@ -1221,8 +1547,10 @@ end;
+@@ -1221,8 +1569,10 @@ end;
  
  procedure TLFTPClient.SystemInfo;
  begin
@@ -3151,7 +3269,7 @@ index 1f5693f..830ee78 100644
  end;
  
  procedure TLFTPClient.ListFeatures;
-@@ -1265,6 +1593,12 @@ begin
+@@ -1265,6 +1615,12 @@ begin
    FLastPort := FStartPort;
    ClearStatusFlags;
    FCommandFront.Clear;
@@ -3165,7 +3283,7 @@ index 1f5693f..830ee78 100644
  
  procedure TLFTPClient.CallAction;
 diff --git a/src/lhttp.pp b/src/lhttp.pp
-index 56cb307..e3c3208 100644
+index 56cb307..7b38d22 100644
 --- a/src/lhttp.pp
 +++ b/src/lhttp.pp
 @@ -45,7 +45,7 @@ type
@@ -3324,7 +3442,28 @@ index 56cb307..e3c3208 100644
      procedure WriteError(AStatus: TLHTTPStatus); override;
      procedure WriteHeaders(AHeaderResponse, ADataResponse: TOutputItem);
    public
-@@ -423,18 +452,29 @@ type
+@@ -387,6 +416,9 @@ type
+   protected
+     function HandleURI(ASocket: TLHTTPServerSocket): TOutputItem; virtual; abstract;
+     procedure RegisterWithEventer(AEventer: TLEventer); virtual;
++    // arti-studio: whether this file in the folder ARoot is one that an address of this handler
++    // stands for
++    function TakesFile(const ARoot, AFileName: string): boolean; virtual;
+   public
+     constructor Create;
+ 
+@@ -410,6 +442,10 @@ type
+     constructor Create(AOwner: TComponent); override;
+ 
+     procedure RegisterHandler(AHandler: TURIHandler);
++    // arti-studio: for a handler that gives out files: another one that is asked before it takes the
++    // usual address of this file, and may not want it to be seen
++    function FileIsTaken(AHandler: TURIHandler; ASocket: TLHTTPServerSocket;
++      const ARoot, AFileName: string): boolean;
+ 
+     property ServerSoftware: string read FServerSoftware write FServerSoftware;
+     property OnAccess: TLAccessEvent read FOnAccess write FOnAccess;
+@@ -423,18 +459,29 @@ type
      FResponse: PClientResponse;
      FHeaderOut: PHeaderOutInfo;
      FError: TLHTTPClientError;
@@ -3356,7 +3495,7 @@ index 56cb307..e3c3208 100644
  
      procedure SendRequest;
  
-@@ -442,6 +482,7 @@ type
+@@ -442,6 +489,7 @@ type
      property Response: PClientResponse read FResponse;
      property ResponseReason: string read GetResponseReason;
      property ResponseStatus: TLHTTPStatus read GetResponseStatus;
@@ -3364,7 +3503,7 @@ index 56cb307..e3c3208 100644
    end;
  
    TLHTTPClientState = (hcsIdle, hcsWaiting, hcsReceiving);
-@@ -462,6 +503,7 @@ type
+@@ -462,6 +510,7 @@ type
      FOnProcessHeaders: TLHTTPClientEvent;
  
      procedure ConnectEvent(aSocket: TLHandle); override;
@@ -3372,7 +3511,7 @@ index 56cb307..e3c3208 100644
      procedure DoDoneInput(ASocket: TLHTTPClientSocket);
      function  DoHandleInput(ASocket: TLHTTPClientSocket; ABuffer: pchar; ASize: integer): integer;
      procedure DoProcessHeaders(ASocket: TLHTTPClientSocket);
-@@ -476,10 +518,11 @@ type
+@@ -476,10 +525,11 @@ type
      procedure AddCookie(const AName, AValue: string; const APath: string = '';
        const ADomain: string = ''; const AVersion: string = '0');
      procedure ClearExtraHeaders;
@@ -3385,7 +3524,7 @@ index 56cb307..e3c3208 100644
      property Method: TLHTTPMethod read FRequest.Method write FRequest.Method;
      property PendingResponses: integer read FPendingResponses;
      property RangeStart: qword read FRequest.RangeStart write FRequest.RangeStart;
-@@ -494,6 +537,8 @@ type
+@@ -494,6 +544,8 @@ type
      property OnProcessHeaders: TLHTTPClientEvent read FOnProcessHeaders write FOnProcessHeaders;
    end;
  
@@ -3394,7 +3533,7 @@ index 56cb307..e3c3208 100644
  implementation
  
  uses
-@@ -533,7 +578,18 @@ function CodeToHTTPStatus(ACode: dword): TLHTTPStatus;
+@@ -533,7 +585,18 @@ function CodeToHTTPStatus(ACode: dword): TLHTTPStatus;
  begin
    for Result := Low(TLHTTPStatus) to High(TLHTTPStatus) do
      if HTTPStatusCodes[Result] = ACode then exit;
@@ -3414,7 +3553,7 @@ index 56cb307..e3c3208 100644
  end;
  
  const
-@@ -550,30 +606,44 @@ begin
+@@ -550,30 +613,44 @@ begin
    until AValue = 0;
  end;
  
@@ -3477,7 +3616,19 @@ index 56cb307..e3c3208 100644
  end;
  
  function EscapeCookie(const AInput: string): string;
-@@ -602,13 +672,18 @@ end;
+@@ -592,6 +669,11 @@ procedure TURIHandler.RegisterWithEventer(AEventer: TLEventer);
+ begin
+ end;
+ 
++function TURIHandler.TakesFile(const ARoot, AFileName: string): boolean;
++begin
++  Result := false;
++end;
++
+ { TOutputItem }
+ 
+ constructor TOutputItem.Create(ASocket: TLHTTPSocket);
+@@ -602,13 +684,18 @@ end;
  
  destructor TOutputItem.Destroy;
  begin
@@ -3501,7 +3652,7 @@ index 56cb307..e3c3208 100644
      FPrevDelayFree.FNextDelayFree := FNextDelayFree;
    if FNextDelayFree <> nil then
      FNextDelayFree.FPrevDelayFree := FPrevDelayFree;
-@@ -626,6 +701,34 @@ begin
+@@ -626,6 +713,34 @@ begin
    Result := ASize;
  end;
  
@@ -3536,7 +3687,7 @@ index 56cb307..e3c3208 100644
  procedure TOutputItem.LogError(const AMessage: string);
  begin
    FSocket.LogError(AMessage, 0);
-@@ -659,6 +762,8 @@ begin
+@@ -659,6 +774,8 @@ begin
    FPrepareBuffer := @PrepareBuffer;
    FFinishBuffer := @FinishBuffer;
    FBufferMemSize := DataBufferSize;
@@ -3545,7 +3696,7 @@ index 56cb307..e3c3208 100644
  end;
  
  destructor TBufferOutput.Destroy;
-@@ -671,12 +776,20 @@ procedure TBufferOutput.Add(ABuf: pointer; ASize: integer);
+@@ -671,12 +788,20 @@ procedure TBufferOutput.Add(ABuf: pointer; ASize: integer);
  var
    copySize: integer;
  begin
@@ -3566,7 +3717,7 @@ index 56cb307..e3c3208 100644
      Dec(ASize, copySize);
      if ASize = 0 then
        break;
-@@ -689,37 +802,86 @@ begin
+@@ -689,37 +814,86 @@ begin
    Add(PChar(AStr), Length(AStr));
  end;
  
@@ -3668,7 +3819,7 @@ index 56cb307..e3c3208 100644
  end;
  
  procedure TBufferOutput.PrepareChunk;
-@@ -753,14 +915,12 @@ end;
+@@ -753,14 +927,12 @@ end;
  
  procedure TBufferOutput.FinishBuffer;
  begin
@@ -3686,7 +3837,7 @@ index 56cb307..e3c3208 100644
    FBufferMemSize := MinBufferSize;
    if FBufferMemSize < DataBufferSize then
      FBufferMemSize := DataBufferSize;
-@@ -768,6 +928,21 @@ begin
+@@ -768,6 +940,21 @@ begin
    FPrepareBuffer();
  end;
  
@@ -3708,7 +3859,7 @@ index 56cb307..e3c3208 100644
  function TBufferOutput.WriteChunk: TWriteBlockStatus;
  begin
    if not FOutputPending and not FEof then
-@@ -794,6 +969,9 @@ begin
+@@ -794,6 +981,9 @@ begin
        FBuffer[FBufferSize+4] := #10;
        inc(FBufferSize, 5);
      end;
@@ -3718,7 +3869,7 @@ index 56cb307..e3c3208 100644
    end else
      Result := EofToWriteStatus[FEof];
    if FOutputPending then
-@@ -807,51 +985,24 @@ begin
+@@ -807,51 +997,24 @@ begin
    end;
  end;
  
@@ -3783,7 +3934,7 @@ index 56cb307..e3c3208 100644
      end;
    end;
    Result := inherited WriteBlock;
-@@ -859,7 +1010,9 @@ begin
+@@ -859,7 +1022,9 @@ begin
    begin
      PrepareBuffer;
      if not FEof then
@@ -3794,7 +3945,7 @@ index 56cb307..e3c3208 100644
    end;
  end;
  
-@@ -870,22 +1023,16 @@ end;
+@@ -870,22 +1035,16 @@ end;
  
  procedure TBufferOutput.SelectChunked;
  begin
@@ -3819,7 +3970,7 @@ index 56cb307..e3c3208 100644
    FPrepareBuffer := @PrepareBuffer;
    FWriteBlock := @WritePlain;
    FFinishBuffer := @FinishBuffer;
-@@ -936,7 +1083,8 @@ var
+@@ -936,7 +1095,8 @@ var
  begin
    lRead := FStream.Read(FBuffer[FBufferPos], FBufferSize-FBufferPos);
    Inc(FBufferPos, lRead);
@@ -3829,7 +3980,7 @@ index 56cb307..e3c3208 100644
  end;
  
  { TMemoryStreamOutput }
-@@ -959,16 +1107,18 @@ end;
+@@ -959,16 +1119,18 @@ end;
  
  function TMemoryStreamOutput.WriteBlock: TWriteBlockStatus;
  var
@@ -3856,7 +4007,7 @@ index 56cb307..e3c3208 100644
  end;
  
  { TLHTTPSocket }
-@@ -987,25 +1137,29 @@ end;
+@@ -987,25 +1149,32 @@ end;
  
  destructor TLHTTPSocket.Destroy;
  begin
@@ -3873,6 +4024,9 @@ index 56cb307..e3c3208 100644
  begin
    inherited Disconnect(Forced);
 +  DropItems;
++  // arti-studio: nobody would notice that the other side has closed the connection
++  if FConnectionStatus = scDisconnecting then
++    IgnoreRead := false;
 +end;
  
 +// arti-studio: an item that finds out while it sends was freed under its feet
@@ -3893,7 +4047,7 @@ index 56cb307..e3c3208 100644
  end;
  
  procedure TLHTTPSocket.FreeDelayFreeItems;
-@@ -1014,12 +1168,46 @@ var
+@@ -1014,12 +1183,47 @@ var
  begin
    while FDelayFreeItems <> nil do
    begin
@@ -3922,8 +4076,9 @@ index 56cb307..e3c3208 100644
 +    exit;
 +  end;
 +  try
-+    // arti-studio: lost while something was sent. A program behind an item need not go on.
-+    if FConnectionStatus = scNone then
++    // arti-studio: lost while something was sent. A program behind an item need not go on. After
++    // Disconnect(False) its answer may have put the item, which is freed below, into the output again.
++    if FConnectionStatus <> scConnected then
 +      DropItems;
 +    FreeDelayFreeItems;
 +    if FInputLost then
@@ -3941,7 +4096,7 @@ index 56cb307..e3c3208 100644
  procedure TLHTTPSocket.DelayFree(AOutputItem: TOutputItem);
  begin
    if AOutputItem = nil then exit;
-@@ -1032,10 +1220,6 @@ begin
+@@ -1032,10 +1236,6 @@ begin
    FDelayFreeItems := AOutputItem;
  end;
  
@@ -3952,7 +4107,7 @@ index 56cb307..e3c3208 100644
  procedure TLHTTPSocket.LogMessage;
  begin
  end;
-@@ -1064,6 +1248,9 @@ procedure TLHTTPSocket.PrependOutput(ANewItem, AItem: TOutputItem);
+@@ -1064,6 +1264,9 @@ procedure TLHTTPSocket.PrependOutput(ANewItem, AItem: TOutputItem);
  begin
    ANewItem.FPrev := AItem.FPrev;
    ANewItem.FNext := AItem;
@@ -3962,7 +4117,7 @@ index 56cb307..e3c3208 100644
    AItem.FPrev := ANewItem;
    if FCurrentOutput = AItem then
      FCurrentOutput := ANewItem;
-@@ -1086,6 +1273,9 @@ end;
+@@ -1086,6 +1289,9 @@ end;
  procedure TLHTTPSocket.ResetDefaults;
  begin
    FParseBuffer := @ParseRequest;
@@ -3972,7 +4127,7 @@ index 56cb307..e3c3208 100644
  end;
  
  procedure TLHTTPSocket.FlushRequest;
-@@ -1099,30 +1289,99 @@ begin
+@@ -1099,30 +1305,102 @@ begin
    Result := FBufferSize-(FBufferEnd-FBuffer)-1;
  end;
  
@@ -3999,7 +4154,8 @@ index 56cb307..e3c3208 100644
 +function TLHTTPSocket.DoGet(out aData; const aSize: integer): integer;
 +begin
 +  Result := inherited DoGet(aData, aSize);
-+  if Result = 0 then
++  // arti-studio: after Disconnect(False) this is what the program has waited for
++  if (Result = 0) and (FConnectionStatus = scConnected) then
 +    FInputEnded := true;
 +end;
 +
@@ -4016,6 +4172,8 @@ index 56cb307..e3c3208 100644
  begin
 +  // arti-studio: WriteBlock comes back to here
 +  if FReceiving then exit;
++  // arti-studio: nobody wants it after Disconnect(False). TLTcp.ReceiveAction drops what comes.
++  if FConnectionStatus = scDisconnecting then exit;
    if FRequestInputDone then
    begin
 -    IgnoreRead := true;
@@ -4087,7 +4245,7 @@ index 56cb307..e3c3208 100644
  end;
  
  procedure TLHTTPSocket.RelocateVariable(var AVar: pchar);
-@@ -1144,7 +1403,12 @@ var
+@@ -1144,7 +1422,12 @@ var
    lBytesLeft: integer;
    lFreeBuffer: pchar;
  begin
@@ -4101,7 +4259,7 @@ index 56cb307..e3c3208 100644
    begin
      { switch back to normal size buffer }
      lFreeBuffer := FBuffer;
-@@ -1153,16 +1417,14 @@ begin
+@@ -1153,16 +1436,14 @@ begin
      FRequestBuffer := nil;
    end else
      lFreeBuffer := nil;
@@ -4120,7 +4278,7 @@ index 56cb307..e3c3208 100644
    if lFreeBuffer <> nil then
      FreeMem(lFreeBuffer);
  end;
-@@ -1170,6 +1432,7 @@ end;
+@@ -1170,6 +1451,7 @@ end;
  procedure TLHTTPSocket.PackInputBuffer;
  var
    lBytesLeft: integer;
@@ -4128,7 +4286,7 @@ index 56cb307..e3c3208 100644
  begin
    { use bigger buffer for more speed }
    if FRequestBuffer = nil then
-@@ -1177,36 +1440,79 @@ begin
+@@ -1177,36 +1459,79 @@ begin
      FRequestBuffer := FBuffer;
      FBuffer := GetMem(DataBufferSize);
      FBufferSize := DataBufferSize;
@@ -4220,7 +4378,7 @@ index 56cb307..e3c3208 100644
  begin
    repeat
      if FChunkState = csFinished then
-@@ -1219,7 +1525,20 @@ begin
+@@ -1219,7 +1544,20 @@ begin
  
      lLineEnd := StrScan(FBufferPos, #10);
      if lLineEnd = nil then
@@ -4241,7 +4399,7 @@ index 56cb307..e3c3208 100644
  
      lNextLine := lLineEnd+1;
      if (lLineEnd > FBufferPos) and ((lLineEnd-1)^ = #13) then
-@@ -1228,11 +1547,11 @@ begin
+@@ -1228,11 +1566,11 @@ begin
        csInitial:
        begin
          lLineEnd^ := #0;
@@ -4256,7 +4414,7 @@ index 56cb307..e3c3208 100644
            exit(false);
          end;
          if FInputRemaining = 0 then
-@@ -1243,15 +1562,21 @@ begin
+@@ -1243,15 +1581,21 @@ begin
        csDataEnd:
        begin
          { skip empty line }
@@ -4281,7 +4439,7 @@ index 56cb307..e3c3208 100644
        end;
      end;
      FBufferPos := lNextLine;
-@@ -1268,8 +1593,9 @@ begin
+@@ -1268,8 +1612,9 @@ begin
      if pLineEnd = nil then
      begin
        if (FRequestBuffer <> nil) or (FRequestPos <> nil) then
@@ -4293,7 +4451,7 @@ index 56cb307..e3c3208 100644
          WriteError(hsRequestTooLong);
        exit(true);
      end;
-@@ -1278,6 +1604,12 @@ begin
+@@ -1278,6 +1623,12 @@ begin
      if (pLineEnd > FBufferPos) and ((pLineEnd-1)^ = #13) then
        dec(pLineEnd);
      pLineEnd^ := #0;
@@ -4306,7 +4464,7 @@ index 56cb307..e3c3208 100644
      ParseLine(pLineEnd);
      FBufferPos := pNextLine;
      if FRequestHeaderDone then
-@@ -1291,24 +1623,35 @@ var
+@@ -1291,24 +1642,35 @@ var
    I: TLHTTPParameter;
    lLen: integer;
  begin
@@ -4347,7 +4505,7 @@ index 56cb307..e3c3208 100644
        FParameters[I] := lPos;
        break;
      end;
-@@ -1334,48 +1677,48 @@ begin
+@@ -1334,48 +1696,48 @@ begin
      if not Result and not FRequestInputDone then
      begin
        FRequestInputDone := true;
@@ -4409,7 +4567,7 @@ index 56cb307..e3c3208 100644
 +      FInputStatus := hsNotImplemented;
 +  end else
 +  if FParameters[hpContentLength] <> nil then
-+  begin
+   begin
 +    FParseBuffer := @ParseEntityPlain;
 +    if not ParseLength(FParameters[hpContentLength], FInputRemaining) then
 +      FInputStatus := hsBadRequest;
@@ -4419,12 +4577,12 @@ index 56cb307..e3c3208 100644
 +    FRequestInputDone := true;
 +  Result := FInputStatus = hsOK;
 +  if not Result then
-   begin
++  begin
 +    { nobody knows where this one ends }
      FParseBuffer := @ParseEntityPlain;
      FInputRemaining := high(FInputRemaining);
    end;
-@@ -1391,16 +1734,18 @@ begin
+@@ -1391,16 +1753,18 @@ begin
        AHeaderOut^.TransferEncoding := teChunked;
        AOutputItem.SelectChunked;
      end else begin
@@ -4448,7 +4606,17 @@ index 56cb307..e3c3208 100644
    end;
    Result := true;
  end;
-@@ -1418,38 +1763,46 @@ begin
+@@ -1411,6 +1775,9 @@ begin
+   FRequestInputDone := false;
+   FRequestHeaderDone := false;
+   FOutputDone := false;
++  // arti-studio: after HEAD it is not freed yet, and got the body of a next request that is wrong
++  DelayFree(FCurrentInput);
++  FCurrentInput := nil;
+   FRequestPos := FBufferPos;
+   FlushRequest;
+   { rewind buffer pointers if at end of buffer anyway }
+@@ -1418,38 +1785,48 @@ begin
      PackRequestBuffer;
  end;
  
@@ -4466,7 +4634,9 @@ index 56cb307..e3c3208 100644
 -    begin
 -      if not FOutputDone or (not FRequestInputDone and FKeepAlive) then
 -        break;
-+    Disconnect;
++    // arti-studio: a system that closes a socket with unread input tells the other side to forget
++    // what is still on its way, and the end of the page was lost
++    Disconnect(FRequestInputDone);
 +    exit;
 +  end;
  
@@ -4516,7 +4686,7 @@ index 56cb307..e3c3208 100644
        begin
          if FCurrentOutput = FLastOutput then
            FLastOutput := nil;
-@@ -1464,7 +1817,7 @@ begin
+@@ -1464,7 +1841,7 @@ begin
        end;
      end;
      { nothing left to write, request was busy and now completed }
@@ -4525,7 +4695,7 @@ index 56cb307..e3c3208 100644
      begin
        LogMessage;
        FOutputDone := true;
-@@ -1490,22 +1843,6 @@ begin
+@@ -1490,22 +1867,6 @@ begin
    inherited;
  end;
  
@@ -4548,7 +4718,7 @@ index 56cb307..e3c3208 100644
  procedure TLHTTPServerSocket.LogAccess(const AMessage: string);
  begin
    TLHTTPConnection(FCreator).LogAccess(AMessage);
-@@ -1515,7 +1852,7 @@ procedure TLHTTPServerSocket.LogMessage;
+@@ -1515,7 +1876,7 @@ procedure TLHTTPServerSocket.LogMessage;
  begin
    { log a message about this request,
      '<StatusCode> <Length> "<Referer>" "<User-Agent>"' }
@@ -4557,7 +4727,7 @@ index 56cb307..e3c3208 100644
    AppendChar(FLogMessage, ' ');
    AppendString(FLogMessage, IntToStr(FHeaderOut.ContentLength));
    AppendString(FLogMessage, ' "');
-@@ -1527,6 +1864,13 @@ begin
+@@ -1527,6 +1888,13 @@ begin
    LogAccess(FLogMessage.Memory);
  end;
  
@@ -4571,7 +4741,7 @@ index 56cb307..e3c3208 100644
  procedure TLHTTPServerSocket.ResetDefaults;
  begin
    inherited;
-@@ -1538,6 +1882,8 @@ begin
+@@ -1538,6 +1906,8 @@ begin
      ContentType := 'application/octet-stream';
      ContentCharset := '';
      LastModified := 0.0;
@@ -4580,7 +4750,7 @@ index 56cb307..e3c3208 100644
    end;
  end;
  
-@@ -1583,7 +1929,7 @@ end;
+@@ -1583,7 +1953,7 @@ end;
  
  procedure TLHTTPServerSocket.ParseRequestLine(pLineEnd: pchar);
  var
@@ -4589,7 +4759,7 @@ index 56cb307..e3c3208 100644
    I: TLHTTPMethod;
    NowLocal: TDateTime;
  begin
-@@ -1594,7 +1940,7 @@ begin
+@@ -1594,7 +1964,7 @@ begin
    FLogMessage.Pos := FLogMessage.Memory;
    AppendString(FLogMessage, PeerAddress);
    AppendString(FLogMessage, ' - [');
@@ -4598,7 +4768,7 @@ index 56cb307..e3c3208 100644
    AppendString(FLogMessage, TLHTTPServer(FCreator).FLogMessageTZString);
    AppendString(FLogMessage, FBufferPos, pLineEnd-FBufferPos);
    AppendString(FLogMessage, '" ');
-@@ -1641,29 +1987,39 @@ begin
+@@ -1641,29 +2011,39 @@ begin
    end;
  
    lPos^ := #0;
@@ -4652,7 +4822,7 @@ index 56cb307..e3c3208 100644
    end;
    { FRequestInfo.Argument now points to an "abs_path" }
    if FRequestInfo.Argument[0] <> '/' then
-@@ -1706,14 +2062,20 @@ begin
+@@ -1706,14 +2086,20 @@ begin
        FKeepAlive := false;
    end;
  
@@ -4675,7 +4845,7 @@ index 56cb307..e3c3208 100644
        exit;
      end;
  
-@@ -1743,10 +2105,8 @@ begin
+@@ -1743,10 +2129,8 @@ begin
      begin
        if TryHTTPDateStrToDateTime(FParameters[hpIfModifiedSince], lDateTime) then
        begin
@@ -4688,7 +4858,7 @@ index 56cb307..e3c3208 100644
            FResponseInfo.Status := hsNotModified;
        end;
      end else
-@@ -1780,10 +2140,8 @@ procedure TLHTTPServerSocket.StartMemoryResponse(AOutputItem: TMemoryOutput; ACu
+@@ -1780,10 +2164,8 @@ procedure TLHTTPServerSocket.StartMemoryResponse(AOutputItem: TMemoryOutput; ACu
  begin
    if PrepareResponse(AOutputItem, ACustomErrorMessage) then
    begin
@@ -4701,7 +4871,7 @@ index 56cb307..e3c3208 100644
      WriteHeaders(nil, AOutputItem);
    end;
  end;
-@@ -1801,8 +2159,13 @@ end;
+@@ -1801,8 +2183,13 @@ end;
  procedure TLHTTPServerSocket.StartResponse(AOutputItem: TBufferOutput; ACustomErrorMessage: boolean = false);
  begin
    if PrepareResponse(AOutputItem, ACustomErrorMessage) then
@@ -4717,7 +4887,7 @@ index 56cb307..e3c3208 100644
  end;
  
  function TLHTTPServerSocket.HandleURI: TOutputItem; {inline;} {<--- triggers IE}
-@@ -1820,8 +2183,10 @@ begin
+@@ -1820,8 +2207,10 @@ begin
    lMessage := HTTPDescriptions[AStatus];
    FRequestHeaderDone := true;
    FResponseInfo.Status := AStatus;
@@ -4728,7 +4898,7 @@ index 56cb307..e3c3208 100644
    if Length(lMessage) > 0 then
    begin
      FResponseInfo.ContentType := 'text/html';
-@@ -1842,12 +2207,15 @@ begin
+@@ -1842,12 +2231,15 @@ begin
    lMessage := InitStringBuffer(504);
  
    AppendString(lMessage, 'HTTP/1.1 ');
@@ -4747,7 +4917,7 @@ index 56cb307..e3c3208 100644
    AppendString(lMessage, ' GMT');
    tempStr := TLHTTPServer(FCreator).ServerSoftware;
    if Length(tempStr) > 0 then
-@@ -1867,9 +2235,13 @@ begin
+@@ -1867,9 +2259,13 @@ begin
    end;
    if FHeaderOut.TransferEncoding = teIdentity then
    begin
@@ -4764,7 +4934,7 @@ index 56cb307..e3c3208 100644
    end else begin
      { only other possibility: teChunked }
      AppendString(lMessage, #13#10+'Transfer-Encoding: chunked');
-@@ -1877,7 +2249,7 @@ begin
+@@ -1877,7 +2273,7 @@ begin
    if FResponseInfo.LastModified <> 0.0 then
    begin
      AppendString(lMessage, #13#10+'Last-Modified: ');
@@ -4773,7 +4943,7 @@ index 56cb307..e3c3208 100644
      AppendString(lMessage, ' GMT');
    end;
    AppendString(lMessage, #13#10+'Connection: ');
-@@ -1919,14 +2291,22 @@ end;
+@@ -1919,14 +2315,22 @@ end;
  
  procedure TLHTTPConnection.ReceiveEvent(aSocket: TLHandle);
  begin
@@ -4800,7 +4970,29 @@ index 56cb307..e3c3208 100644
  end;
  
  { TLHTTPServer }
-@@ -1998,84 +2378,116 @@ end;
+@@ -1982,6 +2386,21 @@ begin
+     AHandler.RegisterWithEventer(Eventer);
+ end;
+ 
++function TLHTTPServer.FileIsTaken(AHandler: TURIHandler; ASocket: TLHTTPServerSocket;
++  const ARoot, AFileName: string): boolean;
++var
++  lHandler: TURIHandler;
++begin
++  Result := false;
++  lHandler := FHandlerList;
++  while (lHandler <> nil) and (lHandler <> AHandler) and not Result do
++  begin
++    Result := (ASocket.FRequestInfo.RequestType in lHandler.Methods)
++      and lHandler.TakesFile(ARoot, AFileName);
++    lHandler := lHandler.FNext;
++  end;
++end;
++
+ procedure TLHTTPServer.RegisterWithEventer;
+ var
+   lHandler: TURIHandler;
+@@ -1998,84 +2417,125 @@ end;
  { TClientInput }
  
  type
@@ -4835,8 +5027,7 @@ index 56cb307..e3c3208 100644
 -  inherited;
 -end;
 +{ TLHTTPClientSocket }
- 
--procedure TClientOutput.FreeInstance;
++
 +const
 +  HTTPClientErrorTexts: array[TLHTTPClientError] of string = ('',
 +    'The status line of the response is malformed',
@@ -4844,7 +5035,8 @@ index 56cb307..e3c3208 100644
 +    'The encoding of the response is not supported',
 +    'The response is malformed',
 +    'The connection was closed before the end of the response');
-+
+ 
+-procedure TClientOutput.FreeInstance;
 +constructor TLHTTPClientSocket.Create;
  begin
 -  if FPersistent then exit;
@@ -4927,6 +5119,15 @@ index 56cb307..e3c3208 100644
 +    Disconnect;
 +  end;
 +  TLHTTPClient(FCreator).DoDoneInput(Self);
++  // arti-studio: SendRequest has opened another connection in the event, so DisconnectEvent does
++  // not come anymore. It does not tell of the other requests of this one.
++  if Freeing and (FClosed or FInputEnded) and (Length(FMethods) > 0)
++    and (FConnection <> nil) and (FConnection.Iterator <> nil) then
++  begin
++    FMethods := nil;
++    FError := ceIncompleteResponse;
++    LogError(HTTPClientErrorTexts[FError], 0);
++  end;
  end;
  
 -destructor TLHTTPClientSocket.Destroy;
@@ -4963,7 +5164,7 @@ index 56cb307..e3c3208 100644
  end;
  
  function TLHTTPClientSocket.GetResponseReason: string;
-@@ -2088,6 +2500,11 @@ begin
+@@ -2088,6 +2548,11 @@ begin
    Result := FResponse^.Status;
  end;
  
@@ -4975,7 +5176,7 @@ index 56cb307..e3c3208 100644
  procedure TLHTTPClientSocket.SendRequest;
  var
    lMessage: TStringBuffer;
-@@ -2138,9 +2555,11 @@ begin
+@@ -2138,9 +2603,11 @@ begin
    AppendString(lMessage, #13#10);
    AddToOutput(TMemoryOutput.Create(Self, lMessage.Memory, 0,
      lMessage.Pos-lMessage.Memory, true));
@@ -4989,7 +5190,7 @@ index 56cb307..e3c3208 100644
    WriteBlock;
  end;
  
-@@ -2149,9 +2568,15 @@ begin
+@@ -2149,9 +2616,15 @@ begin
    if FError <> ceNone then
      exit;
  
@@ -5007,7 +5208,7 @@ index 56cb307..e3c3208 100644
      exit;
    end;
  
-@@ -2187,28 +2612,64 @@ begin
+@@ -2187,28 +2660,64 @@ begin
  
    { status code }
    Inc(lPos);
@@ -5081,7 +5282,7 @@ index 56cb307..e3c3208 100644
  
    TLHTTPClient(FCreator).DoProcessHeaders(Self);
  end;
-@@ -2217,6 +2678,9 @@ procedure TLHTTPClientSocket.ResetDefaults;
+@@ -2217,6 +2726,9 @@ procedure TLHTTPClientSocket.ResetDefaults;
  begin
    inherited;
  
@@ -5091,7 +5292,7 @@ index 56cb307..e3c3208 100644
    FError := ceNone;
  end;
  
-@@ -2266,12 +2730,46 @@ end;
+@@ -2266,12 +2778,46 @@ end;
  procedure TLHTTPClient.ConnectEvent(aSocket: TLHandle);
  begin
    inherited;
@@ -5140,7 +5341,7 @@ index 56cb307..e3c3208 100644
    if FPendingResponses = 0 then
      FState := hcsIdle
    else
-@@ -2314,10 +2812,11 @@ end;
+@@ -2314,10 +2860,11 @@ end;
  procedure TLHTTPClient.InternalSendRequest;
  begin
    FOutputEof := false;
@@ -5154,30 +5355,45 @@ index 56cb307..e3c3208 100644
  
  procedure TLHTTPClient.ResetRange;
 diff --git a/src/lhttputil.pp b/src/lhttputil.pp
-index f056f31..f2dac54 100644
+index f056f31..ab8b62f 100644
 --- a/src/lhttputil.pp
 +++ b/src/lhttputil.pp
-@@ -47,6 +47,7 @@ type
+@@ -45,13 +45,20 @@ const
+ type
+   PSearchRec = ^TSearchRec;
  
++  // arti-studio: what the system knows a file or a folder by, whatever name leads to it
++  TFileID = record
++    Device, Number: qword;
++  end;
++
    function GMTToLocalTime(ADateTime: TDateTime): TDateTime;
    function LocalTimeToGMT(ADateTime: TDateTime): TDateTime;
 +  function HTTPFormatDateTime(const AFormat: string; ADateTime: TDateTime): string;
    function TryHTTPDateStrToDateTime(ADateStr: pchar; var ADest: TDateTime): boolean;
  
    function SeparatePath(var InPath: string; out ExtraPath: string; const Mode:Longint;
-@@ -66,6 +67,11 @@ implementation
- uses
-   lCommon, URIParser;
+     ASearchRec: PSearchRec = nil): boolean;
+   function CheckPermission(const ADocument: pchar): boolean;
++  function GetFileID(const AFileName: string; out AID: TFileID): boolean;
+   function HTTPDecode(const AStr: string): string;
+   function HTTPEncode(const AStr: string): string;
+   function URLEncode(const aStr: string; const InQueryString: Boolean = False): string;
+@@ -64,7 +71,12 @@ type
+ implementation
  
+ uses
+-  lCommon, URIParser;
++  {$ifdef UNIX} BaseUnix, {$endif} {$ifdef WINDOWS} Windows, {$endif} lCommon, URIParser;
++
 +const
 +  ShortDayNames: TWeekNameArray = ('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat');
 +  ShortMonthNames: TMonthNameArray = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
 +    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec');
-+
+ 
  var
    AllChars: TCharSet = [];
- 
-@@ -111,37 +117,32 @@ begin
+@@ -111,37 +123,32 @@ begin
    SetLength(Result, dest - pchar(Result));
  end;
  
@@ -5237,7 +5453,7 @@ index f056f31..f2dac54 100644
  end;
  
  function GMTToLocalTime(ADateTime: TDateTime): TDateTime;
-@@ -154,11 +155,25 @@ begin
+@@ -154,11 +161,25 @@ begin
    Result := ADateTime - (TZSeconds*1000/MSecsPerDay);
  end;
  
@@ -5263,7 +5479,7 @@ index f056f31..f2dac54 100644
  begin
    if StrLen(ADateStr) < Length(HTTPDateFormat)+4 then exit(false);
    { skip redundant short day string }
-@@ -174,7 +189,7 @@ begin
+@@ -174,7 +195,7 @@ begin
    { month }
    lMonth := 1;
    repeat
@@ -5272,7 +5488,7 @@ index f056f31..f2dac54 100644
      inc(lMonth);
      if lMonth = 13 then exit(false);
    until false;
-@@ -195,8 +210,11 @@ begin
+@@ -195,8 +216,11 @@ begin
      Inc(ADateStr, 3);
      if lCode <> 0 then exit(false);
    end;
@@ -5286,12 +5502,9 @@ index f056f31..f2dac54 100644
  end;
  
  function SeparatePath(var InPath: string; out ExtraPath: string; const Mode:Longint; 
-@@ -269,14 +287,27 @@ end;
- 
- function CheckPermission(const ADocument: pchar): boolean;
+@@ -271,16 +295,64 @@ function CheckPermission(const ADocument: pchar): boolean;
  var
--  lPos: pchar;
-+  lPos{$ifdef WINDOWS}, lStart{$endif}: pchar;
+   lPos: pchar;
  begin
 +  // arti-studio: '..' at the start was allowed, which opened the parent of the document root
    lPos := ADocument;
@@ -5301,15 +5514,12 @@ index f056f31..f2dac54 100644
 -    if (lPos[1] = '.') and (lPos[2] = '.') and ((lPos[3] = '/') or (lPos[3] = #0)) then
 +    if (lPos[0] = '.') and (lPos[1] = '.') and (lPos[2] in ['/', '\', #0]) then
        exit(false);
-+    {$ifdef WINDOWS}
-+    lStart := lPos;
-+    {$endif}
 +    while not (lPos^ in ['/', '\', #0]) do
 +    begin
 +      {$ifdef WINDOWS}
-+      // arti-studio: Windows takes 'a.php.', 'a.php ' and 'a.php::$DATA' for 'a.php', which showed
-+      // the source of a script
-+      if (lPos^ = ':') or ((lPos^ in ['.', ' ']) and (lPos > lStart) and (lPos[1] in ['/', '\', #0])) then
++      // arti-studio: Windows takes 'a.php.', 'a.php ', 'a.php/.' and 'a.php::$DATA' for 'a.php',
++      // which showed the source of a script
++      if (lPos^ = ':') or ((lPos^ in ['.', ' ']) and (lPos[1] in ['/', '\', #0])) then
 +        exit(false);
 +      {$endif}
 +      inc(lPos);
@@ -5318,11 +5528,58 @@ index f056f31..f2dac54 100644
      inc(lPos);
    until false;
  end;
+ 
++// arti-studio: false when there is no such file, or when its file system has no numbers
++function GetFileID(const AFileName: string; out AID: TFileID): boolean;
++{$ifdef UNIX}
++var
++  lInfo: stat;
++begin
++  Result := fpStat(AFileName, lInfo) = 0;
++  if not Result then exit;
++  AID.Device := lInfo.st_dev;
++  AID.Number := lInfo.st_ino;
++  Result := AID.Number <> 0;
++end;
++{$else}
++{$ifdef WINDOWS}
++var
++  lHandle: THandle;
++  lInfo: BY_HANDLE_FILE_INFORMATION;
++begin
++  Result := false;
++  { a folder can only be opened with this flag }
++  lHandle := CreateFileW(pwidechar(unicodestring(AFileName)), 0, FILE_SHARE_READ or FILE_SHARE_WRITE
++    or FILE_SHARE_DELETE, nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
++  if lHandle = INVALID_HANDLE_VALUE then exit;
++  if GetFileInformationByHandle(lHandle, lInfo) then
++  begin
++    AID.Device := lInfo.dwVolumeSerialNumber;
++    AID.Number := (qword(lInfo.nFileIndexHigh) shl 32) or lInfo.nFileIndexLow;
++    Result := AID.Number <> 0;
++  end;
++  CloseHandle(lHandle);
++end;
++{$else}
++begin
++  Result := false;
++end;
++{$endif}
++{$endif}
++
+ function DecomposeURL(const URL: string; out Host, URI: string; out Port: Word): Boolean;
+ var
+   uri_rec: TURI;
 diff --git a/src/lmimestreams.pp b/src/lmimestreams.pp
-index a16b1a4..c5ad4f3 100644
+index a16b1a4..aacf663 100644
 --- a/src/lmimestreams.pp
 +++ b/src/lmimestreams.pp
-@@ -72,14 +72,52 @@ type
+@@ -68,18 +68,84 @@ type
+   end;
+   
+   function EncodeMimeHeaderText(const s: string): string;
++  function FoldMimeHeaderText(const s: string): string;
+   
  implementation
  
  uses
@@ -5332,26 +5589,53 @@ index a16b1a4..c5ad4f3 100644
  type
    TByteArray = array of Byte;
  
+-function EncodeMimeHeaderText(const s: string): string;
++const
++  // arti-studio: 998 are allowed, with the name of the header. After them TLSMTPClient begins a new line, which would
++  // be a header of its own.
++  MAX_HEADER_LINE = 900;
++
++{ arti-studio: a text that is too long for a line of the head goes on in the next one, which begins with a space.
++  That is one of the text, unless it has none in so many bytes. }
++function FoldMimeHeaderText(const s: string): string;
++var
++  n, Start: Integer;
+ begin
+   Result := s;
++  Start := 1;
++  while Length(Result) - Start >= MAX_HEADER_LINE do begin
++    n := MAX_HEADER_LINE;
++    while (n > 1) and (Result[Start + n] <> ' ') do
++      Dec(n);
++    if n = 1 then begin
++      n := MAX_HEADER_LINE;
++      Insert(' ', Result, Start + n);
++    end;
++    Insert(CRLF, Result, Start + n);
++    Inc(Start, n + Length(CRLF));
++  end;
++end;
++
 +{ arti-studio: a text in the head of a mail has no line ends, which would begin another line of the head,
 +  and only ASCII. The rest is written as RFC 2047 says, in words that are short enough for a line and have whole
-+  characters. A text that is not UTF-8 stays as it is, as nobody knows what it is. }
- function EncodeMimeHeaderText(const s: string): string;
++  characters. So is a text that is too long for a line. One that is not UTF-8 stays as it is, as nobody knows what it
++  is, and is only folded. }
++function EncodeMimeHeaderText(const s: string): string;
 +const
 +  MAX_WORD = 39;
 +var
 +  i, n, Start: Integer;
 +  Plain: Boolean = True;
 +  Text: string;
- begin
--  Result := s;
++begin
 +  Text := s;
 +  for i := 1 to Length(Text) do
 +    if Text[i] in [#0..#31, #127] then
 +      Text[i] := ' '
 +    else if Text[i] > #127 then
 +      Plain := False;
-+  Result := Text;
-+  if Plain then
++  Result := FoldMimeHeaderText(Text);
++  if Plain and (Length(Text) <= MAX_HEADER_LINE) then
 +    Exit;
 +
 +  i := 1;
@@ -5377,7 +5661,7 @@ index a16b1a4..c5ad4f3 100644
  end;
  
  { TMimeOutputStream }
-@@ -146,6 +184,9 @@ function TMimeOutputStream.Write(const Buffer; Count: Longint): Longint;
+@@ -146,6 +212,9 @@ function TMimeOutputStream.Write(const Buffer; Count: Longint): Longint;
  var
    s: string;
  begin
@@ -5387,7 +5671,7 @@ index a16b1a4..c5ad4f3 100644
    SetLength(s, Count);
    Move(Buffer, s[1], Count);
    AddInputData(s);
-@@ -178,6 +219,8 @@ end;
+@@ -178,6 +247,8 @@ end;
  function TBogusStream.Read(var Buffer; Count: Longint): Longint;
  begin
    Result := Min(Count, Length(FData));
@@ -5396,7 +5680,7 @@ index a16b1a4..c5ad4f3 100644
    
    Move(FData[1], Buffer, Result);
    Delete(FData, 1, Result);
-@@ -187,6 +230,9 @@ function TBogusStream.Write(const Buffer; Count: Longint): Longint;
+@@ -187,6 +258,9 @@ function TBogusStream.Write(const Buffer; Count: Longint): Longint;
  var
    l: Integer;
  begin
@@ -5566,7 +5850,7 @@ index 36d7da2..0e3a80c 100644
    Result := Result + CRLF;
  end;
 diff --git a/src/lnet.pp b/src/lnet.pp
-index cc6003c..6361cbe 100644
+index cc6003c..19c95af 100644
 --- a/src/lnet.pp
 +++ b/src/lnet.pp
 @@ -58,7 +58,7 @@ type
@@ -5578,7 +5862,15 @@ index cc6003c..6361cbe 100644
  
    { TLSocketStates }
    TLSocketStates = set of TLSocketState;
-@@ -89,6 +89,11 @@ type
+@@ -76,6 +76,7 @@ type
+     FAddress: TLSocketAddress;
+     FPeerAddress: TLSocketAddress;
+     FReuseAddress: Boolean;
++    FExclusiveAddress: Boolean; // arti-studio: see TLTcp.ExclusiveAddress
+     FConnectionStatus: TLSocketConnectionStatus;
+     FNextSock: TLSocket;
+     FPrevSock: TLSocket;
+@@ -89,6 +90,11 @@ type
      FCreator: TLComponent;
      FSession: TLSession;
      FConnection: TLConnection;
@@ -5590,7 +5882,7 @@ index cc6003c..6361cbe 100644
     protected
      function GetConnected: Boolean; virtual; deprecated;
      function GetConnecting: Boolean; virtual; deprecated;
-@@ -113,13 +118,18 @@ type
+@@ -113,13 +119,18 @@ type
      procedure SetOptions; virtual;
      procedure SetBlocking(const aValue: Boolean);
      procedure SetReuseAddress(const aValue: Boolean);
@@ -5611,30 +5903,35 @@ index cc6003c..6361cbe 100644
      function Bail(const msg: string; const ernum: Integer): Boolean;
      
      function LogError(const msg: string; const ernum: Integer): Boolean; virtual;
-@@ -128,6 +138,7 @@ type
+@@ -128,6 +139,8 @@ type
     public
      constructor Create; override;
      destructor Destroy; override;
 +    procedure Free; override;
++    function Connects: Boolean; override;
      
      function SetState(const aState: TLSocketState; const TurnOn: Boolean = True): Boolean; virtual;
      
-@@ -241,6 +252,8 @@ type
+@@ -241,6 +254,8 @@ type
      FTimeout: Integer;
      FListenBacklog: Integer;
      FSession: TLSession;
 +    FHeldError: string; // arti-studio: see HoldErrors
-+    FLeft: Boolean;     // arti-studio: FreeSocks has left sockets to the eventer, which know this one
++    FLeft: TLSocket;    // arti-studio: the first one that has left the list of FRootSock, but still waits to be freed
     protected
      function InitSocket(aSocket: TLSocket): TLSocket; virtual;
      
-@@ -270,8 +283,15 @@ type
+@@ -270,11 +285,23 @@ type
      procedure EventerError(const msg: string; Sender: TLEventer);
      
      procedure RegisterWithEventer; virtual;
 +    procedure LeaveEventer;
      
      procedure FreeSocks(const Forced: Boolean); virtual;
++    procedure CloseSocks(aSocket: TLSocket; const Forced: Boolean);
++    procedure FreeLeft;
++    procedure AddLeft(aSocket: TLSocket);
++    procedure RemoveLeft(aSocket: TLSocket);
 +
 +    procedure HoldError(aSocket: TLHandle; const msg: string);
 +    procedure HoldErrors(aSocket: TLSocket);
@@ -5644,7 +5941,11 @@ index cc6003c..6361cbe 100644
     public
      constructor Create(aOwner: TComponent); override;
      destructor Destroy; override;
-@@ -304,6 +324,8 @@ type
++    procedure BeforeDestruction; override;
+ 
+     function Connect(const Address: string; const APort: Word; const AIntf: string = LADDR_ANY): Boolean; virtual; overload;
+     function Connect: Boolean; virtual; overload;
+@@ -304,6 +331,8 @@ type
      property Eventer: TLEventer read FEventer write SetEventer;
      property EventerClass: TLEventerClass read FEventerClass write FEventerClass;
      property Session: TLSession read FSession write SetSession;
@@ -5653,7 +5954,7 @@ index cc6003c..6361cbe 100644
    end;
    
    { TLUdp }
-@@ -320,8 +342,9 @@ type
+@@ -320,8 +349,9 @@ type
      
      function Bail(const msg: string): Boolean;
      
@@ -5664,7 +5965,7 @@ index cc6003c..6361cbe 100644
     public
      constructor Create(aOwner: TComponent); override;
  
-@@ -342,8 +365,6 @@ type
+@@ -342,8 +372,6 @@ type
  
      procedure Disconnect(const Forced: Boolean = True); override;
  
@@ -5673,16 +5974,19 @@ index cc6003c..6361cbe 100644
      { Multicast methods }
      function JoinMulticastGroup(const GroupIP: string; const Intf: string): Boolean;
      function LeaveMulticastGroup(const GroupIP: string; const Intf: string): Boolean;
-@@ -360,6 +381,8 @@ type
+@@ -360,6 +388,11 @@ type
      FSocketNet: Integer;
      FCount: Integer;
      FReuseAddress: Boolean;
++    FExclusiveAddress: Boolean;
 +    FAcceptFailed: Boolean; // arti-studio: OnError has told it already
++    FAcceptTime: QWord;     // arti-studio: of the last failure
 +    FLookup: TLHandle;      // arti-studio: while a thread looks up the address
++    FOnlyList: Boolean;     // arti-studio: see DisconnectList
      function InitSocket(aSocket: TLSocket): TLSocket; override;
  
      function GetConnected: Boolean; override;
-@@ -373,12 +396,21 @@ type
+@@ -373,12 +406,22 @@ type
      procedure ConnectAction(aSocket: TLHandle); override;
      procedure AcceptAction(aSocket: TLHandle); override;
      procedure ReceiveAction(aSocket: TLHandle); override;
@@ -5695,6 +5999,7 @@ index cc6003c..6361cbe 100644
  
      procedure SocketDisconnect(aSocket: TLSocket);
 +    procedure FreeSocks(const Forced: Boolean); override;
++    procedure DisconnectList;
 +
 +    function StartLookup(aSocket: TLSocket; const Address: string; const APort: Word;
 +                         const AIntf: string): Boolean;
@@ -5704,7 +6009,7 @@ index cc6003c..6361cbe 100644
     public
      constructor Create(aOwner: TComponent); override;
  
-@@ -394,8 +426,6 @@ type
+@@ -394,14 +437,16 @@ type
      function IterNext: Boolean; override;
      procedure IterReset; override;
  
@@ -5713,7 +6018,17 @@ index cc6003c..6361cbe 100644
      procedure Disconnect(const Forced: Boolean = True); override;
     public
      property Connecting: Boolean read GetConnecting;
-@@ -434,6 +464,11 @@ type
+     property OnAccept: TLSocketEvent read FOnAccept write FOnAccept;
+     property OnConnect: TLSocketEvent read FOnConnect write FOnConnect;
+     property ReuseAddress: Boolean read FReuseAddress write SetReuseAddress;
++    // arti-studio: for the next Listen. Without it, Windows lets a program listen on a port of every address while
++    // another one has the port of 127.0.0.1, and connections to that address go to the other one. The other systems
++    // never allow this.
++    property ExclusiveAddress: Boolean read FExclusiveAddress write FExclusiveAddress;
+     property SocketNet: Integer read FSocketNet write SetSocketNet;
+   end;
+ 
+@@ -434,6 +479,11 @@ type
  
  implementation
  
@@ -5725,7 +6040,7 @@ index cc6003c..6361cbe 100644
  //********************************TLSocket*************************************
  
  constructor TLSocket.Create;
-@@ -459,6 +494,13 @@ begin
+@@ -459,6 +509,19 @@ begin
    Disconnect(True);
  end;
  
@@ -5736,10 +6051,16 @@ index cc6003c..6361cbe 100644
 +    inherited Free;
 +end;
 +
++// arti-studio: one that is connected may wait to write as well, and has no errors for select then
++function TLSocket.Connects: Boolean;
++begin
++  Result := FConnectionStatus = scConnecting;
++end;
++
  function TLSocket.SetState(const aState: TLSocketState; const TurnOn: Boolean = True): Boolean;
  begin
    Result := False;
-@@ -479,9 +521,7 @@ begin
+@@ -479,9 +542,7 @@ begin
                              FSocketState := FSocketState - [aState];
      
      ssSSLActive         : raise Exception.Create('Can not turn SSL/TLS on in TLSocket instance');
@@ -5749,7 +6070,7 @@ index cc6003c..6361cbe 100644
    end;
    
    Result := True;
-@@ -506,11 +546,18 @@ begin
+@@ -506,11 +567,18 @@ begin
  end;
  
  function TLSocket.Bail(const msg: string; const ernum: Integer): Boolean;
@@ -5768,7 +6089,7 @@ index cc6003c..6361cbe 100644
    LogError(msg, ernum);
  end;
  
-@@ -533,27 +580,41 @@ begin
+@@ -533,27 +601,41 @@ begin
      end;
  end;
  
@@ -5815,7 +6136,7 @@ index cc6003c..6361cbe 100644
      Exit(False);
    end;
  
-@@ -574,7 +635,9 @@ end;
+@@ -574,7 +656,9 @@ end;
  
  procedure TLSocket.SetBlocking(const aValue: Boolean);
  begin
@@ -5826,7 +6147,7 @@ index cc6003c..6361cbe 100644
      if not lCommon.SetBlocking(FHandle, aValue) then
        Bail('Error on SetBlocking', LSocketError)
      else begin
-@@ -600,47 +663,87 @@ end;
+@@ -600,47 +684,88 @@ end;
  procedure TLSocket.HardDisconnect(const NoShutdown: Boolean = False);
  var
    NeedsShutdown: Boolean;
@@ -5908,6 +6229,7 @@ index cc6003c..6361cbe 100644
      and (FSocketType = SOCK_STREAM) then begin
        FConnectionStatus := scDisconnecting;
 -      if fpShutDown(FHandle, SHUT_WR) <> 0 then
++      IgnoreRead := False; // arti-studio: or nobody would hear that the other side has closed as well
 +      // arti-studio: as in HardDisconnect. The eventer finds out that the other end has gone.
 +      if (fpShutDown(FHandle, SHUT_WR) <> 0) and (LSocketError <> EsockENOTCONN) then
          LogError('Shutdown error', LSocketError);
@@ -5924,7 +6246,7 @@ index cc6003c..6361cbe 100644
      if not lCommon.SetNoDelay(FHandle, aValue) then
        Bail('Error on SetNoDelay', LSocketError)
      else begin
-@@ -650,7 +753,6 @@ begin
+@@ -650,7 +775,6 @@ begin
          FSocketState := FSocketState - [ssNoDelay];
      end;
  end;
@@ -5932,7 +6254,7 @@ index cc6003c..6361cbe 100644
  
  function TLSocket.GetMessage(out msg: string): Integer;
  begin
-@@ -668,15 +770,14 @@ begin
+@@ -668,15 +792,14 @@ begin
      raise Exception.Create('Invalid buffer size 0 in Get');
  
    if ReceivePossible then begin
@@ -5954,7 +6276,7 @@ index cc6003c..6361cbe 100644
        
      Result := HandleResult(Result, soReceive);
    end;
-@@ -728,6 +829,7 @@ begin
+@@ -728,6 +851,7 @@ begin
      FHandle := fpSocket(FSocketNet, FSocketType, FProtocol);
      if FHandle = INVALID_SOCKET then
        Exit(Bail('Socket error', LSocketError));
@@ -5962,7 +6284,19 @@ index cc6003c..6361cbe 100644
      SetOptions;
  
      Arg := 1;
-@@ -754,21 +856,23 @@ begin
+@@ -747,6 +871,11 @@ begin
+       if fpsetsockopt(FHandle, SOL_SOCKET, Opt, @Arg, Sizeof(Arg)) = SOCKET_ERROR then
+         Exit(Bail('SetSockOpt error', LSocketError));
+     end;
++    {$ifdef WINDOWS}
++    if FExclusiveAddress and not FReuseAddress then
++      if fpsetsockopt(FHandle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, @Arg, Sizeof(Arg)) = SOCKET_ERROR then
++        Exit(Bail('SetSockOpt error', LSocketError));
++    {$endif}
+     
+     {$ifdef darwin}
+     Arg := 1;
+@@ -754,21 +883,23 @@ begin
        Exit(Bail('SetSockOpt error', LSocketError));
      {$endif}
      
@@ -5990,7 +6324,7 @@ index cc6003c..6361cbe 100644
  end;
  
  function TLSocket.DoGet(out aData; const aSize: Integer): Integer;
-@@ -777,8 +881,14 @@ var
+@@ -777,8 +908,14 @@ var
  begin
    if FSocketType = SOCK_STREAM then
      Result := sockets.fpRecv(FHandle, @aData, aSize, LMSG)
@@ -6006,7 +6340,7 @@ index cc6003c..6361cbe 100644
  end;
  
  function TLSocket.HandleResult(const aResult: Integer; aOp: TLSocketOperation): Integer;
-@@ -801,11 +911,18 @@ begin
+@@ -801,11 +938,18 @@ begin
             FSocketState := FSocketState - [ssCanReceive];
             IgnoreRead := False;
           end;
@@ -6027,7 +6361,7 @@ index cc6003c..6361cbe 100644
      end else
        Bail(GSStr[aOp] + ' error', LastError);
        
-@@ -813,14 +930,25 @@ begin
+@@ -813,14 +957,25 @@ begin
    end;
  end;
  
@@ -6055,7 +6389,7 @@ index cc6003c..6361cbe 100644
  end;
  
  function TLSocket.Listen(const APort: Word; const AIntf: string = LADDR_ANY): Boolean;
-@@ -830,7 +958,8 @@ begin
+@@ -830,7 +985,8 @@ begin
    if FConnectionStatus <> scNone then
      Disconnect(True);
  
@@ -6065,7 +6399,7 @@ index cc6003c..6361cbe 100644
    if fpBind(FHandle, GetIPAddressPointer, GetIPAddressLength) = SOCKET_ERROR then
      Bail('Error on bind', LSocketError)
    else
-@@ -843,10 +972,20 @@ begin
+@@ -843,10 +999,20 @@ begin
  end;
  
  function TLSocket.Accept(const sersock: TSocket): Boolean;
@@ -6086,7 +6420,7 @@ index cc6003c..6361cbe 100644
    AddressLength := GetIPAddressLength;
  
    if FConnectionStatus <> scNone then
-@@ -854,39 +993,63 @@ begin
+@@ -854,39 +1020,63 @@ begin
  
    FHandle := fpAccept(sersock, GetIPAddressPointer, @AddressLength);
    if FHandle <> INVALID_SOCKET then begin
@@ -6167,7 +6501,7 @@ index cc6003c..6361cbe 100644
  end;
  
  function TLSocket.SendMessage(const msg: string): Integer;
-@@ -908,6 +1071,16 @@ begin
+@@ -908,6 +1098,16 @@ begin
      end;
  
      Result := HandleResult(DoSend(aData, aSize), soSend);
@@ -6184,45 +6518,43 @@ index cc6003c..6361cbe 100644
    end;
  end;
  
-@@ -949,10 +1122,34 @@ begin
+@@ -949,13 +1149,33 @@ begin
  end;
  
  destructor TLConnection.Destroy;
--begin
-+var
-+  Sock: TLSocket;
-+  Temp, Next: TLHandle;
-+  Left: Boolean;
-+begin
-+  Left := FLeft;
-+  // arti-studio: in an event, the eventer frees the sockets after this object has gone
-+  Sock := FRootSock;
-+  while Assigned(Sock) do begin
-+    Sock.Forget;
-+    Sock := Sock.NextSock;
++
++  procedure ForgetAll(aSocket: TLSocket);
++  begin
++    while Assigned(aSocket) do begin
++      aSocket.Forget;
++      aSocket := aSocket.NextSock;
++    end;
 +  end;
++
+ begin
++  // arti-studio: in an event, the eventer frees the sockets after this object has gone
++  ForgetAll(FRootSock);
++  ForgetAll(FLeft);
    FreeSocks(True);
 -  if Assigned(FEventer) then
 -    FEventer.DeleteRef;
-+  // arti-studio: those that still wait for the other end after Disconnect(False), or for the end of
-+  // an event
-+  if Left and Assigned(FEventer) then begin
-+    Temp := FEventer.Root;
-+    while Assigned(Temp) do begin
-+      Next := Temp.Next;
-+      if (Temp is TLSocket) and (TLSocket(Temp).FConnection = Self) then begin
-+        TLSocket(Temp).Forget;
-+        TLSocket(Temp).Disconnect(True);
-+        Temp.Free;
-+      end;
-+      Temp := Next;
-+    end;
-+  end;
++  FreeLeft;
 +  LeaveEventer;
    inherited Destroy;
  end;
  
-@@ -1024,6 +1221,8 @@ begin
++// arti-studio: before the first destructor, as the events of the other threads need all that is here
++procedure TLConnection.BeforeDestruction;
++begin
++  if Assigned(FEventer) then
++    FEventer.StopThreads;
++  inherited BeforeDestruction;
++end;
++
+ function TLConnection.Connect(const Address: string; const APort: Word; const AIntf: string): Boolean;
+ begin
+   FHost := Address;
+@@ -1024,6 +1244,8 @@ begin
    Result := nil;
    Tmp := FRootSock;
    Jumps := 0;
@@ -6231,7 +6563,7 @@ index cc6003c..6361cbe 100644
    while Assigned(Tmp.NextSock) and (Jumps < i) do begin
      Tmp := Tmp.NextSock;
      Inc(Jumps);
-@@ -1056,6 +1255,7 @@ procedure TLConnection.SendAction(aSocket: TLHandle);
+@@ -1056,6 +1278,7 @@ procedure TLConnection.SendAction(aSocket: TLHandle);
  begin
    with TLSocket(aSocket) do begin
      SetState(ssCanSend);
@@ -6239,7 +6571,7 @@ index cc6003c..6361cbe 100644
      IgnoreWrite := True;
  
      if Assigned(FSession) then
-@@ -1114,10 +1314,28 @@ end;
+@@ -1114,10 +1337,28 @@ end;
  
  procedure TLConnection.SetEventer(Value: TLEventer);
  begin
@@ -6271,7 +6603,7 @@ index cc6003c..6361cbe 100644
  end;
  
  procedure TLConnection.EventerError(const msg: string; Sender: TLEventer);
-@@ -1132,7 +1350,7 @@ begin
+@@ -1132,7 +1373,7 @@ begin
      FEventer.OnError := @EventerError;
    end;
  
@@ -6280,16 +6612,37 @@ index cc6003c..6361cbe 100644
      FEventer.AddHandle(FRootSock);
  
    if (FEventer.Timeout = 0) and (FTimeout <> 0) then
-@@ -1144,17 +1362,100 @@ end;
+@@ -1143,18 +1384,147 @@ end;
+ 
  procedure TLConnection.FreeSocks(const Forced: Boolean);
  var
-   Tmp, Tmp2: TLSocket;
-+  Temp: TLHandleErrorEvent;
+-  Tmp, Tmp2: TLSocket;
++  Tmp: TLSocket;
  begin
    Tmp := FRootSock;
 +  FRootSock := nil; // arti-studio: they leave the list all at once
 +  FIterator := nil;
 +  FHeldError := '';
++  CloseSocks(Tmp, Forced);
++end;
++
++// arti-studio: those that still wait for the other end after Disconnect(False), or for the end of an event. They may
++// be in another eventer than the one that this object has now.
++procedure TLConnection.FreeLeft;
++var
++  Tmp: TLSocket;
++begin
++  Tmp := FLeft;
++  FLeft := nil;
++  CloseSocks(Tmp, True);
++end;
++
++procedure TLConnection.CloseSocks(aSocket: TLSocket; const Forced: Boolean);
++var
++  Tmp, Tmp2: TLSocket;
++  Temp: TLHandleErrorEvent;
++begin
++  Tmp := aSocket;
    while Assigned(Tmp) do begin
      Tmp2 := Tmp;
      Tmp := Tmp.NextSock;
@@ -6301,12 +6654,39 @@ index cc6003c..6361cbe 100644
      Tmp2.Disconnect(Forced);
 +    Tmp2.FOnError := Temp;
 +    if not Forced or (Assigned(Tmp2.Eventer) and Tmp2.Eventer.InLoop) then
-+      FLeft := True;
++      AddLeft(Tmp2);
      if Forced then
        Tmp2.Free;
    end;
  end;
  
++// arti-studio: a socket leaves FLeft when it is freed, which may be in another thread
++procedure TLConnection.AddLeft(aSocket: TLSocket);
++begin
++  if aSocket.FConnection <> Self then // Destroy does not want to hear of it
++    Exit;
++  LockHandles;
++  aSocket.FOnFree := @RemoveLeft;
++  aSocket.FPrevSock := nil;
++  aSocket.FNextSock := FLeft;
++  if Assigned(FLeft) then
++    FLeft.FPrevSock := aSocket;
++  FLeft := aSocket;
++  UnlockHandles;
++end;
++
++procedure TLConnection.RemoveLeft(aSocket: TLSocket);
++begin
++  LockHandles;
++  if aSocket = FLeft then
++    FLeft := aSocket.FNextSock;
++  if Assigned(aSocket.FPrevSock) then
++    aSocket.FPrevSock.FNextSock := aSocket.FNextSock;
++  if Assigned(aSocket.FNextSock) then
++    aSocket.FNextSock.FPrevSock := aSocket.FPrevSock;
++  UnlockHandles;
++end;
++
 +// arti-studio: the last thing that Disconnect does
 +procedure TLConnection.TellHeld;
 +var
@@ -6381,7 +6761,7 @@ index cc6003c..6361cbe 100644
  //*******************************TLUdp*********************************
  
  constructor TLUdp.Create(aOwner: TComponent);
-@@ -1166,74 +1467,69 @@ end;
+@@ -1166,74 +1536,69 @@ end;
  
  procedure TLUdp.Disconnect(const Forced: Boolean = True);
  begin
@@ -6495,7 +6875,7 @@ index cc6003c..6361cbe 100644
  end;
  
  function TLUdp.Bail(const msg: string): Boolean;
-@@ -1242,27 +1538,34 @@ begin
+@@ -1242,27 +1607,34 @@ begin
  
    Disconnect(True);
  
@@ -6541,7 +6921,7 @@ index cc6003c..6361cbe 100644
  end;
  
  procedure TLUdp.SetReuseAddress(const aValue: Boolean);
-@@ -1273,12 +1576,19 @@ end;
+@@ -1273,12 +1645,19 @@ end;
  
  function TLUdp.InitSocket(aSocket: TLSocket): TLSocket;
  begin
@@ -6567,7 +6947,7 @@ index cc6003c..6361cbe 100644
  end;
  
  procedure TLUdp.ReceiveAction(aSocket: TLHandle);
-@@ -1309,12 +1619,6 @@ procedure TLUdp.IterReset;
+@@ -1309,12 +1688,6 @@ procedure TLUdp.IterReset;
  begin
  end;
  
@@ -6580,7 +6960,7 @@ index cc6003c..6361cbe 100644
  function TLUdp.JoinMulticastGroup(const GroupIP: string; const Intf: string): Boolean;
  var
    err: integer;
-@@ -1481,10 +1785,8 @@ end;
+@@ -1481,10 +1854,8 @@ end;
  function TLUdp.SendMessage(const msg: string; const Address: string): Integer;
  begin
    Result := 0;
@@ -6593,7 +6973,7 @@ index cc6003c..6361cbe 100644
  end;
  
  function TLUdp.Send(const aData; const aSize: Integer; aSocket: TLSocket): Integer;
-@@ -1498,10 +1800,8 @@ function TLUdp.Send(const aData; const aSize: Integer; const Address: string
+@@ -1498,10 +1869,8 @@ function TLUdp.Send(const aData; const aSize: Integer; const Address: string
    ): Integer;
  begin
    Result := 0;
@@ -6605,7 +6985,7 @@ index cc6003c..6361cbe 100644
  end;
  
  //******************************TLTcp**********************************
-@@ -1516,57 +1816,150 @@ begin
+@@ -1516,57 +1885,151 @@ begin
  end;
  
  function TLTcp.Connect(const Address: string; const APort: Word; const AIntf: string): Boolean;
@@ -6615,10 +6995,12 @@ index cc6003c..6361cbe 100644
    Result := inherited Connect(Address, aPort, AIntf);
  
    if Assigned(FRootSock) then
-     Disconnect(True);
- 
+-    Disconnect(True);
+-
 -  FRootSock := InitSocket(SocketClass.Create);
 -  Result := FRootSock.Connect(Address, aPort, AIntf);
++    DisconnectList;
++
 +  Sock := InitSocket(SocketClass.Create);
 +  FRootSock := Sock;
 +  HoldErrors(Sock);
@@ -6652,7 +7034,8 @@ index cc6003c..6361cbe 100644
 -  Result := false;
 -  
    if Assigned(FRootSock) then
-     Disconnect(True);
+-    Disconnect(True);
++    DisconnectList;
    
 -  FRootSock := InitSocket(SocketClass.Create);
 -  FRootSock.SetReuseAddress(FReuseAddress);
@@ -6665,6 +7048,7 @@ index cc6003c..6361cbe 100644
 +  FAcceptFailed := False;
 +  HoldErrors(Sock);
 +  Sock.SetReuseAddress(FReuseAddress);
++  Sock.FExclusiveAddress := FExclusiveAddress;
 +  Result := Sock.Listen(APort, AIntf);
 +  if Result then begin
 +    Sock.OnError := @ErrorAction;
@@ -6687,14 +7071,14 @@ index cc6003c..6361cbe 100644
 -    FSession.ErrorEvent(aSocket, msg)
 -  else
 -    ErrorEvent(aSocket, msg);
--
++  // arti-studio: the handler may connect again or free this object, so Disconnect comes first
++  if not Assigned(aSocket) then
++    DisconnectList;
+ 
 -  if Assigned(aSocket) then
 -    aSocket.Disconnect(True)
 -  else
-+  // arti-studio: the handler may connect again or free this object, so Disconnect comes first
-+  if not Assigned(aSocket) then
-     Disconnect(True);
-+
+-    Disconnect(True);
 +  try
 +    TellError(aSocket, msg);
 +  finally // arti-studio: or the eventer tells it again and again
@@ -6779,7 +7163,7 @@ index cc6003c..6361cbe 100644
  end;
  
  procedure TLTcp.SocketDisconnect(aSocket: TLSocket);
-@@ -1581,6 +1974,9 @@ begin
+@@ -1581,6 +2044,9 @@ begin
        FIterator := nil;
    end;
  
@@ -6789,13 +7173,15 @@ index cc6003c..6361cbe 100644
    if aSocket = FRootSock then
      FRootSock := aSocket.NextSock;
    if Assigned(aSocket.PrevSock) then
-@@ -1589,6 +1985,21 @@ begin
+@@ -1589,6 +2055,23 @@ begin
      aSocket.NextSock.PrevSock := aSocket.PrevSock;
      
    Dec(FCount);
 +
-+  // arti-studio: now there is a descriptor for the next visitor
-+  if FAcceptFailed and Assigned(FRootSock) and Assigned(FRootSock.Eventer) then
++  // arti-studio: now there is a descriptor for the next visitor. The eventer of another thread is not to be touched,
++  // and ends the pause itself.
++  if FAcceptFailed and Assigned(FRootSock) and Assigned(FRootSock.Eventer)
++  and (FRootSock.Eventer = aSocket.Eventer) then
 +    FRootSock.Eventer.EndPause;
 +end;
 +
@@ -6811,7 +7197,7 @@ index cc6003c..6361cbe 100644
  end;
  
  function TLTcp.InitSocket(aSocket: TLSocket): TLSocket;
-@@ -1604,7 +2015,7 @@ end;
+@@ -1604,7 +2087,7 @@ end;
  function TLTcp.IterNext: Boolean;
  begin
    Result := False;
@@ -6820,43 +7206,65 @@ index cc6003c..6361cbe 100644
      FIterator := FIterator.NextSock;
      Result := True;
    end else IterReset;
-@@ -1618,15 +2029,7 @@ end;
+@@ -1616,22 +2099,28 @@ begin
+ end;
+ 
  procedure TLTcp.Disconnect(const Forced: Boolean = True);
++var
++  OnlyList: Boolean;
  begin
++  OnlyList := FOnlyList;
++  FOnlyList := False;
++  if Forced and not OnlyList then
++    FreeLeft; // arti-studio: also those that still wait after Disconnect(False)
    FreeSocks(Forced);
 -  FRootSock := nil;
 -  FCount := 0;
 -  FIterator := nil;
--end;
--
--procedure TLTcp.CallAction;
--begin
--  if Assigned(FEventer) then
--    FEventer.CallAction;
 +  TellHeld;
  end;
  
+-procedure TLTcp.CallAction;
++// arti-studio: to connect or to listen again, or without a socket to send with. What was said to the others before
++// Disconnect(False) still has to reach them, and OnDisconnect comes as ever.
++procedure TLTcp.DisconnectList;
+ begin
+-  if Assigned(FEventer) then
+-    FEventer.CallAction;
++  FOnlyList := True;
++  Disconnect(True);
+ end;
+ 
  procedure TLTcp.ConnectAction(aSocket: TLHandle);
-@@ -1652,10 +2055,12 @@ end;
+ var
+-  a: TInetSockAddr;
++  a: TLSocketAddress; // arti-studio: Windows gives an error when an IPv6 address has no room
+   l: Longint;
+ begin
+   with TLSocket(aSocket) do begin
+@@ -1652,10 +2141,14 @@ end;
  procedure TLTcp.AcceptAction(aSocket: TLHandle);
  var
    Tmp: TLSocket;
 +  Error: Integer;
++  Again: Boolean;
  begin
    Tmp := InitSocket(SocketClass.Create);
    
 -  if Tmp.Accept(FRootSock.FHandle) then begin
 +  if Tmp.TryAccept(FRootSock.FHandle, Error) then begin
 +    FAcceptFailed := False;
++    LockHandles; // arti-studio: SocketDisconnect may come in another thread, and has the lock of TLHandle.Free
      if Assigned(FRootSock.FNextSock) then begin
        Tmp.FNextSock := FRootSock.FNextSock;
        FRootSock.FNextSock.FPrevSock := Tmp;
-@@ -1669,34 +2074,88 @@ begin
+@@ -1669,46 +2162,112 @@ begin
        FIterator := Tmp;  // assign it as iterator (don't assign later acceptees)
        
      Inc(FCount);
 -    FEventer.AddHandle(Tmp);
 -    
++    UnlockHandles;
      Tmp.FConnectionStatus := scConnected;
      Tmp.IgnoreWrite := True;
 +    FEventer.AddHandle(Tmp);
@@ -6873,7 +7281,11 @@ index cc6003c..6361cbe 100644
 +      // eventer would call this again and again. It is not FEventer when that has threads.
 +      if Assigned(aSocket.Eventer) then
 +        aSocket.Eventer.PauseHandle(aSocket);
-+      if not FAcceptFailed then begin
++      // The next try is much sooner than a second, so a failure after that time is another one. macOS drops the
++      // connection, and there may be no other for hours.
++      Again := FAcceptFailed and (GetTickCount64 - FAcceptTime < 1000);
++      FAcceptTime := GetTickCount64;
++      if not Again then begin
 +        FAcceptFailed := True;
 +        DropSocket(Tmp, 'Error on accept' + LStrError(Error));
 +        Exit;
@@ -6950,7 +7362,32 @@ index cc6003c..6361cbe 100644
        end;
      end;
    end;
-@@ -1781,7 +2240,7 @@ begin
+ end;
+ 
+ procedure TLTcp.SendAction(aSocket: TLHandle);
+-begin
+-  with TLSocket(aSocket) do begin
+-    if FConnectionStatus = scConnecting then
+-      ConnectAction(aSocket)
+-    else
+-      inherited;
++var
++  Outer: TLSocket;
++begin
++  if TLSocket(aSocket).FConnectionStatus = scConnecting then
++    ConnectAction(aSocket)
++  else begin
++    Outer := InEvent;
++    InEvent := TLSocket(aSocket); // arti-studio: with TLS, OnReceive can come from here as well
++    try
++      inherited SendAction(aSocket);
++    finally
++      InEvent := Outer;
++    end;
+   end;
+ end;
+ 
+@@ -1781,7 +2340,7 @@ begin
    Result := 0;
  
    if not Assigned(aSocket) then
@@ -6959,7 +7396,7 @@ index cc6003c..6361cbe 100644
  
    if Assigned(aSocket) then
      Result := aSocket.Get(aData, aSize)
-@@ -1794,7 +2253,7 @@ begin
+@@ -1794,7 +2353,7 @@ begin
    Result := 0;
  
    if not Assigned(aSocket) then
@@ -6968,7 +7405,7 @@ index cc6003c..6361cbe 100644
  
    if Assigned(aSocket) then
      Result := aSocket.GetMessage(msg)
-@@ -1871,35 +2330,47 @@ end;
+@@ -1871,35 +2430,47 @@ end;
  
  procedure TLSession.CallReceiveEvent(aHandle: TLHandle); inline;
  begin
@@ -7024,7 +7461,7 @@ index cc6003c..6361cbe 100644
  
 +end.
 diff --git a/src/lnetssl.pp b/src/lnetssl.pp
-index b664abb..f1082a0 100644
+index b664abb..792ae52 100644
 --- a/src/lnetssl.pp
 +++ b/src/lnetssl.pp
 @@ -18,6 +18,9 @@ type
@@ -7458,7 +7895,7 @@ index b664abb..f1082a0 100644
          Exit;
        end;
      end;
-@@ -379,32 +524,62 @@ end;
+@@ -379,32 +524,64 @@ end;
  
  procedure TLSSLSocket.ShutdownSSL;
  var
@@ -7509,6 +7946,7 @@ index b664abb..f1082a0 100644
 +  inherited SetIgnoreRead(aValue);
 +  if not aValue and UsesSSL and Assigned(FSSL) and not InHandshake and (SslPending(FSSL) > 0) then begin
 +    FGetWaits := True;
++    FRestWaits := False; // or the next whole Send would take this event away
 +    IgnoreWrite := False;
    end;
  end;
@@ -7528,6 +7966,7 @@ index b664abb..f1082a0 100644
 +    FSSLStatus := slShutdown; // arti-studio: see UsesSSL, and a handshake that has failed has not ended well
 +    if Soft then begin
 +      FConnectionStatus := scDisconnecting;
++      IgnoreRead := False; // arti-studio: as in TLSocket.SoftDisconnect
 +      EndSending;
 +    end else
 +      inherited Disconnect(True);
@@ -7536,7 +7975,7 @@ index b664abb..f1082a0 100644
  end;
  
  { TLSSLSession }
-@@ -467,19 +642,24 @@ begin
+@@ -467,19 +644,24 @@ begin
  end;
  
  procedure TLSSLSession.CreateSSLContext;
@@ -7566,7 +8005,7 @@ index b664abb..f1082a0 100644
    // Preferred order is set in the type definition of TLSSLMethod above
    case FMethod of
      msTLSv1_2  : aMethod := SslMethodTLSV1_2;
-@@ -516,6 +696,21 @@ begin
+@@ -516,6 +698,21 @@ begin
    OPENSSLaddallalgorithms;
  end;
  
@@ -7588,7 +8027,7 @@ index b664abb..f1082a0 100644
  constructor TLSSLSession.Create(aOwner: TComponent);
  begin
    inherited Create(aOwner);
-@@ -524,6 +719,14 @@ begin
+@@ -524,6 +721,14 @@ begin
    CreateSSLContext;
  end;
  
@@ -7603,7 +8042,7 @@ index b664abb..f1082a0 100644
  procedure TLSSLSession.RegisterWithComponent(aConnection: TLConnection);
  begin
    inherited RegisterWithComponent(aConnection);
-@@ -548,21 +751,85 @@ begin
+@@ -548,21 +753,85 @@ begin
      CallConnectEvent(aHandle);
  end;
  
@@ -7701,7 +8140,7 @@ index b664abb..f1082a0 100644
    end;
  end;
  
-@@ -597,9 +864,6 @@ function TLSSLSession.HandleSSLConnection(aSocket: TLSSLSocket; const DoAccept:
+@@ -597,9 +866,6 @@ function TLSSLSession.HandleSSLConnection(aSocket: TLSSLSocket; const DoAccept:
  begin
    Result := False;
    
@@ -7711,7 +8150,7 @@ index b664abb..f1082a0 100644
    case aSocket.FSSLStatus of
      slNone        : HandleNone;
      slActivateTLS,
-@@ -607,7 +871,7 @@ begin
+@@ -607,7 +873,7 @@ begin
      slShutdown    : raise Exception.Create('Got ConnectEvent or AcceptEvent on socket with ssShutdown status');
    end;
    
@@ -7976,7 +8415,7 @@ index 4f7dc52..d3c0c3c 100644
 +
  end.
 diff --git a/src/lsmtp.pp b/src/lsmtp.pp
-index 9a8c32e..97ba14e 100644
+index 9a8c32e..a39ea02 100644
 --- a/src/lsmtp.pp
 +++ b/src/lsmtp.pp
 @@ -45,6 +45,7 @@ type
@@ -7987,7 +8426,7 @@ index 9a8c32e..97ba14e 100644
    end;
    
    { TLSMTPStatusFront }
-@@ -143,23 +144,37 @@ type
+@@ -143,23 +144,38 @@ type
      FDataBuffer: string; // intermediate wait buffer on DATA command
      FTempBuffer: string; // used independently from FBuffer for feature list
      FCharCount: Integer; // count of chars from last CRLF
@@ -8000,6 +8439,7 @@ index 9a8c32e..97ba14e 100644
 +    FAlone: Boolean; // arti-studio: nothing goes out behind the last command before its answer, see CanContinue
 +    FGone: PBoolean; // arti-studio: tells whoever calls an event that it has freed the client
     protected
++    function IsOld(aSocket: TLSocket): Boolean;
      procedure OnEr(const msg: string; aSocket: TLSocket);
      procedure OnRe(aSocket: TLSocket);
      procedure OnCo(aSocket: TLSocket);
@@ -8026,7 +8466,7 @@ index 9a8c32e..97ba14e 100644
      procedure AddToBuffer(s: string);
      procedure SendData(const FromStream: Boolean = False);
      function EncodeBase64(const s: string): string;
-@@ -206,7 +221,11 @@ type
+@@ -206,7 +222,11 @@ type
  implementation
  
  const
@@ -8039,7 +8479,7 @@ index 9a8c32e..97ba14e 100644
  
  {$i lcontainers.inc}
  
-@@ -219,11 +238,20 @@ begin
+@@ -219,11 +239,20 @@ begin
    Result := STATAR[aStatus];
  end;
  
@@ -8061,7 +8501,7 @@ index 9a8c32e..97ba14e 100644
  end;
  
  { TLSMTP }
-@@ -356,8 +384,13 @@ end;
+@@ -356,8 +385,13 @@ end;
  
  destructor TLSMTPClient.Destroy;
  begin
@@ -8075,18 +8515,26 @@ index 9a8c32e..97ba14e 100644
    FSL.Free;
    FStatus.Free;
    FCommandFront.Free;
-@@ -367,16 +400,48 @@ end;
+@@ -365,21 +399,59 @@ begin
+   inherited Destroy;
+ end;
  
- procedure TLSMTPClient.OnEr(const msg: string; aSocket: TLSocket);
+-procedure TLSMTPClient.OnEr(const msg: string; aSocket: TLSocket);
++// arti-studio: after Disconnect(False) a connection ends later, and what it still says is nothing of the next one
++function TLSMTPClient.IsOld(aSocket: TLSocket): Boolean;
  begin
 -  if Assigned(FOnFailure) then begin
 -    while not FStatus.Empty do
 -      FOnFailure(aSocket, FStatus.Remove.Status);
 -  end else
 -    FStatus.Clear;
--
++  Result := Assigned(aSocket) and Assigned(FConnection.Iterator) and (aSocket <> FConnection.Iterator);
++end;
+ 
 -  if Assigned(FOnError) then
-+  if FailAll(aSocket, False) and Assigned(FOnError) then
++procedure TLSMTPClient.OnEr(const msg: string; aSocket: TLSocket);
++begin
++  if not IsOld(aSocket) and FailAll(aSocket, False) and Assigned(FOnError) then
      FOnError(msg, aSocket);
  end;
  
@@ -8130,8 +8578,22 @@ index 9a8c32e..97ba14e 100644
 +
  procedure TLSMTPClient.OnRe(aSocket: TLSocket);
  begin
-   if Assigned(FOnReceive) then
-@@ -400,27 +465,26 @@ begin
+-  if Assigned(FOnReceive) then
++  if not IsOld(aSocket) and Assigned(FOnReceive) then // TLTcp drops what is not read
+     FOnReceive(aSocket);
+ end;
+ 
+@@ -391,7 +463,8 @@ end;
+ 
+ procedure TLSMTPClient.OnDs(aSocket: TLSocket);
+ begin
+-  if Assigned(FOnDisconnect) then
++  // arti-studio: for what has gone out comes no answer any more. The program may connect again in one of these events.
++  if not IsOld(aSocket) and FailAll(aSocket, False) and not IsOld(aSocket) and Assigned(FOnDisconnect) then
+     FOnDisconnect(aSocket);
+ end;
+ 
+@@ -400,27 +473,26 @@ begin
    SendData(FStatus.First.Status = ssData);
  end;
  
@@ -8172,7 +8634,7 @@ index 9a8c32e..97ba14e 100644
    s := StringReplace(s, CRLF, LineEnding, [rfReplaceAll]);
    i := Pos('PASS', s);
    if i > 0 then
-@@ -428,6 +492,47 @@ begin
+@@ -428,6 +500,47 @@ begin
    Result := Length(s);
  end;
  
@@ -8220,7 +8682,20 @@ index 9a8c32e..97ba14e 100644
  procedure TLSMTPClient.EvaluateServer;
  begin
    FFeatureList.Clear;
-@@ -499,8 +604,16 @@ procedure TLSMTPClient.EvaluateAnswer(const Ans: string);
+@@ -496,11 +609,29 @@ procedure TLSMTPClient.EvaluateAnswer(const Ans: string);
+         FOnFailure(FConnection.Iterator, aStatus);
+     end;
+   end;
++
++  // arti-studio: the program may free the stream in the event of the answer, also when the server has not waited for
++  // all of it. The server has to know where this mail ends, or it takes the next commands for a part of it.
++  procedure EndStream;
++  begin
++    if Assigned(FStream) then begin
++      FStream := nil;
++      AddToBuffer(StuffDots('', True) + CRLF + '.' + CRLF);
++    end;
++  end;
    
  var
    x: Integer;
@@ -8237,7 +8712,7 @@ index 9a8c32e..97ba14e 100644
  
    if ValidResponse(Ans) and not FStatus.Empty then
      case FStatus.First.Status of
-@@ -516,6 +629,8 @@ begin
+@@ -516,6 +647,8 @@ begin
                            end;
                else        begin
                              Eventize(FStatus.First.Status, False);
@@ -8246,7 +8721,7 @@ index 9a8c32e..97ba14e 100644
                              Disconnect(False);
                              FFeatureList.Clear;
                              FTempBuffer := '';
-@@ -525,11 +640,18 @@ begin
+@@ -525,11 +658,18 @@ begin
        ssStartTLS:
                case x of
                  200..299: begin
@@ -8267,7 +8742,7 @@ index 9a8c32e..97ba14e 100644
                            end;
                end;
                
-@@ -559,10 +681,12 @@ begin
+@@ -559,10 +699,12 @@ begin
                  200..299: begin
                              Eventize(FStatus.First.Status, True);
                            end;
@@ -8283,7 +8758,13 @@ index 9a8c32e..97ba14e 100644
                else        begin
                              Eventize(FStatus.First.Status, False);
                            end;
-@@ -580,10 +704,13 @@ begin
+@@ -575,15 +717,20 @@ begin
+ 
+       ssData: case x of
+                 200..299: begin
++                            EndStream;
+                             Eventize(FStatus.First.Status, True);
+                           end;
                  300..399: begin
                              AddToBuffer(FDataBuffer);
                              FDataBuffer := '';
@@ -8294,10 +8775,11 @@ index 9a8c32e..97ba14e 100644
                else        begin
                              FDataBuffer := '';
 +                            FDataStream := nil;
++                            EndStream;
                              Eventize(FStatus.First.Status, False);
                            end;
                end;
-@@ -596,67 +723,132 @@ begin
+@@ -596,67 +743,132 @@ begin
                  Eventize(FStatus.First.Status, (x >= 200) and (x < 299));
  {                if Assigned(FOnDisconnect) then
                    FOnDisconnect(FConnection.Iterator);}
@@ -8462,7 +8944,7 @@ index 9a8c32e..97ba14e 100644
  procedure TLSMTPClient.SendData(const FromStream: Boolean = False);
  const
    SBUF_SIZE = 65535;
-@@ -665,13 +857,18 @@ const
+@@ -665,13 +877,18 @@ const
    var
      s: string;
    begin
@@ -8487,7 +8969,7 @@ index 9a8c32e..97ba14e 100644
        FStream := nil;
      end;
    end;
-@@ -679,24 +876,37 @@ const
+@@ -679,24 +896,37 @@ const
  var
    n: Integer;
    Sent: Integer;
@@ -8538,7 +9020,7 @@ index 9a8c32e..97ba14e 100644
  end;
  
  function TLSMTPClient.EncodeBase64(const s: string): string;
-@@ -724,10 +934,10 @@ begin
+@@ -724,10 +954,10 @@ begin
    Result := False;
    Disconnect(True);
    if FConnection.Connect(aHost, aPort, AIntf) then begin
@@ -8550,7 +9032,7 @@ index 9a8c32e..97ba14e 100644
      Result := True;
    end;
  end;
-@@ -757,39 +967,52 @@ begin
+@@ -757,39 +987,58 @@ begin
  end;
  
  procedure TLSMTPClient.SendMail(From, Recipients, Subject, Msg: string);
@@ -8582,6 +9064,7 @@ index 9a8c32e..97ba14e 100644
    i: Integer;
 +  lTo: string = '';
 +  lList: TStringList;
++  Drop: Boolean;
 +  Gone: Boolean = False;
 +  Outer: PBoolean;
  begin
@@ -8596,6 +9079,8 @@ index 9a8c32e..97ba14e 100644
 -  if (Length(Recipients) > 0) and (Length(From) > 0) then begin
 +  Outer := FGone;
 +  FGone := @Gone;
++  Drop := FDropInput;
++  FDropInput := False;
 +  lList := TStringList.Create; // arti-studio: an event may send a mail, so each has a list of its own
 +  try
 +    lList.CommaText := StringReplace(Recipients, ' ', ',', [rfReplaceAll]);
@@ -8606,28 +9091,31 @@ index 9a8c32e..97ba14e 100644
 +      CheckArgument(lList[i]); // arti-studio: before the first command goes out
 +      if i > 0 then
 +        lTo := lTo + ',' + CRLF + ' '; // arti-studio: one line for each, or the header becomes too long
-+      lTo := lTo + lList[i];
++      lTo := lTo + FoldMimeHeaderText(lList[i]);
 +    end;
      Mail(From);
 -    FSL.CommaText := StringReplace(Recipients, ' ', ',', [rfReplaceAll]);
 -    for i := 0 to FSL.Count-1 do
 -      Rcpt(FSL[i]);
 -    Data('From: ' + From + CRLF + 'Subject: ' + Subject + CRLF + 'To: ' + FSL.CommaText + CRLF);
++    // arti-studio: in the event of an error the program may free this, or connect again. The new connection gets
++    // nothing of this mail.
 +    for i := 0 to lList.Count-1 do
-+      if not Gone then // arti-studio: in the event of an error
++      if not Gone and not FDropInput then
 +        Rcpt(lList[i]);
-+    if not Gone then
-+      StartData('From: ' + From + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
++    if not Gone and not FDropInput then
++      StartData('From: ' + FoldMimeHeaderText(From) + CRLF + Header + 'To: ' + lTo + CRLF + Msg, aStream);
 +  finally
 +    lList.Free;
-+    if not Gone then
-+      FGone := Outer
-+    else if Assigned(Outer) then
++    if not Gone then begin
++      FGone := Outer;
++      FDropInput := FDropInput or Drop;
++    end else if Assigned(Outer) then
 +      Outer^ := True;
    end;
  end;
  
-@@ -836,26 +1059,22 @@ end;
+@@ -836,26 +1085,22 @@ end;
  
  procedure TLSMTPClient.AuthLogin(aName, aPass: string);
  begin
@@ -8660,7 +9148,7 @@ index 9a8c32e..97ba14e 100644
      SendData;
    end;
  end;
-@@ -880,15 +1099,21 @@ end;
+@@ -880,15 +1125,21 @@ end;
  
  procedure TLSMTPClient.Data(const Msg: string);
  begin
@@ -8690,7 +9178,7 @@ index 9a8c32e..97ba14e 100644
  
      FStatus.Insert(MakeStatusRec(ssData, '', ''));
      SendData(False);
-@@ -918,6 +1143,7 @@ begin
+@@ -918,6 +1169,7 @@ begin
    FConnection.Disconnect(Forced);
    FStatus.Clear;
    FCommandFront.Clear;
@@ -8728,7 +9216,7 @@ index cf99525..0457441 100644
  
  end.
 diff --git a/src/ltelnet.pp b/src/ltelnet.pp
-index 64226a5..14ca14f 100644
+index 64226a5..f8788b1 100644
 --- a/src/ltelnet.pp
 +++ b/src/ltelnet.pp
 @@ -89,6 +89,7 @@ type
@@ -8739,7 +9227,15 @@ index 64226a5..14ca14f 100644
      procedure InflateBuffer;
      function AddToBuffer(const aStr: string): Boolean; inline;
      
-@@ -201,6 +202,8 @@ end;
+@@ -149,6 +150,7 @@ type
+   TLTelnetClient = class(TLTelnet, ILClient)
+    protected
+     FLocalEcho: Boolean;
++    function IsOld(aSocket: TLSocket): Boolean;
+     procedure OnEr(const msg: string; aSocket: TLSocket);
+     procedure OnDs(aSocket: TLSocket);
+     procedure OnRe(aSocket: TLSocket);
+@@ -201,6 +203,8 @@ end;
  
  destructor TLTelnet.Destroy;
  begin
@@ -8748,7 +9244,7 @@ index 64226a5..14ca14f 100644
    Disconnect(True);
    FOutput.Free;
    FConnection.Free;
-@@ -285,16 +288,20 @@ begin
+@@ -285,16 +289,20 @@ begin
  end;
  
  procedure TLTelnet.StackFull;
@@ -8774,7 +9270,7 @@ index 64226a5..14ca14f 100644
  end;
  
  procedure TLTelnet.DoubleIAC(var s: string);
-@@ -307,7 +314,7 @@ begin
+@@ -307,7 +315,7 @@ begin
        Inc(i);
        if s[i] = TS_IAC then begin
          Insert(TS_IAC, s, i);
@@ -8783,7 +9279,7 @@ index 64226a5..14ca14f 100644
        end;
      end;
  end;
-@@ -315,35 +322,70 @@ end;
+@@ -315,35 +323,70 @@ end;
  function TLTelnet.TelnetParse(const msg: string): Integer;
  var
    i: Longint;
@@ -8868,7 +9364,43 @@ index 64226a5..14ca14f 100644
      FBufferEnd := FBufferEnd - FBufferIndex;
      FBufferIndex := 0;
    end;
-@@ -492,19 +534,35 @@ end;
+@@ -408,8 +451,17 @@ begin
+   FOrders := [];
+ end;
+ 
++// arti-studio: after Disconnect(False) a connection ends later, and what it still says is nothing of the next one
++function TLTelnetClient.IsOld(aSocket: TLSocket): Boolean;
++begin
++  Result := Assigned(aSocket) and Assigned(FConnection.Iterator) and (aSocket <> FConnection.Iterator);
++end;
++
+ procedure TLTelnetClient.OnEr(const msg: string; aSocket: TLSocket);
+ begin
++  if IsOld(aSocket) then
++    Exit;
++
+   if Assigned(FOnError) then
+     FOnError(msg, aSocket)
+   else
+@@ -418,7 +470,7 @@ end;
+ 
+ procedure TLTelnetClient.OnDs(aSocket: TLSocket);
+ begin
+-  if Assigned(FOnDisconnect) then
++  if not IsOld(aSocket) and Assigned(FOnDisconnect) then
+     FOnDisconnect(aSocket);
+ end;
+ 
+@@ -426,7 +478,7 @@ procedure TLTelnetClient.OnRe(aSocket: TLSocket);
+ var
+   s: string;
+ begin
+-  if aSocket.GetMessage(s) > 0 then
++  if not IsOld(aSocket) and (aSocket.GetMessage(s) > 0) then // TLTcp drops what is not read
+     if (TelnetParse(s) > 0) and Assigned(FOnReceive) then
+       FOnReceive(aSocket);
+ end;
+@@ -492,19 +544,35 @@ end;
  
  function TLTelnetClient.Connect(const anAddress: string; const aPort: Word; const AIntf: string): Boolean;
  begin
@@ -8907,7 +9439,7 @@ index 64226a5..14ca14f 100644
  end;
  
  function TLTelnetClient.GetMessage(out msg: string; aSocket: TLSocket): Integer;
-@@ -531,9 +589,9 @@ begin
+@@ -531,9 +599,9 @@ begin
    if aSize > 0 then begin
      SetLength(Tmp, aSize);
      Move(aData, PChar(Tmp)^, aSize);
@@ -8919,7 +9451,7 @@ index 64226a5..14ca14f 100644
      AddToBuffer(Tmp);
      OnCs(nil);
 diff --git a/src/lthreadevents.pp b/src/lthreadevents.pp
-index a2e5704..38a981b 100644
+index a2e5704..cf240c2 100644
 --- a/src/lthreadevents.pp
 +++ b/src/lthreadevents.pp
 @@ -5,10 +5,11 @@ unit lThreadEvents;
@@ -8947,15 +9479,16 @@ index a2e5704..38a981b 100644
     public
      constructor Create(CreateSuspended: Boolean; const StackSize: SizeUInt=
                       DefaultStackSize);
-@@ -35,6 +41,7 @@ type
+@@ -35,6 +41,8 @@ type
      FThreadCount: Integer;
      FThreadsCreated: Boolean;
      FTimeout: Integer;
 +    FLock: TCriticalSection; // arti-studio: for the lists of new handles
++    FThreadsEnded: Boolean;
      procedure CreateWorkThreads(aEventerClass: TLEventerClass);
      
      function GetWorkThread(const i: Integer): TLWorkThread;
-@@ -42,6 +49,10 @@ type
+@@ -42,6 +50,11 @@ type
      function GetTimeout: Integer; override;
      procedure SetTimeout(const aValue: Integer); override;
      procedure SetThreadCount(const aValue: Integer);
@@ -8963,10 +9496,19 @@ index a2e5704..38a981b 100644
 +    procedure HandleDispose(aHandle: TLHandle); override;
 +    procedure InternalUnplugHandle(aHandle: TLHandle); override;
 +    procedure TakeHandles(aThread: TLWorkThread);
++    procedure EndThreads;
     public
      constructor Create(const aThreadCount: Integer);
      constructor Create; override;
-@@ -58,12 +69,16 @@ type
+@@ -50,6 +63,7 @@ type
+       base on TLConnection's eventer, which means this eventer }
+     function AddHandle(aHandle: TLHandle): Boolean; override;
+     function CallAction: Boolean; override;
++    procedure StopThreads; override;
+    public
+     property WorkThreads[i: Integer]: TLWorkThread read GetWorkThread;
+     property ThreadCount: Integer read FThreadCount write SetThreadCount;
+@@ -58,12 +72,16 @@ type
  
  implementation
  
@@ -8983,7 +9525,7 @@ index a2e5704..38a981b 100644
    
    inherited Create(CreateSuspended, StackSize);
  end;
-@@ -73,14 +88,35 @@ begin
+@@ -73,14 +91,35 @@ begin
    FEventer.Free;
  
    inherited Destroy;
@@ -9020,7 +9562,7 @@ index a2e5704..38a981b 100644
  
    FWorking := False;
    FQuit := False; // auto-flip
-@@ -96,8 +132,10 @@ begin
+@@ -96,8 +135,10 @@ begin
  
    for i := 0 to FThreadCount - 1 do begin
      FWorkThread[i] := TLWorkThread.Create(True);
@@ -9032,7 +9574,7 @@ index a2e5704..38a981b 100644
      FWorkThread[i].Start;
    end;
    
-@@ -114,8 +152,8 @@ var
+@@ -114,8 +155,8 @@ var
    i: Integer;
  begin
    Result := 0;
@@ -9043,7 +9585,7 @@ index a2e5704..38a981b 100644
  end;
  
  function TLThreadedEventer.GetTimeout: Integer;
-@@ -133,11 +171,22 @@ begin
+@@ -133,11 +174,22 @@ begin
    FTimeout := aValue;
    if FThreadsCreated then
      for i := 0 to FThreadCount - 1 do
@@ -9067,7 +9609,7 @@ index a2e5704..38a981b 100644
    if aValue > 0 then
      FThreadCount := aValue
    else
-@@ -148,6 +197,7 @@ constructor TLThreadedEventer.Create(const aThreadCount: Integer);
+@@ -148,6 +200,7 @@ constructor TLThreadedEventer.Create(const aThreadCount: Integer);
  begin
    inherited Create;
  
@@ -9075,19 +9617,21 @@ index a2e5704..38a981b 100644
    FTimeout := 50; // default, good enough
    SetThreadCount(aThreadCount);
  end;
-@@ -167,34 +217,119 @@ begin
-         FWorkThread[i].Quit := True;
+@@ -162,39 +215,141 @@ var
+   i: Integer;
+ begin
+   if FThreadsCreated then begin
+-    for i := 0 to FThreadCount - 1 do // tell them all to quit at once, so we wait max DEF_TIMEOUT ms
+-      if FWorkThread[i].Working then
+-        FWorkThread[i].Quit := True;
++    EndThreads;
++    for i := 0 to FThreadCount - 1 do
++      while FWorkThread[i].FNew.Count > 0 do
++        TLHandle(FWorkThread[i].FNew[0]).Free;
  
      for i := 0 to FThreadCount - 1 do begin
 -      FWorkThread[i].WaitFor;
 -      FWorkThread[i].Free;
-+      if FWorkThread[i].ThreadID <> GetCurrentThreadId then
-+        FWorkThread[i].WaitFor;
-+      while FWorkThread[i].FNew.Count > 0 do
-+        TLHandle(FWorkThread[i].FNew[0]).Free;
-+    end;
-+
-+    for i := 0 to FThreadCount - 1 do begin
 +      FWorkThread[i].FOwner := nil;
 +      // arti-studio: an event has freed the last connection. This thread cannot wait for itself.
 +      if FWorkThread[i].ThreadID = GetCurrentThreadId then
@@ -9102,28 +9646,30 @@ index a2e5704..38a981b 100644
  end;
  
 -function TLThreadedEventer.AddHandle(aHandle: TLHandle): Boolean;
-+// arti-studio: TakeHandles looks at Dispose, and the list of closed handles knows no lock
-+procedure TLThreadedEventer.HandleDispose(aHandle: TLHandle);
-+begin
-+
-+end;
-+
-+// arti-studio: one that no thread has taken over yet
-+procedure TLThreadedEventer.InternalUnplugHandle(aHandle: TLHandle);
++// arti-studio: waits for them, apart from the one that calls this in an event. That one ends after the event.
++procedure TLThreadedEventer.EndThreads;
  var
 -  i, j, c: Integer;
 +  i: Integer;
++begin
++  if FThreadsEnded then // nobody can wait twice for a thread
++    Exit;
++  FThreadsEnded := True;
++  for i := 0 to High(FWorkThread) do // tell them all to quit at once, so we wait max DEF_TIMEOUT ms
++    if FWorkThread[i].Working then
++      FWorkThread[i].Quit := True;
++  for i := 0 to High(FWorkThread) do
++    if FWorkThread[i].ThreadID <> GetCurrentThreadId then
++      FWorkThread[i].WaitFor;
++end;
++
++// arti-studio: a connection that goes away calls this, as the threads work with its sockets
++procedure TLThreadedEventer.StopThreads;
  begin
 -  if not FThreadsCreated then
 -    CreateWorkThreads(BestEventerClass);
-+  FLock.Enter;
-+  try
-+    for i := 0 to High(FWorkThread) do
-+      FWorkThread[i].FNew.Remove(aHandle);
-+    inherited InternalUnplugHandle(aHandle);
-+  finally
-+    FLock.Leave;
-+  end;
++  if FReferences <= 1 then
++    EndThreads;
 +end;
  
 -  if aHandle is TLSocket then
@@ -9136,6 +9682,27 @@ index a2e5704..38a981b 100644
 -    if FWorkThread[i].Eventer.Count < c then begin
 -      c := FWorkThread[i].Eventer.Count;
 -      j := i;
++// arti-studio: TakeHandles looks at Dispose, and the list of closed handles knows no lock
++procedure TLThreadedEventer.HandleDispose(aHandle: TLHandle);
++begin
++
++end;
++
++// arti-studio: one that no thread has taken over yet
++procedure TLThreadedEventer.InternalUnplugHandle(aHandle: TLHandle);
++var
++  i: Integer;
++begin
++  FLock.Enter;
++  try
++    for i := 0 to High(FWorkThread) do
++      FWorkThread[i].FNew.Remove(aHandle);
++    inherited InternalUnplugHandle(aHandle);
++  finally
++    FLock.Leave;
++  end;
++end;
++
 +// arti-studio: a handle changes the eventer while nobody else can add it. What calls the program or
 +// needs the lock of TLHandle.Free comes after the lock.
 +procedure TLThreadedEventer.TakeHandles(aThread: TLWorkThread);
@@ -9214,7 +9781,7 @@ index a2e5704..38a981b 100644
  
  function TLThreadedEventer.CallAction: Boolean;
 diff --git a/src/lwebserver.pp b/src/lwebserver.pp
-index d53de27..784b4bc 100644
+index d53de27..0285620 100644
 --- a/src/lwebserver.pp
 +++ b/src/lwebserver.pp
 @@ -30,7 +30,7 @@ interface
@@ -9278,19 +9845,33 @@ index d53de27..784b4bc 100644
      procedure DoneInput; override;
      function  HandleInput(ABuffer: pchar; ASize: integer): integer; override;
      procedure CGIOutputError; override;
-@@ -115,7 +125,11 @@ type
+@@ -115,7 +125,16 @@ type
    TFastCGIOutput = class(TCGIOutput)
    protected
      FRequest: TLFastCGIRequest;
+-
 +    FWaitsFor: TPHPFastCGIHandler; // arti-studio: until it has a request for this one
 +    FNextWaiting: TFastCGIOutput;
 +    FInputDone: boolean;           // arti-studio: while it waited
- 
++    FHandler: TPHPFastCGIHandler;  // arti-studio: nil when it has gone
++    FPrevOpen: TFastCGIOutput;
++    FNextOpen: TFastCGIOutput;
++
 +    procedure BeginRequest(ARequest: TLFastCGIRequest);
++    procedure DropRequest;
++    procedure HandlerGone;
      procedure AddEnvironment(const AName, AValue: string); override;
      procedure CGIOutputError; override;
      procedure DoneInput; override;
-@@ -206,7 +220,14 @@ type
+@@ -138,6 +157,7 @@ type
+   TCGIHandler = class(TURIHandler)
+   protected
+     function HandleURI(ASocket: TLHTTPServerSocket): TOutputItem; override;
++    function TakesFile(const ARoot, AFileName: string): boolean; override;
+   public
+     FCGIRoot: string;
+     FEnvPath: string;
+@@ -206,7 +226,17 @@ type
    protected
      FPool: TLFastCGIPool;
      FEnvPath: string;
@@ -9299,14 +9880,17 @@ index d53de27..784b4bc 100644
 +    FWaitingCount: integer;
 +    FWaitingMax: integer;
 +    FBeginning: boolean;
++    FOpen: TFastCGIOutput; // arti-studio: the first of all pages, also of those that wait
 +
++    procedure AddOpen(AOutput: TFastCGIOutput);
 +    procedure AddWaiting(AOutput: TFastCGIOutput);
 +    procedure PoolFree(Sender: TObject);
++    procedure RemoveOpen(AOutput: TFastCGIOutput);
 +    procedure RemoveWaiting(AOutput: TFastCGIOutput);
      function  GetAppEnv: string;
      function  GetAppName: string;
      function  GetHost: string;
-@@ -228,6 +249,9 @@ type
+@@ -228,6 +258,9 @@ type
      property Host: string read GetHost write SetHost;
      property Pool: TLFastCGIPool read FPool;
      property Port: integer read GetPort write SetPort;
@@ -9316,7 +9900,7 @@ index d53de27..784b4bc 100644
    end;
  
    { Forms }
-@@ -246,6 +270,7 @@ type
+@@ -246,6 +279,7 @@ type
      FOnExtraHeaders: TNotifyEvent;
      FOnFillBuffer: TFillBufferEvent;
      FHandleInput: THandleInputMethod;
@@ -9324,16 +9908,16 @@ index d53de27..784b4bc 100644
  
      procedure DoneInput; override;
      function  FillBuffer: TWriteBlockStatus; override;
-@@ -287,7 +312,7 @@ var
+@@ -287,7 +321,7 @@ var
  implementation
  
  uses
 -  lstrbuffer;
-+  sockets {$ifdef UNIX}, lspawnfcgi{$endif};
++  sockets, lcommon {$ifdef UNIX}, lspawnfcgi{$endif};
  
  { Example handlers }
  
-@@ -331,9 +356,13 @@ begin
+@@ -331,13 +365,55 @@ begin
        lOutput.FScriptName := Copy(lExecPath, Length(FCGIRoot),
          Length(lExecPath)-Length(FCGIRoot)+1);
        lOutput.StartRequest;
@@ -9349,7 +9933,49 @@ index d53de27..784b4bc 100644
    end else
      Result := nil;
  end;
-@@ -392,15 +421,23 @@ begin
+ 
++// arti-studio: './cgi/a', 'cgi\a' and '%2Fcgi/a' do not begin with the prefix, and neither do 'CGI/a'
++// where that is the same, a link to the folder, or its short name on Windows. So the system is asked
++// which folder it is.
++function TCGIHandler.TakesFile(const ARoot, AFileName: string): boolean;
++var
++  lFolder, lName: string;
++  lFolderID, lPrefixID, lID: TFileID;
++  lHasPrefix: boolean;
++  I: integer;
++
++  function Same(const A, B: TFileID): boolean;
++  begin
++    Result := (A.Number = B.Number) and (A.Device = B.Device);
++  end;
++
++begin
++  Result := false;
++  lFolder := ARoot+FScriptPathPrefix;
++  DoDirSeparators(lFolder);
++  lHasPrefix := GetFileID(lFolder, lPrefixID);
++  { the prefix may end with the beginning of a name }
++  I := LastDelimiter(PathDelim, lFolder);
++  lName := Copy(lFolder, I+1, Length(lFolder));
++  SetLength(lFolder, I);
++  if not GetFileID(lFolder, lFolderID) then exit;
++  for I := Length(ARoot) to Length(AFileName) do
++    if (I = Length(AFileName)) or (AFileName[I] in AllowDirectorySeparators) then
++    begin
++      if not GetFileID(Copy(AFileName, 1, I), lID) then continue;
++      if lHasPrefix and Same(lID, lPrefixID) then
++        exit(true);
++      if Same(lID, lFolderID)
++        and ({$if defined(WINDOWS) or defined(DARWIN)}StrLIComp{$else}StrLComp{$endif}
++          (pchar(AFileName)+I, pchar(lName), Length(lName)) = 0) then
++        exit(true);
++    end;
++end;
++
+ constructor TFileHandler.Create;
+ begin
+   inherited;
+@@ -392,15 +468,23 @@ begin
        if lFileOutput.Open(ARequest.Document) then
        begin
          lRespInfo^.Status := hsOK;
@@ -9376,7 +10002,18 @@ index d53de27..784b4bc 100644
      end;
    end;
  end;
-@@ -475,7 +512,8 @@ function TPHPCGIHandler.HandleDocument(const ARequest: TDocumentRequest): TOutpu
+@@ -449,6 +533,10 @@ begin
+     { requested a directory, but no source to show }
+     if not lDirIndexFound then exit;
+   end;
++  // arti-studio: another way to write the address of a script showed its source
++  if TLHTTPServer(ASocket.Creator).FileIsTaken(Self, ASocket,
++      IncludeTrailingPathDelimiter(DocumentRoot), lDocRequest.Document) then
++    exit;
+ 
+   lHandler := FDocHandlerList;
+   while lHandler <> nil do
+@@ -475,7 +563,8 @@ function TPHPCGIHandler.HandleDocument(const ARequest: TDocumentRequest): TOutpu
  var
    lOutput: TSimpleCGIOutput;
  begin
@@ -9386,7 +10023,7 @@ index d53de27..784b4bc 100644
    begin
      lOutput := TSimpleCGIOutput.Create(ARequest.Socket);
      lOutput.FDocumentRoot := FFileHandler.DocumentRoot;
-@@ -498,14 +536,80 @@ constructor TPHPFastCGIHandler.Create;
+@@ -498,14 +587,111 @@ constructor TPHPFastCGIHandler.Create;
  begin
    inherited;
    FPool := TLFastCGIPool.Create;
@@ -9395,13 +10032,44 @@ index d53de27..784b4bc 100644
  end;
  
  destructor TPHPFastCGIHandler.Destroy;
++var
++  lOutput: TFastCGIOutput;
  begin
    inherited;
 +  while FWaiting <> nil do
 +    RemoveWaiting(FWaiting);
++  // arti-studio: the pages went on with requests that are freed here
++  while FOpen <> nil do
++  begin
++    lOutput := FOpen;
++    RemoveOpen(lOutput);
++    lOutput.HandlerGone;
++  end;
    FPool.Free;
  end;
  
++procedure TPHPFastCGIHandler.AddOpen(AOutput: TFastCGIOutput);
++begin
++  AOutput.FHandler := Self;
++  AOutput.FNextOpen := FOpen;
++  if FOpen <> nil then
++    FOpen.FPrevOpen := AOutput;
++  FOpen := AOutput;
++end;
++
++procedure TPHPFastCGIHandler.RemoveOpen(AOutput: TFastCGIOutput);
++begin
++  if FOpen = AOutput then
++    FOpen := AOutput.FNextOpen
++  else
++    AOutput.FPrevOpen.FNextOpen := AOutput.FNextOpen;
++  if AOutput.FNextOpen <> nil then
++    AOutput.FNextOpen.FPrevOpen := AOutput.FPrevOpen;
++  AOutput.FPrevOpen := nil;
++  AOutput.FNextOpen := nil;
++  AOutput.FHandler := nil;
++end;
++
 +procedure TPHPFastCGIHandler.AddWaiting(AOutput: TFastCGIOutput);
 +var
 +  lLast: TFastCGIOutput;
@@ -9467,7 +10135,7 @@ index d53de27..784b4bc 100644
  function  TPHPFastCGIHandler.GetAppEnv: string;
  begin
    Result := FPool.AppEnv;
-@@ -556,10 +660,15 @@ var
+@@ -556,24 +742,34 @@ var
    lOutput: TFastCGIOutput;
    fcgiRequest: TLFastCGIRequest;
  begin
@@ -9485,8 +10153,9 @@ index d53de27..784b4bc 100644
 +    if (fcgiRequest <> nil) or (FWaitingCount < FWaitingMax) then
      begin
        lOutput := TFastCGIOutput.Create(ARequest.Socket);
++      AddOpen(lOutput);
        lOutput.FDocumentRoot := FFileHandler.DocumentRoot;
-@@ -567,13 +676,17 @@ begin
+       lOutput.FScriptName := ARequest.URIPath;
        lOutput.FScriptFileName := ARequest.Document;
        lOutput.FExtraPath := ARequest.ExtraPath;
        lOutput.FEnvPath := FEnvPath;
@@ -9507,7 +10176,7 @@ index d53de27..784b4bc 100644
        Result := nil;
      end;
    end else
-@@ -592,24 +705,34 @@ destructor TFileOutput.Destroy;
+@@ -592,24 +788,34 @@ destructor TFileOutput.Destroy;
  begin
    inherited;
  
@@ -9549,7 +10218,7 @@ index d53de27..784b4bc 100644
  end;
  
  function TFileOutput.FillBuffer: TWriteBlockStatus;
-@@ -618,20 +741,21 @@ var
+@@ -618,20 +824,21 @@ var
  begin
    if FEof then
      exit(wsDone);
@@ -9576,16 +10245,16 @@ index d53de27..784b4bc 100644
  end;
  
  destructor TCGIOutput.Destroy;
-@@ -651,6 +775,8 @@ end;
+@@ -651,6 +858,8 @@ end;
  procedure TCGIOutput.StartRequest;
  var
    lServerSocket: TLHTTPServerSocket;
-+  lAddress: TInetSockAddr;
++  lAddress: TLSocketAddress;
 +  lAddressSize: TSockLen;
    tempStr: string;
  begin
    lServerSocket := TLHTTPServerSocket(FSocket);
-@@ -678,7 +804,10 @@ begin
+@@ -678,7 +887,10 @@ begin
    AddHTTPParam('CONTENT_LENGTH', hpContentLength);
  
    AddEnvironment('REMOTE_ADDR', FSocket.PeerAddress);
@@ -9593,11 +10262,11 @@ index d53de27..784b4bc 100644
 +  // arti-studio: the port of the visitor, as the system gives it
 +  lAddressSize := sizeof(lAddress);
 +  if fpGetPeerName(FSocket.Handle, @lAddress, @lAddressSize) = 0 then
-+    AddEnvironment('REMOTE_PORT', IntToStr(ntohs(lAddress.sin_port)));
++    AddEnvironment('REMOTE_PORT', IntToStr(ntohs(lAddress.IPv4.sin_port)));
  
    { used when user has authenticated in some way to server }
  //  AddEnvironment('AUTH_TYPE='+...);
-@@ -701,9 +830,9 @@ end;
+@@ -701,9 +913,9 @@ end;
  
  function  TCGIOutput.ParseHeaders: boolean;
  var
@@ -9610,7 +10279,7 @@ index d53de27..784b4bc 100644
    pLineEnd, pNextLine, pValue: pchar;
    lServerSocket: TLHTTPServerSocket;
  
-@@ -727,30 +856,45 @@ begin
+@@ -727,30 +939,45 @@ begin
      begin
        { empty line signals end of headers }
        FParsingHeaders := false;
@@ -9667,7 +10336,7 @@ index d53de27..784b4bc 100644
      end else
      if StrIComp(FParsePos, 'Status') = 0 then
      begin
-@@ -759,16 +903,25 @@ begin
+@@ -759,16 +986,25 @@ begin
        if iEnd <> -1 then
          pValue[iEnd] := #0;
        Val(pValue, lStatus, lCode);
@@ -9698,7 +10367,7 @@ index d53de27..784b4bc 100644
          break;
        lServerSocket.FHeaderOut.ContentLength := lLength;
      end else
-@@ -784,6 +937,7 @@ begin
+@@ -784,6 +1020,7 @@ begin
  
    { error happened }
    lServerSocket.FResponseInfo.Status := hsInternalError;
@@ -9706,7 +10375,16 @@ index d53de27..784b4bc 100644
    exit(true);
  end;
  
-@@ -829,8 +983,12 @@ begin
+@@ -806,6 +1043,8 @@ end;
+ 
+ procedure TCGIOutput.WriteCGIBlock;
+ begin
++  // arti-studio: nobody waits for it, and the server may be gone as well
++  if not FSocket.Connected then exit;
+   { CGI process has output pending, we can write a block to socket }
+   if FParsingHeaders then
+   begin
+@@ -829,8 +1068,12 @@ begin
    FProcess := TLProcess.Create(nil);
    FProcess.Options := FProcess.Options + [poUsePipes];
    FProcess.OnNeedInput := @CGIProcNeedInput;
@@ -9719,7 +10397,7 @@ index d53de27..784b4bc 100644
  end;
  
  destructor TSimpleCGIOutput.Destroy;
-@@ -841,12 +999,30 @@ end;
+@@ -841,12 +1084,30 @@ end;
  
  function TSimpleCGIOutput.WriteCGIData: TWriteBlockStatus;
  var
@@ -9754,7 +10432,7 @@ index d53de27..784b4bc 100644
  end;
  
  procedure TSimpleCGIOutput.AddEnvironment(const AName, AValue: string);
-@@ -857,24 +1033,64 @@ end;
+@@ -857,24 +1118,64 @@ end;
  procedure TSimpleCGIOutput.DoneInput;
  begin
    FProcess.CloseInput;
@@ -9825,7 +10503,7 @@ index d53de27..784b4bc 100644
  
  procedure TSimpleCGIOutput.CGIOutputError;
  var
-@@ -890,12 +1106,28 @@ end;
+@@ -890,12 +1191,28 @@ end;
  procedure TSimpleCGIOutput.CGIProcNeedInput(AHandle: TLHandle);
  begin
    FProcess.InputEvent.IgnoreWrite := true;
@@ -9856,7 +10534,7 @@ index d53de27..784b4bc 100644
  end;
  
  procedure TSimpleCGIOutput.CGIProcHasStderr(AHandle: TLHandle);
-@@ -903,9 +1135,13 @@ var
+@@ -903,9 +1220,13 @@ var
    lBuf: array[0..1023] of char;
    lRead: integer;
  begin
@@ -9872,16 +10550,58 @@ index d53de27..784b4bc 100644
  end;
  
  { TFastCGIOutput }
-@@ -917,6 +1153,8 @@ end;
+@@ -917,17 +1238,42 @@ end;
  
  destructor TFastCGIOutput.Destroy;
  begin
+-  if FRequest <> nil then
+-  begin
+-    FRequest.OnInput := nil;
+-    FRequest.OnOutput := nil;
+-    FRequest.OnStderr := nil;
+-    FRequest.OnEndRequest := nil;
+-    FRequest.AbortRequest;
+-  end;
 +  if FWaitsFor <> nil then
 +    FWaitsFor.RemoveWaiting(Self);
-   if FRequest <> nil then
-   begin
-     FRequest.OnInput := nil;
-@@ -940,28 +1178,63 @@ end;
++  if FHandler <> nil then
++    FHandler.RemoveOpen(Self);
++  DropRequest;
+   inherited;
+ end;
+ 
++procedure TFastCGIOutput.DropRequest;
++var
++  lRequest: TLFastCGIRequest;
++begin
++  if FRequest = nil then exit;
++  lRequest := FRequest;
++  FRequest := nil;
++  lRequest.OnInput := nil;
++  lRequest.OnOutput := nil;
++  lRequest.OnStderr := nil;
++  lRequest.OnEndRequest := nil;
++  lRequest.AbortRequest;
++end;
++
++// arti-studio: nobody answers anymore, and a part of the page must not look like the whole one. The
++// connection ends, as the next request could be one for the same handler.
++procedure TFastCGIOutput.HandlerGone;
++begin
++  EnterEvent;
++  try
++    DropRequest;
++    if FSocket.Connected then
++      FSocket.Disconnect;
++  finally
++    EventDone;
++  end;
++end;
++
+ procedure TFastCGIOutput.AddEnvironment(const AName, AValue: string);
+ begin
+   FRequest.SendParam(AName, AValue);
+@@ -940,28 +1286,63 @@ end;
  
  procedure TFastCGIOutput.DoneInput;
  begin
@@ -9953,7 +10673,7 @@ index d53de27..784b4bc 100644
  end;
  
  procedure TFastCGIOutput.RequestHasStderr(ARequest: TLFastCGIRequest);
-@@ -969,23 +1242,40 @@ var
+@@ -969,23 +1350,40 @@ var
    lBuf: array[0..1023] of char;
    lRead: integer;
  begin
@@ -9999,7 +10719,7 @@ index d53de27..784b4bc 100644
    Inc(FReadPos, lRead);
    Result := InputBufferEmptyToWriteStatus[lRead = 0];
  end;
-@@ -1016,6 +1306,7 @@ constructor TFormOutput.Create(ASocket: TLHTTPSocket);
+@@ -1016,6 +1414,7 @@ constructor TFormOutput.Create(ASocket: TLHTTPSocket);
  begin
    inherited;
    FRequestVars := TStringList.Create;
@@ -10007,7 +10727,7 @@ index d53de27..784b4bc 100644
  end;
  
  destructor TFormOutput.Destroy;
-@@ -1030,6 +1321,7 @@ begin
+@@ -1030,6 +1429,7 @@ begin
      FRequestVars.Objects[I] := nil;
    end;
    FRequestVars.Free;
@@ -10015,7 +10735,7 @@ index d53de27..784b4bc 100644
    inherited;
  end;
  
-@@ -1062,7 +1354,8 @@ begin
+@@ -1062,7 +1462,8 @@ begin
        setlength(strName, sep-varname);
        move(varname[0], strName[1], sep-varname);
        setlength(strValue, next-sep-1);
@@ -10025,7 +10745,7 @@ index d53de27..784b4bc 100644
        i := FRequestVars.Add(strName);
        tmpObj := nil;
        string(tmpObj) := strValue;
-@@ -1075,14 +1368,30 @@ end;
+@@ -1075,14 +1476,30 @@ end;
  
  procedure TFormOutput.DoneInput;
  begin
@@ -10058,7 +10778,7 @@ index d53de27..784b4bc 100644
  end;
  
  procedure TFormOutput.ParseMultipartHeader(ABuffer, ALineEnd: pchar);
-@@ -1199,7 +1508,7 @@ var
+@@ -1199,7 +1616,7 @@ var
  begin
    headers := @TLHTTPServerSocket(FSocket).FHeaderOut.ExtraHeaders;
    AppendString(headers^, 'Set-Cookie: ' + HTTPEncode(AName) + '=' + HTTPEncode(AValue));
@@ -10067,7 +10787,7 @@ index d53de27..784b4bc 100644
    if Length(ADomain) > 0 then
    begin
      AppendString(headers^, ';domain=');
-@@ -1246,7 +1555,11 @@ begin
+@@ -1246,7 +1663,11 @@ begin
    newFormOutput.AddVariables(ASocket.FRequestInfo.QueryParams, -1, URIParamSepChar);
    newFormOutput.AddVariables(ASocket.Parameters[hpCookie], -1, CookieSepChar);
    contentType := TLHTTPServerSocket(ASocket).Parameters[hpContentType];

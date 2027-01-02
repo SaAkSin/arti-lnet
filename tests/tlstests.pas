@@ -501,6 +501,85 @@ begin
   Once(True);
 end;
 
+type
+  { Reads once, pauses, and says that nothing more comes }
+  TEnder = class
+    Peer: TPeer;
+    Text: string;
+    Gone: Integer;
+    procedure Receive(Socket: TLSocket);
+    procedure Disconnect(Socket: TLSocket);
+  end;
+
+procedure TEnder.Receive(Socket: TLSocket);
+var
+  s: string;
+begin
+  if Socket.GetMessage(s) > 0 then
+  begin
+    Text := Text + s;
+    Socket.IgnoreRead := True;
+    Peer.Tcp.Disconnect(False);
+  end;
+end;
+
+procedure TEnder.Disconnect(Socket: TLSocket);
+begin
+  Inc(Gone);
+end;
+
+{ Disconnect(False) ends a pause, or nobody would hear that the other side has closed. }
+procedure TestPauseEnds;
+var
+  Server: TPeer;
+  Client: TCaller;
+  Its, Mine: TLSSLSession;
+  Ender: TEnder;
+begin
+  { The rest of a record waits in OpenSSL. }
+  OpenPair(Server, Client, Its, Mine);
+  Client.Piece := 1000;
+  Client.PauseAt := Client.Reads + 3;
+  Server.Say(Pattern(5000));
+  while Going(Length(Client.Got) >= 3000) do;
+  Settle(5);
+  CheckEquals(3000, Length(Client.Got), 'it pauses');
+  Client.Tcp.Iterator.Disconnect(False);
+  while Going((Client.Closed = 1) and (Server.Closed = 1)) do;
+  CheckEquals(1, Client.Closed, 'the client has gone');
+  Check(Client.Got = Pattern(5000), 'all of it has come');
+  CheckEquals('', Client.LastError + Server.LastError, 'no errors');
+  ClosePair(Server, Client, Its, Mine);
+
+  { A server pauses and ends in OnReceive. }
+  OpenPair(Server, Client, Its, Mine);
+  Ender := TEnder.Create;
+  Ender.Peer := Server;
+  Server.Tcp.OnReceive := Ender.Receive;
+  Server.Tcp.OnDisconnect := Ender.Disconnect;
+  Client.Tcp.SendMessage('request');
+  while Going((Client.Closed = 1) and (Ender.Gone = 1)) do;
+  CheckEquals(1, Ender.Gone, 'the server has gone');
+  CheckEquals('request', Ender.Text, 'what it has read');
+  CheckEquals('', Client.LastError + Server.LastError, 'no errors');
+  ClosePair(Server, Client, Its, Mine);
+  Ender.Free;
+
+  { Disconnect(True) does not wait for the other side any more. }
+  OpenPair(Server, Client, Its, Mine);
+  Settle(5);
+  Client.Tcp.Iterator.IgnoreRead := True;
+  Server.Tcp.Disconnect(False);
+  Settle(5);
+  CheckEquals(0, Server.Closed, 'it waits');
+  Server.Tcp.Disconnect(True);
+  Client.Tcp.Iterator.IgnoreRead := False;
+  while Going(Client.Closed = 1) do;
+  CheckEquals(1, Client.Closed, 'the other side hears of it');
+  CheckEquals(0, Server.Closed, 'without OnDisconnect');
+  ClosePair(Server, Client, Its, Mine);
+end;
+
 { After Disconnect(False), TLS says that nothing more comes. When there is no room for that, it comes later. }
 procedure TestFull;
 const
@@ -744,6 +823,7 @@ begin
   RunOne('tls: status', TestStatus);
   RunOne('tls: half closed', TestHalfClosed);
   RunOne('tls: last words', TestLastWords);
+  RunOne('tls: pause at the end', TestPauseEnds);
   RunOne('tls: no room at the end', TestFull);
   RunOne('tls: quit', TestQuit);
   RunOne('tls: starttls', TestStartTls);
