@@ -61,6 +61,7 @@ type
     Next: string;       // asks for this when an answer is done
     Take: Integer;      // so many bytes at most at a time, 0 for all
     Stops: Boolean;     // closes the connection when a part of the answer comes
+    Quits: Boolean;     // the same when an answer is done
     Failed: TLHTTPClientError;
     Status: TLHTTPStatus;
     constructor Create(APort: Word);
@@ -270,6 +271,7 @@ var
 begin
   Log := Log + 'done' + IntToStr(Socket.ResponseStatusCode) + ' ';
   Status := Socket.ResponseStatus;
+  if Quits then Http.Disconnect;
   if Next = '' then Exit;
   URI := Next;
   Next := '';
@@ -285,6 +287,8 @@ end;
 procedure TClient.Error(const Text: string; Socket: TLSocket);
 begin
   Log := Log + 'error ';
+  if Socket <> nil then
+    Failed := TLHTTPClientSocket(Socket).Error;
 end;
 
 { The common things }
@@ -1617,6 +1621,63 @@ begin
     WaitLog(Client, 'disconnect');
     CheckEquals('headers done200 error disconnect ', Client.Log, 'one of two');
     Check(Client.Failed = ceIncompleteResponse, 'the other one is missing');
+  finally
+    Client.Free;
+    Web.Free;
+  end;
+  { The same when OnDoneInput asks for another one, which opens a new connection. At first the server says that it
+    closes, and then it only closes. }
+  for I := 1 to 2 do
+  begin
+    Web := TEnd.Listen;
+    Client := TClient.Create(Web.Port);
+    try
+      Client.Ask('/1');
+      Check(WaitFor(Web, '/1'), 'one');
+      Client.Ask('/2');
+      Check(WaitFor(Web, '/2'), 'two');
+      Client.Next := '/3';
+      if I = 1 then
+        Web.Send(Ok + 'Connection: close' + CRLF + Two)
+      else
+        Web.SendAndClose(Ok + CRLF + 'up to the end');
+      Check(WaitFor(Web, '/3'), 'three');
+      CheckEquals('headers done200 error ', Client.Log, 'the one in between is lost');
+      Check(Client.Failed = ceIncompleteResponse, 'why');
+      CheckEquals(1, Client.Http.PendingResponses, 'the new one is missing');
+      Web.Send(Ok + Two);
+      Check(WaitLog(Client, 'error headers done200'), 'the answer to the new one');
+      CheckEquals(0, Client.Http.PendingResponses, 'none is missing at the end');
+    finally
+      Client.Free;
+      Web.Free;
+    end;
+  end;
+  { It is no error when the program does not want the others anymore. }
+  Web := TEnd.Listen;
+  Client := TClient.Create(Web.Port);
+  try
+    Client.Ask('/1');
+    Check(WaitFor(Web, '/1'), 'one');
+    Client.Ask('/2');
+    Check(WaitFor(Web, '/2'), 'two');
+    Client.Quits := True;
+    Web.Send(Ok + 'Connection: close' + CRLF + Two);
+    Check(WaitLog(Client, 'done200'), 'the first answer');
+    Settle;
+    CheckEquals('headers done200 ', Client.Log, 'the program has ended it in OnDoneInput');
+    { It ends the connection, but waits for the other side. }
+    Client.Quits := False;
+    Client.Log := '';
+    Web.Got := '';
+    Web.Closes := 0;
+    Client.Ask('/4');
+    Check(WaitFor(Web, '/4'), 'a request on a new connection');
+    Client.Http.Disconnect(False);
+    Web.Send(Ok + Two + Ok + Two);
+    Check(WaitClosed(Web), 'the server notices it');
+    Settle;
+    CheckEquals('disconnect ', Client.Log, 'the program has ended it with Disconnect(False)');
   finally
     Client.Free;
     Web.Free;

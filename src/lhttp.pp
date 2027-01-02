@@ -1328,7 +1328,8 @@ end;
 function TLHTTPSocket.DoGet(out aData; const aSize: integer): integer;
 begin
   Result := inherited DoGet(aData, aSize);
-  if Result = 0 then
+  // arti-studio: after Disconnect(False) this is what the program has waited for
+  if (Result = 0) and (FConnectionStatus = scConnected) then
     FInputEnded := true;
 end;
 
@@ -2504,6 +2505,15 @@ begin
     Disconnect;
   end;
   TLHTTPClient(FCreator).DoDoneInput(Self);
+  // arti-studio: SendRequest has opened another connection in the event, so DisconnectEvent does
+  // not come anymore. It does not tell of the other requests of this one.
+  if Freeing and (FClosed or FInputEnded) and (Length(FMethods) > 0)
+    and (FConnection <> nil) and (FConnection.Iterator <> nil) then
+  begin
+    FMethods := nil;
+    FError := ceIncompleteResponse;
+    LogError(HTTPClientErrorTexts[FError], 0);
+  end;
 end;
 
 function TLHTTPClientSocket.NextInput: boolean;
