@@ -318,7 +318,7 @@ begin
   end;
 
   {$ifdef DARWIN}
-  // arti-studio: here the socket keeps SIGPIPE away. One that was accepted does not have it from the listening one.
+  // arti-studio: here the socket keeps SIGPIPE away. lNet sets it for connecting and listening, not for accepted ones.
   Arg := 1;
   fpsetsockopt(FHandle, SOL_SOCKET, SO_NOSIGPIPE, @Arg, SizeOf(Arg));
   {$endif}
