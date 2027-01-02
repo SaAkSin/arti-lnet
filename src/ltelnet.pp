@@ -307,7 +307,7 @@ begin
       Inc(i);
       if s[i] = TS_IAC then begin
         Insert(TS_IAC, s, i);
-        Inc(i, 2);
+        Inc(i);
       end;
     end;
 end;
@@ -318,15 +318,22 @@ var
 begin
   Result := 0;
   for i := 1 to Length(msg) do
-    if (FStack.ItemIndex > 0) or (msg[i] = TS_IAC) then begin
-      if msg[i] = TS_GA then
-        FStack.Clear
-      else
+    if FStack.ItemIndex = 0 then begin
+      if msg[i] = TS_IAC then
         FStack.Push(msg[i])
-    end else begin
-      FOutput.WriteByte(Byte(msg[i]));
-      Inc(Result);
-    end;
+      else begin
+        FOutput.WriteByte(Byte(msg[i]));
+        Inc(Result);
+      end;
+    end else if (FStack.ItemIndex = 1) and not (msg[i] in [TS_SB..TS_DONT]) then begin
+      // arti-studio: only these have an option after them. Two TS_IAC are one of the text, the others end here.
+      FStack.Clear;
+      if msg[i] = TS_IAC then begin
+        FOutput.WriteByte(Byte(TS_IAC));
+        Inc(Result);
+      end;
+    end else
+      FStack.Push(msg[i]);
 end;
 
 procedure TLTelnet.OnCs(aSocket: TLSocket);
@@ -343,7 +350,8 @@ begin
   end;
   
   if FBufferEnd - FBufferIndex < FBufferIndex then begin // if we can move the "right" side of the buffer back to the left
-    Move(FBuffer[FBufferIndex], FBuffer[0], FBufferEnd - FBufferIndex);
+    if FBufferEnd > FBufferIndex then
+      Move(FBuffer[FBufferIndex], FBuffer[0], FBufferEnd - FBufferIndex);
     FBufferEnd := FBufferEnd - FBufferIndex;
     FBufferIndex := 0;
   end;
@@ -492,19 +500,35 @@ end;
 
 function TLTelnetClient.Connect(const anAddress: string; const aPort: Word; const AIntf: string): Boolean;
 begin
+  // arti-studio: nothing that was meant for another server, and no half command of it
+  FBufferIndex := 0;
+  FBufferEnd := 0;
+  FStack.Clear;
+  FActiveOpts := [];
   Result := FConnection.Connect(anAddress, aPort, AIntf);
 end;
 
 function TLTelnetClient.Connect: Boolean;
 begin
-  Result  :=  FConnection.Connect(FHost, FPort);
+  Result  :=  Connect(FHost, FPort);
 end;
 
 function TLTelnetClient.Get(out aData; const aSize: Integer; aSocket: TLSocket): Integer;
+var
+  Rest: Integer;
 begin
+  Result := 0;
+  if (aSize <= 0) or (FOutput.Size = 0) then
+    Exit;
+
+  // arti-studio: new text comes at the end, so the position has to be there again afterwards
+  FOutput.Position := 0;
   Result := FOutput.Read(aData, aSize);
-  if FOutput.Position = FOutput.Size then
-    FOutput.Clear;
+  Rest := FOutput.Size - Result;
+  if Rest > 0 then
+    Move(PChar(FOutput.Memory)[Result], FOutput.Memory^, Rest);
+  FOutput.Size := Rest;
+  FOutput.Position := Rest;
 end;
 
 function TLTelnetClient.GetMessage(out msg: string; aSocket: TLSocket): Integer;
@@ -531,9 +555,9 @@ begin
   if aSize > 0 then begin
     SetLength(Tmp, aSize);
     Move(aData, PChar(Tmp)^, aSize);
-    DoubleIAC(Tmp);
     if LocalEcho and (not OptionIsSet(TS_ECHO)) and (not OptionIsSet(TS_HYI)) then
       FOutput.Write(PChar(Tmp)^, Length(Tmp));
+    DoubleIAC(Tmp);
       
     AddToBuffer(Tmp);
     OnCs(nil);
