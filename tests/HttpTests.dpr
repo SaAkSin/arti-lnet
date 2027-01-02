@@ -2960,6 +2960,75 @@ begin
   {$endif}
 end;
 
+{ The program frees the server and what belongs to it while there are visitors, in any order, also in an event. }
+procedure FreeAll(Mine, Its: TLSession);
+var
+  Server: TAppServer;
+  Peers: TPeers;
+  Last: TEnd;
+  I, Round: Integer;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  SaveText(Dir + 'root' + PathDelim + 'small.txt', 'small');
+  for Round := 1 to 12 do
+  begin
+    Fresh;
+    Server := TAppServer.Create(Its);
+    Last := nil;
+    FillChar(Peers, SizeOf(Peers), 0);
+    try
+      Visit(Server, Mine, Peers, 1 + Round mod 3);
+      case (Round - 1) div 3 of
+        0: FreeAndNil(Server.Http);
+        1:
+        begin
+          Server.FreeHandlers;
+          { The pages of the program end, although the server goes on. }
+          for I := 0 to 3 do
+          begin
+            Peers[I].Pause(False);
+            Check(WaitClosed(Peers[I]), 'his page ends with the handler');
+          end;
+        end;
+      else
+        Last := TEnd.Connect(Server.Port, Mine);
+        Settle(20);
+        Server.Act := 'all';
+        if Round > 9 then
+          Server.Act := 'server';
+        Last.Send(Request('GET /small.txt'));
+        { What the programs answer comes at the same time. }
+        for I := 0 to High(Server.App.Requests) do
+          Server.App.Say(I, FcgiText + 'late');
+        {$ifdef UNIX}
+        SaveText(Dir + 'cgi' + PathDelim + 'go', '');
+        Sleep(50);
+        {$endif}
+        WaitClosed(Last);
+        Check(Server.Http = nil, 'it was freed in an event');
+      end;
+      Server.FreeHandlers;
+      FreeAndNil(Server.Http);
+      for I := 0 to High(Peers) do
+      begin
+        if Peers[I].Ready then
+          Peers[I].Pause(False);
+        Check(WaitClosed(Peers[I]), 'he sees the end');
+      end;
+      CheckEquals('', Server.App.Errors, 'what the program complains about');
+    finally
+      for I := 0 to High(Peers) do
+        Peers[I].Free;
+      Last.Free;
+      Server.Free;
+      Done;
+    end;
+  end;
+  {$ifdef UNIX}
+  DeleteScripts;
+  {$endif}
+end;
+
 procedure TestSoft;
 begin
   Soft(nil, nil);
@@ -2968,6 +3037,16 @@ end;
 procedure TestSoftTLS;
 begin
   WithTLS(Soft);
+end;
+
+procedure TestFree;
+begin
+  FreeAll(nil, nil);
+end;
+
+procedure TestFreeTLS;
+begin
+  WithTLS(FreeAll);
 end;
 
 { PHP ends the connection after it has answered what it can do. Other programs may end it at once, or
@@ -3322,9 +3401,11 @@ begin
   Run('FastCGI with two uploads at once', TestFastCGITwoUploads);
   Run('FastCGI with many visitors', TestFastCGIWaiting);
   Run('Disconnect(False)', TestSoft);
+  Run('the end of the server', TestFree);
   if (KeyFile <> '') and (KeyFile <> '-') then
   begin
     Run('TLS and Disconnect(False)', TestSoftTLS);
+    Run('TLS and the end of the server', TestFreeTLS);
   end;
   Run('FastCGI like PHP', TestFastCGIPhp);
   Run('FastCGI and orders', TestFastCGITwice);
