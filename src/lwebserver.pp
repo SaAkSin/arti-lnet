@@ -30,7 +30,7 @@ interface
 
 uses
   sysutils, classes, lhttp, lhttputil, lmimetypes, levents,
-  lprocess, process, lfastcgi, fastcgi_base;
+  lprocess, process, lfastcgi, fastcgi_base, lstrbuffer;
 
 type
   TLMultipartParameter = (mpContentType, mpContentDisposition, mpContentTransferEncoding,
@@ -49,12 +49,15 @@ const
 type
   TDocumentHandler = class;
   TFileHandler = class;
+  TPHPFastCGIHandler = class;
 
   TFileOutput = class(TBufferOutput)
   protected
     FFile: file;
+    FFileOpen: boolean; // arti-studio: FEof also tells that enough was sent
+    FOpenError: integer;
 
-    function GetSize: integer;
+    function GetSize: int64;
     function FillBuffer: TWriteBlockStatus; override;
   public
     constructor Create(ASocket: TLHTTPSocket);
@@ -62,7 +65,7 @@ type
 
     function  Open(const AFileName: string): boolean;
 
-    property Size: integer read GetSize;
+    property Size: int64 read GetSize;
   end;
 
   TCGIOutput = class(TBufferOutput)
@@ -70,6 +73,8 @@ type
     FParsePos: pchar;
     FReadPos: integer;
     FParsingHeaders: boolean;
+    FHasLocation: boolean;
+    FHasStatus: boolean;
 
     procedure AddEnvironment(const AName, AValue: string); virtual; abstract;
     procedure AddHTTPParam(const AName: string; AParam: TLHTTPParameter);
@@ -94,11 +99,16 @@ type
   TSimpleCGIOutput = class(TCGIOutput)
   protected
     FProcess: TLProcess;
+    FOutputWaits: boolean; // arti-studio: the script may have more, but the browser has to read first
 
     procedure AddEnvironment(const AName, AValue: string); override;
     procedure CGIProcNeedInput(AHandle: TLHandle);
+    procedure CGIProcInputError(AHandle: TLHandle; const AMessage: string);
     procedure CGIProcHasOutput(AHandle: TLHandle);
     procedure CGIProcHasStderr(AHandle: TLHandle);
+    {$ifdef UNIX}
+    procedure CGIProcForked(ASender: TObject);
+    {$endif}
     procedure DoneInput; override;
     function  HandleInput(ABuffer: pchar; ASize: integer): integer; override;
     procedure CGIOutputError; override;
@@ -115,7 +125,11 @@ type
   TFastCGIOutput = class(TCGIOutput)
   protected
     FRequest: TLFastCGIRequest;
+    FWaitsFor: TPHPFastCGIHandler; // arti-studio: until it has a request for this one
+    FNextWaiting: TFastCGIOutput;
+    FInputDone: boolean;           // arti-studio: while it waited
 
+    procedure BeginRequest(ARequest: TLFastCGIRequest);
     procedure AddEnvironment(const AName, AValue: string); override;
     procedure CGIOutputError; override;
     procedure DoneInput; override;
@@ -206,7 +220,14 @@ type
   protected
     FPool: TLFastCGIPool;
     FEnvPath: string;
+    FWaiting: TFastCGIOutput; // arti-studio: the first of those that wait for a request
+    FWaitingCount: integer;
+    FWaitingMax: integer;
+    FBeginning: boolean;
 
+    procedure AddWaiting(AOutput: TFastCGIOutput);
+    procedure PoolFree(Sender: TObject);
+    procedure RemoveWaiting(AOutput: TFastCGIOutput);
     function  GetAppEnv: string;
     function  GetAppName: string;
     function  GetHost: string;
@@ -228,6 +249,9 @@ type
     property Host: string read GetHost write SetHost;
     property Pool: TLFastCGIPool read FPool;
     property Port: integer read GetPort write SetPort;
+    // arti-studio: so many visitors wait at most while all connections are busy. The next one gets
+    // the status 500.
+    property WaitingMax: integer read FWaitingMax write FWaitingMax;
   end;
 
   { Forms }
@@ -246,6 +270,7 @@ type
     FOnExtraHeaders: TNotifyEvent;
     FOnFillBuffer: TFillBufferEvent;
     FHandleInput: THandleInputMethod;
+    FInputRest: TStringBuffer; // arti-studio: the start of a variable whose end has not come yet
 
     procedure DoneInput; override;
     function  FillBuffer: TWriteBlockStatus; override;
@@ -287,7 +312,7 @@ var
 implementation
 
 uses
-  lstrbuffer;
+  sockets {$ifdef UNIX}, lspawnfcgi{$endif};
 
 { Example handlers }
 
@@ -331,9 +356,13 @@ begin
       lOutput.FScriptName := Copy(lExecPath, Length(FCGIRoot),
         Length(lExecPath)-Length(FCGIRoot)+1);
       lOutput.StartRequest;
-    end else
+      Result := lOutput;
+    end else begin
+      // arti-studio: the output without a process crashed when the request was complete
       ASocket.FResponseInfo.Status := hsNotFound;
-    Result := lOutput;
+      lOutput.Free;
+      Result := nil;
+    end;
   end else
     Result := nil;
 end;
@@ -392,7 +421,8 @@ begin
       if lFileOutput.Open(ARequest.Document) then
       begin
         lRespInfo^.Status := hsOK;
-        lHeaderOut^.ContentLength := ARequest.Info.Size;
+        // arti-studio: the file may have changed since it was found
+        lHeaderOut^.ContentLength := lFileOutput.Size;
         lRespInfo^.LastModified := LocalTimeToGMT(FileDateToDateTime(ARequest.Info.Time));
         lIndex := -1;
         if Assigned(MimeList) then // arti-studio: there is none without MimeTypeFile
@@ -401,8 +431,13 @@ begin
           lRespInfo^.ContentType := TStringObject(MimeList.Objects[lIndex]).Str;
         Result := lFileOutput;
         ARequest.Socket.StartResponse(lFileOutput);
-      end else
+      end else begin
+        case lFileOutput.FOpenError of
+          4: lRespInfo^.Status := hsInternalError; { too many open files }
+          5: lRespInfo^.Status := hsForbidden;
+        end;
         lFileOutput.Free;
+      end;
     end;
   end;
 end;
@@ -477,7 +512,8 @@ function TPHPCGIHandler.HandleDocument(const ARequest: TDocumentRequest): TOutpu
 var
   lOutput: TSimpleCGIOutput;
 begin
-  if ExtractFileExt(ARequest.Document) = '.php' then
+  // arti-studio: where 'a.PHP' is the same file, it showed the source of the script
+  if SameText(ExtractFileExt(ARequest.Document), '.php') then
   begin
     lOutput := TSimpleCGIOutput.Create(ARequest.Socket);
     lOutput.FDocumentRoot := FFileHandler.DocumentRoot;
@@ -500,12 +536,78 @@ constructor TPHPFastCGIHandler.Create;
 begin
   inherited;
   FPool := TLFastCGIPool.Create;
+  FPool.OnFree := @PoolFree;
+  FWaitingMax := 100;
 end;
 
 destructor TPHPFastCGIHandler.Destroy;
 begin
   inherited;
+  while FWaiting <> nil do
+    RemoveWaiting(FWaiting);
   FPool.Free;
+end;
+
+procedure TPHPFastCGIHandler.AddWaiting(AOutput: TFastCGIOutput);
+var
+  lLast: TFastCGIOutput;
+begin
+  AOutput.FWaitsFor := Self;
+  Inc(FWaitingCount);
+  if FWaiting = nil then
+    FWaiting := AOutput
+  else begin
+    lLast := FWaiting;
+    while lLast.FNextWaiting <> nil do
+      lLast := lLast.FNextWaiting;
+    lLast.FNextWaiting := AOutput;
+  end;
+end;
+
+procedure TPHPFastCGIHandler.RemoveWaiting(AOutput: TFastCGIOutput);
+var
+  lPrev: TFastCGIOutput;
+begin
+  if FWaiting = AOutput then
+    FWaiting := AOutput.FNextWaiting
+  else begin
+    lPrev := FWaiting;
+    while lPrev.FNextWaiting <> AOutput do
+      lPrev := lPrev.FNextWaiting;
+    lPrev.FNextWaiting := AOutput.FNextWaiting;
+  end;
+  Dec(FWaitingCount);
+  AOutput.FNextWaiting := nil;
+  AOutput.FWaitsFor := nil;
+end;
+
+// arti-studio: a request has ended, and the one that has waited longest begins
+procedure TPHPFastCGIHandler.PoolFree(Sender: TObject);
+var
+  lOutput: TFastCGIOutput;
+  lRequest: TLFastCGIRequest;
+begin
+  { what begins here may end at once, and comes back }
+  if FBeginning then exit;
+  FBeginning := true;
+  try
+    while FWaiting <> nil do
+    begin
+      lOutput := FWaiting;
+      { the visitor has gone, and the output goes soon }
+      if not lOutput.Socket.Connected then
+      begin
+        RemoveWaiting(lOutput);
+        continue;
+      end;
+      lRequest := FPool.BeginRequest(FCGI_RESPONDER);
+      if lRequest = nil then break;
+      RemoveWaiting(lOutput);
+      lOutput.BeginRequest(lRequest);
+    end;
+  finally
+    FBeginning := false;
+  end;
 end;
 
 function  TPHPFastCGIHandler.GetAppEnv: string;
@@ -558,10 +660,15 @@ var
   lOutput: TFastCGIOutput;
   fcgiRequest: TLFastCGIRequest;
 begin
-  if ExtractFileExt(ARequest.Document) = '.php' then
+  // arti-studio: where 'a.PHP' is the same file, it showed the source of the script
+  if SameText(ExtractFileExt(ARequest.Document), '.php') then
   begin
-    fcgiRequest := FPool.BeginRequest(FCGI_RESPONDER);
-    if fcgiRequest <> nil then
+    fcgiRequest := nil;
+    if FWaiting = nil then
+      fcgiRequest := FPool.BeginRequest(FCGI_RESPONDER);
+    // arti-studio: who came while all connections were busy got an error. With a program that makes
+    // one page at a time that was every second visitor.
+    if (fcgiRequest <> nil) or (FWaitingCount < FWaitingMax) then
     begin
       lOutput := TFastCGIOutput.Create(ARequest.Socket);
       lOutput.FDocumentRoot := FFileHandler.DocumentRoot;
@@ -569,13 +676,17 @@ begin
       lOutput.FScriptFileName := ARequest.Document;
       lOutput.FExtraPath := ARequest.ExtraPath;
       lOutput.FEnvPath := FEnvPath;
-      lOutput.Request := fcgiRequest;
       ARequest.Socket.SetupEncoding(lOutput);
-      lOutput.StartRequest;
+      if fcgiRequest <> nil then
+      begin
+        lOutput.Request := fcgiRequest;
+        lOutput.StartRequest;
+      end else
+        AddWaiting(lOutput);
       Result := lOutput;
     end else begin
+      // arti-studio: StartResponse was called here as well, which gave two responses
       ARequest.Socket.FResponseInfo.Status := hsInternalError;
-      ARequest.Socket.StartResponse(nil);
       Result := nil;
     end;
   end else
@@ -594,24 +705,34 @@ destructor TFileOutput.Destroy;
 begin
   inherited;
 
-  if not FEof then
+  if FFileOpen then
     Close(FFile);
 end;
 
 function TFileOutput.Open(const AFileName: string): boolean;
+var
+  lFileMode: byte;
 begin
-  {$I-}
+  {$push}{$I-}
+  // arti-studio: the other files of the program were opened read-only from then on
+  lFileMode := FileMode;
   FileMode := 0;
   Assign(FFile, AFileName);
   Reset(FFile,1);
-  {$I+}
-  Result := IOResult = 0;
-  FEof := false;
+  FileMode := lFileMode;
+  {$pop}
+  FOpenError := IOResult;
+  Result := FOpenError = 0;
+  // arti-studio: a file that could not be opened was closed, which raised an exception
+  FFileOpen := Result;
+  FEof := not Result;
 end;
 
-function TFileOutput.GetSize: integer; inline;
+function TFileOutput.GetSize: int64;
 begin
-  Result := FileSize(FFile);
+  Result := 0;
+  if FFileOpen then
+    Result := FileSize(FFile);
 end;
 
 function TFileOutput.FillBuffer: TWriteBlockStatus;
@@ -620,20 +741,21 @@ var
 begin
   if FEof then
     exit(wsDone);
+  {$push}{$I-}
   BlockRead(FFile, FBuffer[FBufferPos], FBufferSize-FBufferPos, lRead);
-  Inc(FBufferPos, lRead);
-  if lRead = 0 then
-  begin
+  {$pop}
+  // arti-studio: a file that cannot be read anymore is the same as one that has become shorter
+  if (IOResult <> 0) or (lRead <= 0) then
     { EOF reached }
-    Close(FFile);
     exit(wsDone);
-  end;
+  Inc(FBufferPos, lRead);
   Result := wsPendingData;
 end;
 
 constructor TCGIOutput.Create(ASocket: TLHTTPSocket);
 begin
   inherited;
+  FOfProgram := true;
 end;
 
 destructor TCGIOutput.Destroy;
@@ -653,6 +775,8 @@ end;
 procedure TCGIOutput.StartRequest;
 var
   lServerSocket: TLHTTPServerSocket;
+  lAddress: TInetSockAddr;
+  lAddressSize: TSockLen;
   tempStr: string;
 begin
   lServerSocket := TLHTTPServerSocket(FSocket);
@@ -680,7 +804,10 @@ begin
   AddHTTPParam('CONTENT_LENGTH', hpContentLength);
 
   AddEnvironment('REMOTE_ADDR', FSocket.PeerAddress);
-  AddEnvironment('REMOTE_PORT', IntToStr(FSocket.LocalPort));
+  // arti-studio: the port of the visitor, as the system gives it
+  lAddressSize := sizeof(lAddress);
+  if fpGetPeerName(FSocket.Handle, @lAddress, @lAddressSize) = 0 then
+    AddEnvironment('REMOTE_PORT', IntToStr(ntohs(lAddress.sin_port)));
 
   { used when user has authenticated in some way to server }
 //  AddEnvironment('AUTH_TYPE='+...);
@@ -703,9 +830,9 @@ end;
 
 function  TCGIOutput.ParseHeaders: boolean;
 var
-  lHttpStatus: TLHTTPStatus;
-  iEnd, lCode: integer;
-  lStatus, lLength: dword;
+  iEnd, lCode, lStart, lEnd: integer;
+  lStatus: dword;
+  lLength: int64;
   pLineEnd, pNextLine, pValue: pchar;
   lServerSocket: TLHTTPServerSocket;
 
@@ -729,30 +856,45 @@ begin
     begin
       { empty line signals end of headers }
       FParsingHeaders := false;
-      FBufferOffset := pNextLine-FBuffer;
-      FBufferPos := FReadPos;
+      lStart := pNextLine-FBuffer;
+      lEnd := FReadPos;
+      FBufferPos := -1;
       FReadPos := 0;
+      // arti-studio: nothing but the script says that this page is not one of hsOK
+      if (FHasLocation) and not FHasStatus then
+        lServerSocket.FResponseInfo.Status := hsFound;
       lServerSocket.StartResponse(Self, true);
+      if FBufferPos < 0 then
+      begin
+        FBufferOffset := lStart;
+        FBufferPos := lEnd;
+      end else begin
+        // arti-studio: SetupEncoding starts the buffer anew. What came together with the header
+        // was lost.
+        Move(FBuffer[lStart], FBuffer[FBufferPos], lEnd-lStart);
+        Inc(FBufferPos, lEnd-lStart);
+      end;
       exit(false);
     end;
     iEnd := IndexByte(FParsePos^, iEnd, ord(':'));
-    if (iEnd = -1) or (FParsePos[iEnd+1] <> ' ') then
+    if iEnd <= 0 then
       break;
     FParsePos[iEnd] := #0;
-    pValue := FParsePos+iEnd+2;
+    // arti-studio: there may be no space after the colon
+    pValue := FParsePos+iEnd+1;
+    while pValue^ in [' ', #9] do
+      inc(pValue);
     if StrIComp(FParsePos, 'Content-type') = 0 then
     begin
       lServerSocket.FResponseInfo.ContentType := pValue;
     end else
     if StrIComp(FParsePos, 'Location') = 0 then
     begin
-      if StrLIComp(pValue, 'http://', 7) = 0 then
-      begin
-        lServerSocket.FResponseInfo.Status := hsMovedPermanently;
-        { add location header as-is to response }
-        AddExtraHeader;
-      end else
-        InternalWrite('WARNING: unimplemented ''Location'' response received from CGI script');
+      // arti-studio: other addresses than http:// were dropped, and the status of the script was
+      // replaced by 301, which a browser never asks for again
+      FHasLocation := true;
+      { add location header as-is to response }
+      AddExtraHeader;
     end else
     if StrIComp(FParsePos, 'Status') = 0 then
     begin
@@ -761,16 +903,25 @@ begin
       if iEnd <> -1 then
         pValue[iEnd] := #0;
       Val(pValue, lStatus, lCode);
-      if lCode <> 0 then
+      if (lCode <> 0) or (lStatus < 200) or (lStatus > 999) then
         break;
-      for lHttpStatus := Low(TLHTTPStatus) to High(TLHTTPStatus) do
-        if HTTPStatusCodes[lHttpStatus] = lStatus then
-          lServerSocket.FResponseInfo.Status := lHttpStatus;
+      // arti-studio: a status that the table does not have became 200
+      FHasStatus := true;
+      with lServerSocket.FResponseInfo do
+      begin
+        Status := CodeToHTTPStatus(lStatus);
+        StatusCode := 0;
+        if HTTPStatusCodes[Status] <> lStatus then
+          StatusCode := lStatus;
+        Reason := '';
+        if iEnd <> -1 then
+          Reason := pValue+iEnd+1;
+      end;
     end else
     if StrIComp(FParsePos, 'Content-Length') = 0 then
     begin
       Val(pValue, lLength, lCode);
-      if lCode <> 0 then
+      if (lCode <> 0) or (lLength < 0) then
         break;
       lServerSocket.FHeaderOut.ContentLength := lLength;
     end else
@@ -786,6 +937,7 @@ begin
 
   { error happened }
   lServerSocket.FResponseInfo.Status := hsInternalError;
+  lServerSocket.FResponseInfo.StatusCode := 0;
   exit(true);
 end;
 
@@ -831,8 +983,12 @@ begin
   FProcess := TLProcess.Create(nil);
   FProcess.Options := FProcess.Options + [poUsePipes];
   FProcess.OnNeedInput := @CGIProcNeedInput;
+  FProcess.InputEvent.OnError := @CGIProcInputError;
   FProcess.OnHasOutput := @CGIProcHasOutput;
   FProcess.OnHasStderr := @CGIProcHasStderr;
+  {$ifdef UNIX}
+  FProcess.OnForkEvent := @CGIProcForked;
+  {$endif}
 end;
 
 destructor TSimpleCGIOutput.Destroy;
@@ -843,12 +999,30 @@ end;
 
 function TSimpleCGIOutput.WriteCGIData: TWriteBlockStatus;
 var
-  lRead: integer;
+  lRead, lSize: integer;
 begin
-  lRead := FProcess.Output.Read(FBuffer[FReadPos], FBufferSize-FReadPos);
-  if lRead = 0 then exit(wsDone);
+  lSize := FBufferSize-FReadPos;
+  // arti-studio: what comes after the header moves a bit, see ParseHeaders
+  if FParsingHeaders then
+    dec(lSize, 32);
+  if lSize <= 0 then exit(wsDone);
+  lRead := FProcess.ReadOutput(FBuffer[FReadPos], lSize);
+  if lRead = 0 then
+  begin
+    // arti-studio: the event would come again and again
+    FOutputWaits := false;
+    FProcess.CloseOutput;
+    exit(wsDone);
+  end;
+  if lRead < 0 then
+  begin
+    // arti-studio: read until there was something, and nobody else was served
+    FOutputWaits := false;
+    FProcess.OutputEvent.IgnoreRead := false;
+    exit(wsWaitingData);
+  end;
   Inc(FReadPos, lRead);
-  Result := InputBufferEmptyToWriteStatus[lRead = 0];
+  Result := wsPendingData;
 end;
 
 procedure TSimpleCGIOutput.AddEnvironment(const AName, AValue: string);
@@ -859,24 +1033,64 @@ end;
 procedure TSimpleCGIOutput.DoneInput;
 begin
   FProcess.CloseInput;
+  // arti-studio: see StartRequest
+  if FProcess.ProcessID = 0 then
+    TLHTTPServerSocket(FSocket).StartResponse(Self);
 end;
 
 function TSimpleCGIOutput.HandleInput(ABuffer: pchar; ASize: integer): integer;
 begin
-  if ASize > 0 then
-    Result := FProcess.Input.Write(ABuffer^, ASize)
-  else
-    Result := 0;
-  FProcess.InputEvent.IgnoreWrite := ASize = 0;
+  Result := 0;
+  if ASize = 0 then exit;
+  // arti-studio: waited until the script had read all of it, while the script may have waited
+  // until somebody reads its output
+  Result := FProcess.WriteInput(ABuffer^, ASize);
+  if Result < 0 then
+  begin
+    { the script does not want it }
+    FProcess.CloseInput;
+    Result := ASize;
+  end else
+  if Result < ASize then
+  begin
+    FInputPaused := true;
+    FProcess.InputEvent.IgnoreWrite := false;
+  end;
 end;
 
 procedure TSimpleCGIOutput.StartRequest;
 begin
   inherited;
 
+  {$ifdef WINDOWS}
+  // arti-studio: no eventer can watch the pipes of a process there. The browser waited for ever.
+  TLHTTPServerSocket(FSocket).FResponseInfo.Status := hsNotImplemented;
+  {$else}
   FProcess.Eventer := FSocket.Eventer;
-  FProcess.Execute;
+  try
+    FProcess.Execute;
+    FProcess.SetNonBlocking;
+    { HandleInput asks for it }
+    FProcess.InputEvent.IgnoreWrite := true;
+  except
+    // arti-studio: left the event handler, and nobody answered
+    on E: Exception do
+    begin
+      LogError(E.Message);
+      TLHTTPServerSocket(FSocket).FResponseInfo.Status := hsInternalError;
+    end;
+  end;
+  {$endif}
 end;
+
+{$ifdef UNIX}
+// arti-studio: the script had the connections of all visitors and the listening socket, and the
+// other ends of its own pipes, so that its page did not end before its background processes did
+procedure TSimpleCGIOutput.CGIProcForked(ASender: TObject);
+begin
+  CloseOtherHandles;
+end;
+{$endif}
 
 procedure TSimpleCGIOutput.CGIOutputError;
 var
@@ -892,12 +1106,28 @@ end;
 procedure TSimpleCGIOutput.CGIProcNeedInput(AHandle: TLHandle);
 begin
   FProcess.InputEvent.IgnoreWrite := true;
-  FSocket.ParseBuffer;
+  ContinueInput;
+end;
+
+// arti-studio: the script has ended without reading the rest
+procedure TSimpleCGIOutput.CGIProcInputError(AHandle: TLHandle; const AMessage: string);
+begin
+  FProcess.CloseInput;
+  ContinueInput;
 end;
 
 procedure TSimpleCGIOutput.CGIProcHasOutput(AHandle: TLHandle);
 begin
-  WriteCGIBlock;
+  EnterEvent;
+  try
+    FOutputWaits := true;
+    WriteCGIBlock;
+    // arti-studio: the event would come again and again while the browser does not read
+    if FOutputWaits and not FParsingHeaders then
+      FProcess.OutputEvent.IgnoreRead := true;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TSimpleCGIOutput.CGIProcHasStderr(AHandle: TLHandle);
@@ -905,9 +1135,13 @@ var
   lBuf: array[0..1023] of char;
   lRead: integer;
 begin
-  lRead := FProcess.Stderr.Read(lBuf, sizeof(lBuf)-1);
+  lRead := FProcess.ReadStderr(lBuf, sizeof(lBuf)-1);
+  if lRead = 0 then
+    FProcess.CloseStderr; // arti-studio: the event would come again and again
+  if lRead <= 0 then exit;
   lBuf[lRead] := #0;
-  write(pchar(@lBuf[0]));
+  if EnableWriteln then
+    write(pchar(@lBuf[0]));
 end;
 
 { TFastCGIOutput }
@@ -919,6 +1153,8 @@ end;
 
 destructor TFastCGIOutput.Destroy;
 begin
+  if FWaitsFor <> nil then
+    FWaitsFor.RemoveWaiting(Self);
   if FRequest <> nil then
   begin
     FRequest.OnInput := nil;
@@ -942,28 +1178,63 @@ end;
 
 procedure TFastCGIOutput.DoneInput;
 begin
+  FInputDone := true;
   if FRequest <> nil then
     FRequest.DoneInput;
 end;
 
+// arti-studio: after it has waited. The request of the visitor is still in the buffer.
+procedure TFastCGIOutput.BeginRequest(ARequest: TLFastCGIRequest);
+begin
+  EnterEvent;
+  try
+    FRequest := ARequest;
+    StartRequest;
+    if FInputDone then
+      FRequest.DoneInput
+    else
+      ContinueInput;
+  finally
+    EventDone;
+  end;
+end;
+
 procedure TFastCGIOutput.RequestEnd(ARequest: TLFastCGIRequest);
 begin
-  FRequest.OnEndRequest := nil;
-  FRequest.OnInput := nil;
-  FRequest.OnOutput := nil;
-  FRequest := nil;
-  { trigger final write, to flush output to socket }
-  WriteCGIBlock;
+  EnterEvent;
+  try
+    FRequest.OnEndRequest := nil;
+    FRequest.OnInput := nil;
+    FRequest.OnOutput := nil;
+    FRequest.OnStderr := nil;
+    FRequest := nil;
+    if ARequest.Failed and not FParsingHeaders then
+      // arti-studio: a part of the page looked like the whole one
+      FSocket.Disconnect
+    else
+      { trigger final write, to flush output to socket }
+      WriteCGIBlock;
+    // arti-studio: the browser may still be sending
+    if FInputPaused then
+      ContinueInput;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TFastCGIOutput.RequestNeedInput(ARequest: TLFastCGIRequest);
 begin
-  FSocket.ParseBuffer;
+  ContinueInput;
 end;
 
 procedure TFastCGIOutput.RequestHasOutput(ARequest: TLFastCGIRequest);
 begin
-  WriteCGIBlock;
+  EnterEvent;
+  try
+    WriteCGIBlock;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TFastCGIOutput.RequestHasStderr(ARequest: TLFastCGIRequest);
@@ -971,23 +1242,40 @@ var
   lBuf: array[0..1023] of char;
   lRead: integer;
 begin
-  lRead := ARequest.Get(lBuf, sizeof(lBuf)-1);
-  lBuf[lRead] := #0;
-  write(pchar(@lBuf[0]));
+  // arti-studio: what was left stood in front of the output for ever
+  repeat
+    lRead := ARequest.Get(lBuf, sizeof(lBuf)-1);
+    lBuf[lRead] := #0;
+    if EnableWriteln then
+      write(pchar(@lBuf[0]));
+  until lRead = 0;
 end;
 
 function  TFastCGIOutput.HandleInput(ABuffer: pchar; ASize: integer): integer;
 begin
+  if FWaitsFor <> nil then
+  begin
+    FInputPaused := true;
+    exit(0);
+  end;
+  // arti-studio: the program may have ended the request already
+  if FRequest = nil then exit(ASize);
   Result := FRequest.SendInput(ABuffer, ASize);
+  FInputPaused := Result < ASize;
 end;
 
 function  TFastCGIOutput.WriteCGIData: TWriteBlockStatus;
 var
-  lRead: integer;
+  lRead, lSize: integer;
 begin
   if FRequest = nil then exit(wsDone);
   if FRequest.OutputDone then exit(wsDone);
-  lRead := FRequest.Get(@FBuffer[FReadPos], FBufferSize-FReadPos);
+  lSize := FBufferSize-FReadPos;
+  // arti-studio: what comes after the header moves a bit, see ParseHeaders
+  if FParsingHeaders then
+    dec(lSize, 32);
+  if lSize <= 0 then exit(wsDone);
+  lRead := FRequest.Get(@FBuffer[FReadPos], lSize);
   Inc(FReadPos, lRead);
   Result := InputBufferEmptyToWriteStatus[lRead = 0];
 end;
@@ -1018,6 +1306,7 @@ constructor TFormOutput.Create(ASocket: TLHTTPSocket);
 begin
   inherited;
   FRequestVars := TStringList.Create;
+  FInputRest := InitStringBuffer(256);
 end;
 
 destructor TFormOutput.Destroy;
@@ -1032,6 +1321,7 @@ begin
     FRequestVars.Objects[I] := nil;
   end;
   FRequestVars.Free;
+  FreeMem(FInputRest.Memory);
   inherited;
 end;
 
@@ -1064,7 +1354,8 @@ begin
       setlength(strName, sep-varname);
       move(varname[0], strName[1], sep-varname);
       setlength(strValue, next-sep-1);
-      move(sep[1], strValue[1], next-sep-1);
+      if next > sep+1 then
+        move(sep[1], strValue[1], next-sep-1);
       i := FRequestVars.Add(strName);
       tmpObj := nil;
       string(tmpObj) := strValue;
@@ -1077,14 +1368,30 @@ end;
 
 procedure TFormOutput.DoneInput;
 begin
+  AddVariables(FInputRest.Memory, FInputRest.Pos-FInputRest.Memory, URIParamSepChar);
+  ClearStringBuffer(FInputRest);
   if Assigned(FOnExtraHeaders) then
     FOnExtraHeaders(Self);
   TLHTTPServerSocket(FSocket).StartResponse(Self);
 end;
 
 function TFormOutput.HandleInputFormURL(ABuffer: pchar; ASize: integer): integer;
+var
+  lSize: integer;
 begin
-  Result := ASize-AddVariables(ABuffer, ASize, URIParamSepChar)
+  // arti-studio: a variable that came in two parts became two wrong ones. The buffer doubles
+  // its size when it is full, so that a long variable is not copied again with each part.
+  lSize := ASize;
+  while (lSize > 0) and (ABuffer[lSize-1] <> URIParamSepChar) do
+    dec(lSize);
+  if lSize > 0 then
+  begin
+    AppendString(FInputRest, ABuffer, lSize);
+    AddVariables(FInputRest.Memory, FInputRest.Pos-FInputRest.Memory, URIParamSepChar);
+    ClearStringBuffer(FInputRest);
+  end;
+  AppendString(FInputRest, ABuffer+lSize, ASize-lSize);
+  Result := ASize;
 end;
 
 procedure TFormOutput.ParseMultipartHeader(ABuffer, ALineEnd: pchar);
@@ -1201,7 +1508,7 @@ var
 begin
   headers := @TLHTTPServerSocket(FSocket).FHeaderOut.ExtraHeaders;
   AppendString(headers^, 'Set-Cookie: ' + HTTPEncode(AName) + '=' + HTTPEncode(AValue));
-  AppendString(headers^, ';path=' + APath + ';expires=' + FormatDateTime(HTTPDateFormat, AExpires));
+  AppendString(headers^, ';path=' + APath + ';expires=' + HTTPFormatDateTime(HTTPDateFormat, AExpires));
   if Length(ADomain) > 0 then
   begin
     AppendString(headers^, ';domain=');
@@ -1248,7 +1555,11 @@ begin
   newFormOutput.AddVariables(ASocket.FRequestInfo.QueryParams, -1, URIParamSepChar);
   newFormOutput.AddVariables(ASocket.Parameters[hpCookie], -1, CookieSepChar);
   contentType := TLHTTPServerSocket(ASocket).Parameters[hpContentType];
-  if StrIComp(contentType, FormURLContentType) = 0 then
+  // arti-studio: there is no type without a body, and it may end with '; charset=UTF-8'
+  if contentType = nil then
+    newFormOutput.FHandleInput := @newFormOutput.HandleInputDiscard
+  else if (StrLIComp(contentType, FormURLContentType, StrLen(FormURLContentType)) = 0)
+    and (contentType[StrLen(FormURLContentType)] in [#0, ';', ' ', #9]) then
     newFormOutput.FHandleInput := @newFormOutput.HandleInputFormURL
   else if StrIComp(contentType, MultipartContentType) = 0 then
     SelectMultipart(newFormOutput, contentType)

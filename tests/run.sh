@@ -36,6 +36,9 @@ cat "$OUT/key.pem" "$OUT/cert.pem" > "$OUT/both.pem"
 # SMTP, FTP, Telnet, TLS and MIME
 compile -v0e -gl "-FU$OUT/core" "-FE$OUT" tests/MailTests.dpr
 "$OUT/MailTests" "$OUT/both.pem"
+# The server and the client of HTTP, CGI and FastCGI, still without the VCL
+compile -v0e -gl "-FU$OUT/core" "-FE$OUT" tests/HttpTests.dpr
+"$OUT/HttpTests" "$OUT/both.pem"
 PACKAGE_PATHS="-dVCL_HEADLESS -Fusrc -Fisrc -Fuvcl -Fudesign -Fu$ARTI_STUDIO/src/vcl"
 compile -v0e -gl "-FU$OUT" "-FE$OUT" tests/ComponentTests.dpr
 "$OUT/ComponentTests" "$OUT/both.pem"

@@ -47,6 +47,7 @@ type
 
   function GMTToLocalTime(ADateTime: TDateTime): TDateTime;
   function LocalTimeToGMT(ADateTime: TDateTime): TDateTime;
+  function HTTPFormatDateTime(const AFormat: string; ADateTime: TDateTime): string;
   function TryHTTPDateStrToDateTime(ADateStr: pchar; var ADest: TDateTime): boolean;
 
   function SeparatePath(var InPath: string; out ExtraPath: string; const Mode:Longint;
@@ -65,6 +66,11 @@ implementation
 
 uses
   lCommon, URIParser;
+
+const
+  ShortDayNames: TWeekNameArray = ('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat');
+  ShortMonthNames: TMonthNameArray = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec');
 
 var
   AllChars: TCharSet = [];
@@ -149,11 +155,25 @@ begin
   Result := ADateTime - (TZSeconds*1000/MSecsPerDay);
 end;
 
+// arti-studio: in English, whatever language the computer has
+function HTTPFormatDateTime(const AFormat: string; ADateTime: TDateTime): string;
+var
+  lSettings: TFormatSettings;
+begin
+  lSettings := DefaultFormatSettings;
+  lSettings.ShortDayNames := ShortDayNames;
+  lSettings.ShortMonthNames := ShortMonthNames;
+  lSettings.DateSeparator := '/';
+  lSettings.TimeSeparator := ':';
+  Result := FormatDateTime(AFormat, ADateTime, lSettings);
+end;
+
 function TryHTTPDateStrToDateTime(ADateStr: pchar; var ADest: TDateTime): boolean;
 var
   lYear, lMonth, lDay: word;
   lTime: array[0..2] of word;
   I, lCode: integer;
+  lDate, lTimeOfDay: TDateTime;
 begin
   if StrLen(ADateStr) < Length(HTTPDateFormat)+4 then exit(false);
   { skip redundant short day string }
@@ -169,7 +189,7 @@ begin
   { month }
   lMonth := 1;
   repeat
-    if CompareMem(ADateStr, @DefaultFormatSettings.ShortMonthNames[lMonth][1], 3) then break;
+    if StrLComp(ADateStr, pchar(ShortMonthNames[lMonth]), 3) = 0 then break;
     inc(lMonth);
     if lMonth = 13 then exit(false);
   until false;
@@ -190,8 +210,11 @@ begin
     Inc(ADateStr, 3);
     if lCode <> 0 then exit(false);
   end;
-  ADest := EncodeDate(lYear, lMonth, lDay) + EncodeTime(lTime[0], lTime[1], lTime[2], 0);
-  Result := true;
+  // arti-studio: a date that does not exist raised an exception
+  Result := TryEncodeDate(lYear, lMonth, lDay, lDate)
+    and TryEncodeTime(lTime[0], lTime[1], lTime[2], 0, lTimeOfDay);
+  if Result then
+    ADest := lDate + lTimeOfDay;
 end;
 
 function SeparatePath(var InPath: string; out ExtraPath: string; const Mode:Longint; 
@@ -264,15 +287,26 @@ end;
 
 function CheckPermission(const ADocument: pchar): boolean;
 var
-  lPos: pchar;
+  lPos{$ifdef WINDOWS}, lStart{$endif}: pchar;
 begin
   // arti-studio: '..' at the start was allowed, which opened the parent of the document root
   lPos := ADocument;
   repeat
     if (lPos[0] = '.') and (lPos[1] = '.') and (lPos[2] in ['/', '\', #0]) then
       exit(false);
+    {$ifdef WINDOWS}
+    lStart := lPos;
+    {$endif}
     while not (lPos^ in ['/', '\', #0]) do
+    begin
+      {$ifdef WINDOWS}
+      // arti-studio: Windows takes 'a.php.', 'a.php ' and 'a.php::$DATA' for 'a.php', which showed
+      // the source of a script
+      if (lPos^ = ':') or ((lPos^ in ['.', ' ']) and (lPos > lStart) and (lPos[1] in ['/', '\', #0])) then
+        exit(false);
+      {$endif}
       inc(lPos);
+    end;
     if lPos^ = #0 then exit(true);
     inc(lPos);
   until false;
