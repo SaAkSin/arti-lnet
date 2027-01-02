@@ -140,6 +140,7 @@ type
     constructor Create; override;
     destructor Destroy; override;
     procedure Free; override;
+    function Connects: Boolean; override;
     
     function SetState(const aState: TLSocketState; const TurnOn: Boolean = True): Boolean; virtual;
     
@@ -506,6 +507,12 @@ begin
   FLost := False; // arti-studio: who frees it himself does not want to hear of it
   if not FKeep then
     inherited Free;
+end;
+
+// arti-studio: one that is connected may wait to write as well, and has no errors for select then
+function TLSocket.Connects: Boolean;
+begin
+  Result := FConnectionStatus = scConnecting;
 end;
 
 function TLSocket.SetState(const aState: TLSocketState; const TurnOn: Boolean = True): Boolean;

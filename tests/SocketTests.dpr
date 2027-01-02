@@ -1074,6 +1074,125 @@ begin
   CheckEquals(0, Events.Errors, 'no errors: ' + Events.Error);
 end;
 
+{ ---- Waiting ---- }
+
+{$ifdef WINDOWS}
+{ How long this program has worked, in ms }
+function WorkTime: Int64;
+var
+  Start, Stop, Kernel, User: TFileTime;
+begin
+  GetProcessTimes(GetCurrentProcess, Start, Stop, Kernel, User);
+  Result := (Int64(Kernel) + Int64(User)) div 10000;
+end;
+{$endif}
+
+{ The eventer waits when there is nothing to do. }
+procedure CheckQuiet(Connection: TLConnection; const What: string);
+var
+  Start: QWord;
+  Count: Integer;
+  {$if defined(WITH_VCL) and defined(WINDOWS)}
+  Work: Int64;
+  None: THandle;
+  {$endif}
+begin
+  Settle(50);
+  Start := GetTickCount64;
+  {$ifdef WITH_VCL}
+  if Kind = TLVclEventer then
+  begin
+    {$ifdef WINDOWS}
+    { A timer looks for what has happened, and looks again for 10 of 15 ms while there is something. }
+    Work := WorkTime;
+    repeat
+      MsgWaitForMultipleObjects(0, None, False, 20, QS_ALLINPUT);
+      Application.ProcessMessages;
+    until GetTickCount64 - Start >= 400;
+    Work := WorkTime - Work;
+    Check(Work < 60, Format('%s: it has worked for %d of 400 ms', [What, Work]));
+    {$endif}
+    Exit;
+  end;
+  {$endif}
+  Count := 0;
+  repeat
+    Connection.Timeout := 20;
+    Connection.CallAction;
+    Inc(Count);
+  until GetTickCount64 - Start >= 100;
+  Check(Count < 20, Format('%s: %d turns in 100 ms', [What, Count]));
+end;
+
+{ Urgent data stays where it is. Nobody would take it. }
+procedure TestUrgent;
+const
+  Size = 1024 * 1024;
+var
+  Raw: THandle;
+  Text: string;
+  I: Integer;
+begin
+  {$ifdef WINDOWS}
+  if Kind = TOtherEventer then Exit; // it asks for urgent data itself
+  {$endif}
+  Raw := RawClient(NewServer);
+  WaitFor(Events.Accepted, 1);
+  fpSend(Raw, PChar('ab'), 2, 0);
+  fpSend(Raw, PChar('u'), 1, MSG_OOB);
+  WaitFor(Events.Received, 1);
+  CheckEquals('ab', Events.Text, 'the text without it');
+  CheckQuiet(Server, 'nothing to do');
+  { While there is no space to send }
+  SetLength(Text, Size);
+  FillChar(Text[1], Size, 'a');
+  I := 0;
+  while (Server.Socks[1].Send(Text[1], Size) > 0) and (I < 100) do
+    Inc(I);
+  CheckQuiet(Server, 'no space');
+  Server.Disconnect(False);
+  CheckQuiet(Server, 'after Disconnect(False)');
+  CheckEquals(0, Events.Errors, 'no errors: ' + Events.Error);
+  FreeSocket(Raw);
+end;
+
+{ The only connection of an eventer is paused, so there is nothing to ask the system for. }
+procedure TestPaused;
+var
+  Own: TLEventer;
+begin
+  if Kind = TOtherEventer then Exit; // it does not wait then
+  Client := TLTcp.Create(nil);
+  Others.Use(Client);
+  {$ifdef WITH_VCL}
+  if Kind <> TLVclEventer then
+  {$endif}
+  begin
+    Own := Kind.Create;
+    Client.Eventer := Own;
+    Own.DeleteRef;
+  end;
+  Client.Timeout := 10;
+  Client.Connect('127.0.0.1', NewServer);
+  while (Others.Connected + Others.Errors = 0) or (Events.Accepted = 0) do
+  begin
+    Client.CallAction;
+    Step;
+  end;
+  Client.Iterator.IgnoreRead := True;
+  Server.Socks[1].SendMessage('abc');
+  CheckQuiet(Client, 'all are paused');
+  CheckEquals(0, Others.Received, 'nothing is read');
+  Client.Iterator.IgnoreRead := False;
+  while (Others.Received = 0) and (Others.Errors = 0) do
+  begin
+    Client.CallAction;
+    Step;
+  end;
+  CheckEquals('abc', Others.Text, 'now it is read');
+  CheckEquals(0, Others.Errors, 'no errors: ' + Others.Error);
+end;
+
 { Ends all connections outside of an event, while one visitor has gone without a word. A handler of
   OnError may free the connection. }
 procedure TestSoftLost;
@@ -2666,6 +2785,8 @@ begin
   RunAll('soft', TestSoft);
   RunAll('soft lost', TestSoftLost);
   RunAll('soft paused', TestSoftPaused);
+  RunAll('urgent', TestUrgent);
+  RunAll('paused', TestPaused);
   RunAll('free in events', TestFree);
   RunAll('free when lost', TestFreeLost);
   RunAll('free the socket', TestFreeSocket);

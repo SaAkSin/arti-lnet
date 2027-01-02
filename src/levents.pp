@@ -88,6 +88,7 @@ type
     constructor Create; virtual;
     destructor Destroy; override;
     procedure Free; virtual;          // this is a trick
+    function Connects: Boolean; virtual; // arti-studio: select has to look for errors, see TLSelectEventer.CallAction
     property Prev: TLHandle read FPrev write FPrev;
     property Next: TLHandle read FNext write FNext;
     property FreeNext: TLHandle read FFreeNext write FFreeNext;
@@ -280,6 +281,11 @@ end;
 function TLHandle.TellEnd: Boolean;
 begin
   Result := False;
+end;
+
+function TLHandle.Connects: Boolean;
+begin
+  Result := not FIgnoreWrite; // TLSocket knows better
 end;
 
 constructor TLHandle.Create;
@@ -781,7 +787,9 @@ begin
           fpFD_SET(Temp.FHandle, FWriteFDSet);
         if not Temp.IgnoreRead then
           fpFD_SET(Temp.FHandle, FReadFDSet);
-        if not Temp.IgnoreError then
+        // arti-studio: Windows tells only here that a connection was refused. But on all systems this is also the
+        // place for urgent data, which nobody takes, so select would return at once from now on.
+        if not Temp.IgnoreError and Temp.Connects then
           fpFD_SET(Temp.FHandle, FErrorFDSet);
         if Temp.FHandle > MaxHandle then
           MaxHandle := Temp.FHandle;
@@ -795,6 +803,13 @@ begin
     PTime := nil;
     if Limit >= 0 then
       PTime := @TempTime;
+    {$ifdef WINDOWS}
+    // arti-studio: without any socket, as when the only one is paused, select does not wait and gives an error there
+    if (FReadFDSet.fd_count = 0) and (FWriteFDSet.fd_count = 0) and (FErrorFDSet.fd_count = 0) then begin
+      n := 0;
+      Sleep(Cardinal(Limit)); // -1 is INFINITE
+    end else
+    {$endif}
     n := fpSelect(MaxHandle + 1, @FReadFDSet, @FWriteFDSet, @FErrorFDSet, PTime);
 
     if (n < 0) and not IsInterruptError(LSocketError) then
