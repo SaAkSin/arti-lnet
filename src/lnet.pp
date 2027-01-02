@@ -2322,6 +2322,6 @@ initialization
 {$endif}
 
 finalization
-  LookupsEnd := True;
+  EndLookups;
 
 end.

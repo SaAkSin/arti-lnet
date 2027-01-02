@@ -40,6 +40,7 @@ type
 
 var
   LookupsEnd: Boolean = False; // the program ends, and what a thread needs may be gone already
+  LookupCount: LongInt = 0;    // the threads that still work
 
 function IsAnyAddress(const Address: string): Boolean;
 begin
@@ -77,6 +78,7 @@ begin
     fpSend(Data^.Writer, @Sign, 1, LMSG);
     ReleaseLookup(Data);
   end;
+  InterlockedDecrement(LookupCount);
   EndThread(0); // on Unix, this lets go of the thread. Nobody waits for it.
 end;
 
@@ -146,6 +148,20 @@ begin
 end;
 {$endif}
 
+// A thread that is nearly done would find that the heap has gone. Nobody waits for a name server that
+// does not answer.
+procedure EndLookups;
+const
+  WAIT_TIME = 100; // ms
+var
+  Start: QWord;
+begin
+  LookupsEnd := True;
+  Start := GetTickCount64;
+  while (InterlockedExchangeAdd(LookupCount, 0) > 0) and (GetTickCount64 - Start < WAIT_TIME) do
+    Sleep(1);
+end;
+
 // nil when it is not possible in a thread
 function NewLookup(const aNet: Integer; const aHost: string; const aPort: Word;
   const aIntf: string): TLLookup;
@@ -181,8 +197,10 @@ begin
   Result.IgnoreWrite := True;
   Result.IgnoreError := True;
 
+  InterlockedIncrement(LookupCount);
   Thread := BeginThread(@LookupThread, Data, Id);
   if Thread = TThreadID(0) then begin
+    InterlockedDecrement(LookupCount);
     Data^.Owners := 1;
     TObject(Result).Free;
     Result := nil;
