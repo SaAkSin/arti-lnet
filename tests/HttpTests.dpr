@@ -1013,6 +1013,7 @@ var
   Peer: TEnd;
   Text: string;
   I: Integer;
+  Start: QWord;
 begin
   Fresh;
   Forms := TFormHandler.Create;
@@ -1038,6 +1039,15 @@ begin
     end;
     WaitFor(Peer, '[third');
     CheckHas('[first=50000 xxxxxxxxxxxxxxxxxxxx][second=5 hello][third=0 ]', Peer.Got, 'a form in pieces');
+    { Each part of a long variable made a copy of all of it: 30 MB took 4 seconds and more }
+    Peer.Got := '';
+    Text := 'a=b&long=' + StringOfChar('y', 30000000);
+    Start := GetTickCount64;
+    Peer.Send(Request('POST /form', 'Content-Type: application/x-www-form-urlencoded' + CRLF +
+      'Content-Length: ' + IntToStr(Length(Text)) + CRLF) + Text);
+    WaitFor(Peer, '[long', 20000);
+    CheckHas('[a=1 b][long=30000000 yyyyyyyyyyyyyyyyyyyy]', Peer.Got, 'a form with a long variable');
+    Check(GetTickCount64 - Start < 2000, Format('a variable of 30 MB in %d ms', [GetTickCount64 - Start]));
   finally
     Peer.Free;
     Server.Free;

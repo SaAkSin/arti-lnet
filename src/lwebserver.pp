@@ -30,7 +30,7 @@ interface
 
 uses
   sysutils, classes, lhttp, lhttputil, lmimetypes, levents,
-  lprocess, process, lfastcgi, fastcgi_base;
+  lprocess, process, lfastcgi, fastcgi_base, lstrbuffer;
 
 type
   TLMultipartParameter = (mpContentType, mpContentDisposition, mpContentTransferEncoding,
@@ -270,7 +270,7 @@ type
     FOnExtraHeaders: TNotifyEvent;
     FOnFillBuffer: TFillBufferEvent;
     FHandleInput: THandleInputMethod;
-    FInputRest: string; // arti-studio: the start of a variable whose end has not come yet
+    FInputRest: TStringBuffer; // arti-studio: the start of a variable whose end has not come yet
 
     procedure DoneInput; override;
     function  FillBuffer: TWriteBlockStatus; override;
@@ -312,7 +312,7 @@ var
 implementation
 
 uses
-  sockets, lstrbuffer {$ifdef UNIX}, lspawnfcgi{$endif};
+  sockets {$ifdef UNIX}, lspawnfcgi{$endif};
 
 { Example handlers }
 
@@ -1306,6 +1306,7 @@ constructor TFormOutput.Create(ASocket: TLHTTPSocket);
 begin
   inherited;
   FRequestVars := TStringList.Create;
+  FInputRest := InitStringBuffer(256);
 end;
 
 destructor TFormOutput.Destroy;
@@ -1320,6 +1321,7 @@ begin
     FRequestVars.Objects[I] := nil;
   end;
   FRequestVars.Free;
+  FreeMem(FInputRest.Memory);
   inherited;
 end;
 
@@ -1366,8 +1368,8 @@ end;
 
 procedure TFormOutput.DoneInput;
 begin
-  AddVariables(pchar(FInputRest), Length(FInputRest), URIParamSepChar);
-  FInputRest := '';
+  AddVariables(FInputRest.Memory, FInputRest.Pos-FInputRest.Memory, URIParamSepChar);
+  ClearStringBuffer(FInputRest);
   if Assigned(FOnExtraHeaders) then
     FOnExtraHeaders(Self);
   TLHTTPServerSocket(FSocket).StartResponse(Self);
@@ -1376,21 +1378,19 @@ end;
 function TFormOutput.HandleInputFormURL(ABuffer: pchar; ASize: integer): integer;
 var
   lSize: integer;
-  lText: string;
 begin
-  // arti-studio: a variable that came in two parts became two wrong ones
+  // arti-studio: a variable that came in two parts became two wrong ones. The buffer doubles
+  // its size when it is full, so that a long variable is not copied again with each part.
   lSize := ASize;
   while (lSize > 0) and (ABuffer[lSize-1] <> URIParamSepChar) do
     dec(lSize);
   if lSize > 0 then
   begin
-    SetString(lText, ABuffer, lSize);
-    FInputRest := FInputRest + lText;
-    AddVariables(pchar(FInputRest), Length(FInputRest), URIParamSepChar);
-    FInputRest := '';
+    AppendString(FInputRest, ABuffer, lSize);
+    AddVariables(FInputRest.Memory, FInputRest.Pos-FInputRest.Memory, URIParamSepChar);
+    ClearStringBuffer(FInputRest);
   end;
-  SetString(lText, ABuffer+lSize, ASize-lSize);
-  FInputRest := FInputRest + lText;
+  AppendString(FInputRest, ABuffer+lSize, ASize-lSize);
   Result := ASize;
 end;
 
