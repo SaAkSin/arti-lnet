@@ -1013,12 +1013,16 @@ end;
 
 procedure TSimpleCGIOutput.CGIProcHasOutput(AHandle: TLHandle);
 begin
-  FOutputWaits := true;
-  WriteCGIBlock;
-  // arti-studio: the event would come again and again while the browser does not read
-  if FOutputWaits and not FParsingHeaders then
-    FProcess.OutputEvent.IgnoreRead := true;
-  EventDone;
+  EnterEvent;
+  try
+    FOutputWaits := true;
+    WriteCGIBlock;
+    // arti-studio: the event would come again and again while the browser does not read
+    if FOutputWaits and not FParsingHeaders then
+      FProcess.OutputEvent.IgnoreRead := true;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TSimpleCGIOutput.CGIProcHasStderr(AHandle: TLHandle);
@@ -1073,22 +1077,40 @@ end;
 
 procedure TFastCGIOutput.RequestEnd(ARequest: TLFastCGIRequest);
 begin
-  FRequest.OnEndRequest := nil;
-  FRequest.OnInput := nil;
-  FRequest.OnOutput := nil;
-  FRequest := nil;
-  { trigger final write, to flush output to socket }
-  WriteCGIBlock;
+  EnterEvent;
+  try
+    FRequest.OnEndRequest := nil;
+    FRequest.OnInput := nil;
+    FRequest.OnOutput := nil;
+    FRequest.OnStderr := nil;
+    FRequest := nil;
+    if ARequest.Failed and not FParsingHeaders then
+      // arti-studio: a part of the page looked like the whole one
+      FSocket.Disconnect
+    else
+      { trigger final write, to flush output to socket }
+      WriteCGIBlock;
+    // arti-studio: the browser may still be sending
+    if FInputPaused then
+      ContinueInput;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TFastCGIOutput.RequestNeedInput(ARequest: TLFastCGIRequest);
 begin
-  FSocket.ParseBuffer;
+  ContinueInput;
 end;
 
 procedure TFastCGIOutput.RequestHasOutput(ARequest: TLFastCGIRequest);
 begin
-  WriteCGIBlock;
+  EnterEvent;
+  try
+    WriteCGIBlock;
+  finally
+    EventDone;
+  end;
 end;
 
 procedure TFastCGIOutput.RequestHasStderr(ARequest: TLFastCGIRequest);
@@ -1096,23 +1118,35 @@ var
   lBuf: array[0..1023] of char;
   lRead: integer;
 begin
-  lRead := ARequest.Get(lBuf, sizeof(lBuf)-1);
-  lBuf[lRead] := #0;
-  write(pchar(@lBuf[0]));
+  // arti-studio: what was left stood in front of the output for ever
+  repeat
+    lRead := ARequest.Get(lBuf, sizeof(lBuf)-1);
+    lBuf[lRead] := #0;
+    if EnableWriteln then
+      write(pchar(@lBuf[0]));
+  until lRead = 0;
 end;
 
 function  TFastCGIOutput.HandleInput(ABuffer: pchar; ASize: integer): integer;
 begin
+  // arti-studio: the program may have ended the request already
+  if FRequest = nil then exit(ASize);
   Result := FRequest.SendInput(ABuffer, ASize);
+  FInputPaused := Result < ASize;
 end;
 
 function  TFastCGIOutput.WriteCGIData: TWriteBlockStatus;
 var
-  lRead: integer;
+  lRead, lSize: integer;
 begin
   if FRequest = nil then exit(wsDone);
   if FRequest.OutputDone then exit(wsDone);
-  lRead := FRequest.Get(@FBuffer[FReadPos], FBufferSize-FReadPos);
+  lSize := FBufferSize-FReadPos;
+  // arti-studio: what comes after the header moves a bit, see ParseHeaders
+  if FParsingHeaders then
+    dec(lSize, 32);
+  if lSize <= 0 then exit(wsDone);
+  lRead := FRequest.Get(@FBuffer[FReadPos], lSize);
   Inc(FReadPos, lRead);
   Result := InputBufferEmptyToWriteStatus[lRead = 0];
 end;

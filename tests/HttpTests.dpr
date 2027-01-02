@@ -8,8 +8,8 @@ program HttpTests;
 
 uses
   {$ifdef UNIX} BaseUnix, {$endif}
-  SysUtils, Classes, Types, Sockets, Testing, lEvents, lNet, lNetSSL, lHTTP, lHTTPUtil, lWebServer, lProcess,
-  lFastCGI, lStrBuffer;
+  SysUtils, Classes, Math, Types, Sockets, Testing, lEvents, lNet, lNetSSL, lHTTP, lHTTPUtil, lWebServer, lProcess,
+  lFastCGI, FastCGI_Base, lStrBuffer;
 
 const
   CRLF = #13#10;
@@ -310,10 +310,13 @@ end;
 function WaitFor(Peer: TEnd; const Text: string; Time: Integer = MaxWait): Boolean;
 var
   Start: QWord;
+  Seen: Integer;      // in this much of Got it is not
 begin
   Start := GetTickCount64;
+  Seen := 0;
   repeat
-    Result := Pos(Text, Peer.Got) > 0;
+    Result := Pos(Text, Peer.Got, Seen + 1) > 0;
+    Seen := Max(0, Length(Peer.Got) - Length(Text));
     if Result or (Peer.Closes > 0) and not Peer.Ready then Exit;
     Loop.CallAction;
   until GetTickCount64 - Start > Time;
@@ -374,38 +377,42 @@ begin
 end;
 
 { The body of a chunked answer, or what is wrong with it }
-function Unchunk(Text: string): string;
+function Unchunk(const Text: string): string;
 var
-  Size, At: Integer;
+  Size, At, Start: Integer;
 begin
   Result := '';
-  Text := Body(Text);
+  Start := Pos(CRLF + CRLF, Text) + 4;
   repeat
-    At := Pos(CRLF, Text);
+    At := Pos(CRLF, Text, Start);
     if At = 0 then Exit('no size after ' + IntToStr(Length(Result)) + ' bytes');
-    if not TryStrToInt('$' + Copy(Text, 1, At - 1), Size) then
+    if not TryStrToInt('$' + Copy(Text, Start, At - Start), Size) then
       Exit('a wrong size after ' + IntToStr(Length(Result)) + ' bytes');
-    Delete(Text, 1, At + 1);
-    if Copy(Text, Size + 1, 2) <> CRLF then
+    if Copy(Text, At + 2 + Size, 2) <> CRLF then
       Exit('a wrong end after ' + IntToStr(Length(Result)) + ' bytes');
-    Result := Result + Copy(Text, 1, Size);
-    Delete(Text, 1, Size + 2);
+    Result := Result + Copy(Text, At + 2, Size);
+    Start := At + 2 + Size + 2;
   until Size = 0;
 end;
 
 { A text in which each part is different }
 function LongText(Size: Integer): string;
 var
-  I: Integer;
+  I, At, Count: Integer;
+  Part: ShortString;
 begin
-  Result := '';
+  SetLength(Result, Size);
+  At := 0;
   I := 0;
-  while Length(Result) < Size do
+  while At < Size do
   begin
     Inc(I);
-    Result := Result + IntToStr(I) + ' ';
+    Str(I, Part);
+    Part := Part + ' ';
+    Count := Min(Length(Part), Size - At);
+    Move(Part[1], Result[At + 1], Count);
+    Inc(At, Count);
   end;
-  SetLength(Result, Size);
 end;
 
 procedure CheckHas(const Part, Text, What: string);
@@ -750,6 +757,7 @@ begin
   end;
 end;
 
+{$ifdef UNIX}
 { The file changes while the answer is under way }
 procedure TestChangingFile;
 const
@@ -812,9 +820,14 @@ begin
     DeleteFile(Name);
   end;
 end;
+{$endif}
 
 { What is in one request after another on the same connection }
 procedure TestRequests;
+const
+  { Windows throws an answer away when the connection is closed before all of the input was read. }
+  Lines = {$ifdef WINDOWS} 30 {$else} 60 {$endif};
+  More = {$ifdef WINDOWS} 10 {$else} 9000 {$endif};
 var
   Server: TServer;
   Peer: TEnd;
@@ -880,7 +893,7 @@ begin
     Big := LongText(100000);
     Text := Request('POST /echo/', 'Content-Length: 100000' + CRLF) + Big + 'GET /small.txt HTTP/1.1' +
       CRLF + 'Host: a' + CRLF;
-    for I := 1 to 60 do
+    for I := 1 to Lines do
       Text := Text + 'X-' + IntToStr(I) + ': ' + StringOfChar('y', 100) + CRLF;
     Peer.Got := '';
     Peer.Send(Text);
@@ -931,7 +944,7 @@ begin
     CheckHas(' 404 ', Server.Ask(Request('GET http://a', 'Connection: close' + CRLF)),
       'an address without a path');
     CheckHas(' 501 ', Server.Ask(Request('POST /echo/', 'Transfer-Encoding: gzip' + CRLF) +
-      StringOfChar('x', 9000)), 'an encoding that nobody knows');
+      StringOfChar('x', More)), 'an encoding that nobody knows');
     for Text in TStringArray.Create('10000000000000005' + CRLF + 'hello' + CRLF,
       'x' + CRLF + 'hello' + CRLF, '5' + CRLF + 'helloGET' + CRLF, '5x' + CRLF + 'hello' + CRLF,
       '5;' + StringOfChar('x', 40000)) do
@@ -1623,6 +1636,738 @@ begin
 end;
 {$endif}
 
+{ A program behind FastCGI }
+
+const
+  FcgiText = 'Content-Type: text/plain' + CRLF + CRLF;
+
+type
+  TAppRequest = record
+    Socket: TLSocket;
+    Id: Integer;
+    Params, Input: string;
+    ParamsDone, InputDone, Aborted: Boolean;
+  end;
+
+  TAppEnd = class
+    Socket: TLSocket;
+    Got: string;
+    Rest: TStringList;    // records
+    At: Integer;          // so much of the first one was sent
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+  TApp = class
+  private
+    Ends: TList;
+    function EndOf(Socket: TLSocket): TAppEnd;
+    procedure Accepted(Socket: TLSocket);
+    procedure Receive(Socket: TLSocket);
+    procedure CanSend(Socket: TLSocket);
+    procedure Disconnected(Socket: TLSocket);
+    procedure Error(const Text: string; Socket: TLSocket);
+    procedure GotRecord(Peer: TAppEnd; Kind, Id: Integer; const Text: string);
+    procedure Ready(N: Integer);
+  public
+    Tcp: TLTcp;
+    Port: Word;
+    Requests: array of TAppRequest;
+    Values: string;       // what it answers to FCGI_GET_VALUES
+    Asked: Integer;       // how often
+    Likes: string;        // php: ends the connection after it has answered that
+    Manual: Boolean;      // the test answers
+    Accepts, Closes: Integer;
+    Errors: string;
+    constructor Create;
+    destructor Destroy; override;
+    procedure SendRecord(Socket: TLSocket; Kind, Id: Integer; const Text: string; Padding: Integer = 0);
+    procedure Say(N: Integer; const Text: string);
+    procedure Finish(N: Integer);
+    procedure Close(N: Integer);
+    function Param(N: Integer; const Name: string): string;
+  end;
+
+constructor TAppEnd.Create;
+begin
+  Rest := TStringList.Create;
+end;
+
+destructor TAppEnd.Destroy;
+begin
+  Rest.Free;
+  inherited Destroy;
+end;
+
+function Pair(const Name, Value: string): string;
+begin
+  Result := Chr(Length(Name)) + Chr(Length(Value)) + Name + Value;
+end;
+
+constructor TApp.Create;
+begin
+  Ends := TList.Create;
+  Tcp := TLTcp.Create(nil);
+  Tcp.Eventer := Loop;
+  Tcp.OnAccept := Accepted;
+  Tcp.OnReceive := Receive;
+  Tcp.OnCanSend := CanSend;
+  Tcp.OnDisconnect := Disconnected;
+  Tcp.OnError := Error;
+  Check(Tcp.Listen(0, '127.0.0.1'), 'the program listens');
+  Port := PortOf(Tcp);
+  Values := Pair('FCGI_MAX_REQS', '1') + Pair('FCGI_MPXS_CONNS', '0') + Pair('FCGI_MAX_CONNS', '1');
+end;
+
+destructor TApp.Destroy;
+var
+  I: Integer;
+begin
+  Tcp.Free;
+  for I := 0 to Ends.Count - 1 do
+    TObject(Ends[I]).Free;
+  Ends.Free;
+  inherited Destroy;
+end;
+
+function TApp.EndOf(Socket: TLSocket): TAppEnd;
+var
+  I: Integer;
+begin
+  for I := 0 to Ends.Count - 1 do
+    if TAppEnd(Ends[I]).Socket = Socket then
+      Exit(TAppEnd(Ends[I]));
+  Result := nil;
+end;
+
+procedure TApp.Accepted(Socket: TLSocket);
+var
+  Peer: TAppEnd;
+begin
+  Inc(Accepts);
+  { One that was lost without an event had the same address. }
+  Peer := EndOf(Socket);
+  if Peer <> nil then
+    Peer.Socket := nil;
+  Peer := TAppEnd.Create;
+  Peer.Socket := Socket;
+  Ends.Add(Peer);
+end;
+
+procedure TApp.Disconnected(Socket: TLSocket);
+var
+  Peer: TAppEnd;
+begin
+  Inc(Closes);
+  Peer := EndOf(Socket);
+  if Peer <> nil then
+    Peer.Socket := nil;
+end;
+
+procedure TApp.Error(const Text: string; Socket: TLSocket);
+begin
+end;
+
+procedure TApp.CanSend(Socket: TLSocket);
+var
+  Peer: TAppEnd;
+  Sent: Integer;
+  Text: string;
+begin
+  Peer := EndOf(Socket);
+  while (Peer <> nil) and (Peer.Socket <> nil) and (Peer.Rest.Count > 0) do
+  begin
+    Text := Peer.Rest[0];
+    Sent := Socket.Send(Text[Peer.At + 1], Length(Text) - Peer.At);
+    if Sent <= 0 then Break;
+    Inc(Peer.At, Sent);
+    if Peer.At < Length(Text) then Continue;
+    Peer.At := 0;
+    Peer.Rest.Delete(0);
+  end;
+end;
+
+procedure TApp.SendRecord(Socket: TLSocket; Kind, Id: Integer; const Text: string; Padding: Integer);
+var
+  Peer: TAppEnd;
+begin
+  Peer := EndOf(Socket);
+  if Peer = nil then Exit;
+  Peer.Rest.Add(#1 + Chr(Kind) + Chr(Id shr 8) + Chr(Id and 255) + Chr(Length(Text) shr 8) +
+    Chr(Length(Text) and 255) + Chr(Padding) + #0 + Text + StringOfChar('p', Padding));
+  CanSend(Socket);
+end;
+
+{ To the output, in records of a size that changes }
+procedure TApp.Say(N: Integer; const Text: string);
+var
+  At, Size: Integer;
+begin
+  At := 1;
+  Size := 1;
+  repeat
+    SendRecord(Requests[N].Socket, FCGI_STDOUT, Requests[N].Id, Copy(Text, At, Size), Size mod 8);
+    Inc(At, Size);
+    Size := Size * 7 mod 65521;
+  until At > Length(Text);
+end;
+
+procedure TApp.Finish(N: Integer);
+begin
+  SendRecord(Requests[N].Socket, FCGI_STDOUT, Requests[N].Id, '');
+  SendRecord(Requests[N].Socket, FCGI_END_REQUEST, Requests[N].Id, #0#0#0#0#0#0#0#0);
+end;
+
+procedure TApp.Close(N: Integer);
+var
+  Peer: TAppEnd;
+begin
+  Peer := EndOf(Requests[N].Socket);
+  if Peer = nil then Exit;
+  while (Peer.Socket <> nil) and (Peer.Rest.Count > 0) do
+    Loop.CallAction;
+  if Peer.Socket <> nil then
+    Peer.Socket.Disconnect;
+  Peer.Socket := nil;
+end;
+
+function TApp.Param(N: Integer; const Name: string): string;
+var
+  At: Integer;
+
+  function Size: Integer;
+  begin
+    Result := Ord(Requests[N].Params[At]);
+    Inc(At);
+    if Result < 128 then Exit;
+    Result := (Result and 127) shl 24 + Ord(Requests[N].Params[At]) shl 16 +
+      Ord(Requests[N].Params[At + 1]) shl 8 + Ord(Requests[N].Params[At + 2]);
+    Inc(At, 3);
+  end;
+
+var
+  First, Second: Integer;
+begin
+  At := 1;
+  while At <= Length(Requests[N].Params) - 1 do
+  begin
+    First := Size;
+    Second := Size;
+    if Copy(Requests[N].Params, At, First) = Name then
+      Exit(Copy(Requests[N].Params, At + First, Second));
+    Inc(At, First + Second);
+  end;
+  Result := 'there is no ' + Name;
+end;
+
+procedure TApp.Receive(Socket: TLSocket);
+var
+  Peer: TAppEnd;
+  Text: string;
+  Size: Integer;
+begin
+  Peer := EndOf(Socket);
+  if (Peer = nil) or (Socket.GetMessage(Text) <= 0) then Exit;
+  Peer.Got := Peer.Got + Text;
+  while (Peer.Socket <> nil) and (Length(Peer.Got) >= 8) do
+  begin
+    Size := Ord(Peer.Got[5]) shl 8 + Ord(Peer.Got[6]);
+    if Peer.Got[1] <> #1 then
+    begin
+      Errors := Errors + 'no record; ';
+      Peer.Got := '';
+      Exit;
+    end;
+    if Length(Peer.Got) < 8 + Size + Ord(Peer.Got[7]) then Exit;
+    Text := Peer.Got;
+    Delete(Peer.Got, 1, 8 + Size + Ord(Text[7]));
+    GotRecord(Peer, Ord(Text[2]), Ord(Text[3]) shl 8 + Ord(Text[4]), Copy(Text, 9, Size));
+  end;
+end;
+
+procedure TApp.GotRecord(Peer: TAppEnd; Kind, Id: Integer; const Text: string);
+var
+  N: Integer;
+begin
+  if Kind = FCGI_GET_VALUES then
+  begin
+    Inc(Asked);
+    if (Id <> 0) or (Pos('FCGI_MAX_REQS', Text) = 0) then
+      Errors := Errors + 'wrong question; ';
+    SendRecord(Peer.Socket, FCGI_GET_VALUES_RESULT, 0, Values, 3);
+    if Likes = 'php' then
+    begin
+      Peer.Socket.Disconnect;
+      Peer.Socket := nil;
+    end;
+    Exit;
+  end;
+  N := High(Requests);
+  if Kind = FCGI_BEGIN_REQUEST then
+  begin
+    Inc(N);
+    SetLength(Requests, N + 1);
+    Requests[N].Socket := Peer.Socket;
+    Requests[N].Id := Id;
+    if Text <> #0#1#1#0#0#0#0#0 then
+      Errors := Errors + 'wrong begin; ';
+    Exit;
+  end;
+  while (N >= 0) and ((Requests[N].Socket <> Peer.Socket) or (Requests[N].Id <> Id)) do
+    Dec(N);
+  if N < 0 then
+    Errors := Errors + Format('%d for nothing; ', [Kind])
+  else if Kind = FCGI_ABORT_REQUEST then
+  begin
+    Requests[N].Aborted := True;
+    if not Manual then
+      Finish(N);
+  end
+  else if (Kind = FCGI_PARAMS) and not Requests[N].ParamsDone then
+  begin
+    Requests[N].Params := Requests[N].Params + Text;
+    Requests[N].ParamsDone := Text = '';
+  end
+  else if (Kind = FCGI_STDIN) and Requests[N].ParamsDone and not Requests[N].InputDone then
+  begin
+    Requests[N].Input := Requests[N].Input + Text;
+    Requests[N].InputDone := Text = '';
+    if (Text = '') and not Manual then
+      Ready(N);
+  end
+  else
+    Errors := Errors + Format('%d at the wrong time; ', [Kind]);
+end;
+
+{ The address says what to answer: ?echo, or ?5000 for a text of this length }
+procedure TApp.Ready(N: Integer);
+var
+  Size: Integer;
+begin
+  Say(N, FcgiText);
+  if TryStrToInt(Param(N, 'QUERY_STRING'), Size) then
+    Say(N, LongText(Size))
+  else
+    Say(N, Format('%d %s', [Length(Requests[N].Input), Requests[N].Input]));
+  Finish(N);
+end;
+
+type
+  { A server with such a program behind it }
+  TAppServer = class(TServer)
+    App: TApp;
+    Fcgi: TPHPFastCGIHandler;
+    constructor Create;
+    destructor Destroy; override;
+  end;
+
+constructor TAppServer.Create;
+begin
+  App := TApp.Create;
+  inherited Create;
+  Files.Methods := Files.Methods + [hmPost];
+  Fcgi := TPHPFastCGIHandler.Create;
+  Files.RegisterHandler(Fcgi);
+  Fcgi.Pool.Eventer := Loop;
+  Fcgi.Host := '127.0.0.1';
+  Fcgi.Port := App.Port;
+end;
+
+destructor TAppServer.Destroy;
+begin
+  inherited Destroy;
+  Fcgi.Free;
+  App.Free;
+end;
+
+function WaitRequests(App: TApp; Count: Integer): Boolean;
+var
+  Start: QWord;
+begin
+  Start := GetTickCount64;
+  repeat
+    Result := (Length(App.Requests) >= Count) and App.Requests[Count - 1].InputDone;
+    if Result then Exit;
+    Loop.CallAction;
+  until GetTickCount64 - Start > MaxWait;
+end;
+
+procedure TestFastCGI;
+const
+  Close = 'Connection: close' + CRLF;
+  Chunked_End = CRLF + '0' + CRLF + CRLF;
+var
+  Server: TAppServer;
+  App: TApp;
+  Peer, Other: TEnd;
+  Query: TLFastCGIRequest;
+  Text, Big: string;
+  I: Integer;
+begin
+  EnableWriteln := False;
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  SaveText(Dir + 'root' + PathDelim + 'small.txt', 'small');
+  { Each request of the server gets a connection of its own here. }
+  Fresh;
+  Server := TAppServer.Create;
+  App := Server.App;
+  Peer := nil;
+  Other := nil;
+  try
+    Text := Server.Ask(Request('GET /a.php?a=b', Close));
+    CheckHas('HTTP/1.1 200 ', Text, 'the first request');
+    CheckHas('Content-Type: text/plain' + CRLF, Text, 'its type');
+    CheckEquals('0 ', Unchunk(Text), 'its body');
+    CheckEquals(1, Length(App.Requests), 'one request');
+    if Length(App.Requests) = 0 then Exit;
+    CheckEquals('a=b', App.Param(0, 'QUERY_STRING'), 'the program knows the address');
+    CheckEquals('GET', App.Param(0, 'REQUEST_METHOD'), 'the method');
+    CheckEquals(ExcludeTrailingPathDelimiter(Dir) + PathDelim + 'root' + PathDelim + 'a.php',
+      App.Param(0, 'SCRIPT_FILENAME'), 'the file');
+    Peer := TEnd.Connect(Server.Port);
+    for I := 2 to 4 do
+    begin
+      Peer.Got := '';
+      Peer.Send(Request('GET /a.php?300'));
+      Check(WaitFor(Peer, Chunked_End), 'another request');
+      CheckEquals(LongText(300), Unchunk(Peer.Got), 'its body');
+    end;
+    CheckEquals(1, App.Asked, 'the values are asked for once');
+    CheckEquals(4, App.Accepts, 'connections');
+    { Parameters that do not fit in one record }
+    Big := LongText(150000);
+    Query := Server.Fcgi.Pool.BeginRequest(FCGI_RESPONDER);
+    Check(Query <> nil, 'a request without a visitor');
+    for I := 1 to 3 do
+      Query.SendParam('P' + IntToStr(I), Copy(Big, 1, I * 40000));
+    Query.SendParam('P4', Big);
+    Query.SendParam('QUERY_STRING', '1');
+    Query.DoneParams;
+    Query.DoneInput;
+    Check(WaitRequests(App, 5), 'it has come');
+    for I := 1 to 3 do
+      CheckSame(Copy(Big, 1, I * 40000), App.Param(4, 'P' + IntToStr(I)), 'a long parameter');
+    CheckSame(Big, App.Param(4, 'P4'), 'a longer one');
+    Settle(20);
+    { Input }
+    Peer.Got := '';
+    Peer.Send(Request('POST /a.php?echo', 'Content-Length: 10' + CRLF) + '12345');
+    Settle(20);
+    Peer.Send('67890');
+    Check(WaitFor(Peer, Chunked_End), 'input in two parts');
+    CheckEquals('10 1234567890', Unchunk(Peer.Got), 'what the program got');
+    Big := LongText(3000000);
+    Peer.Got := '';
+    Peer.Send(Request('POST /a.php?echo', 'Content-Length: 3000000' + CRLF) + Big);
+    Check(WaitFor(Peer, Chunked_End), 'much input');
+    CheckSame('3000000 ' + Big, Unchunk(Peer.Got), 'much input');
+    { A program that does not read for a while }
+    App.Manual := True;
+    I := Length(App.Requests);
+    Peer.Got := '';
+    Peer.Send(Request('POST /a.php?echo', 'Content-Length: 3000000' + CRLF) + Copy(Big, 1, 10));
+    while (Length(App.Requests) <= I) and (Idle(5) < 1000) do;
+    App.Requests[I].Socket.IgnoreRead := True;
+    Peer.Send(Copy(Big, 11, MaxInt));
+    Settle(100);
+    Check(Idle < 20, 'the program does not read, and the server waits');
+    Other := TEnd.Connect(Server.Port);
+    Other.Send(Request('GET /small.txt'));
+    Check(WaitFor(Other, 'small'), 'another visitor');
+    FreeAndNil(Other);
+    App.Requests[I].Socket.IgnoreRead := False;
+    Check(WaitRequests(App, I + 1), 'all of the input');
+    CheckSame(Big, App.Requests[I].Input, 'the same input');
+    App.Say(I, FcgiText + 'done');
+    App.SendRecord(App.Requests[I].Socket, FCGI_STDERR, App.Requests[I].Id, LongText(5000));
+    App.Say(I, ' all');
+    App.Finish(I);
+    Check(WaitFor(Peer, Chunked_End), 'its answer');
+    CheckEquals('done all', Unchunk(Peer.Got), 'what it said, without the complaints');
+    App.Manual := False;
+    { Much output for a visitor that does not read for a while }
+    Peer.Got := '';
+    Peer.Send(Request('GET /a.php?2000000'));
+    Check(WaitFor(Peer, CRLF + CRLF), 'some output');
+    Peer.Pause(True);
+    Settle(100);
+    Peer.Pause(False);
+    Check(WaitFor(Peer, Chunked_End), 'all of it');
+    CheckSame(LongText(2000000), Unchunk(Peer.Got), 'some output');
+    Other := TEnd.Connect(Server.Port);
+    Other.Keep := 300;
+    Other.Send(Request('GET /a.php?20000000', Close));
+    Check(WaitFor(Other, CRLF + CRLF), 'much output');
+    Other.Pause(True);
+    Settle(200);
+    Check(Idle < 20, 'nobody reads, and the server waits');
+    Other.Pause(False);
+    Check(WaitClosed(Other), 'the end of it');
+    Check(Other.Count > 20000000, 'not less');
+    FreeAndNil(Other);
+    { A visitor that goes amid the output }
+    for I := 1 to 3 do
+    begin
+      Other := TEnd.Connect(Server.Port);
+      Other.Send(Request('GET /a.php?20000000'));
+      Check(WaitFor(Other, CRLF + CRLF), 'much output again');
+      FreeAndNil(Other);
+      Settle(20);
+    end;
+    Peer.Got := '';
+    Peer.Send(Request('GET /a.php?300'));
+    Check(WaitFor(Peer, Chunked_End), 'the next one');
+    CheckEquals(LongText(300), Unchunk(Peer.Got), 'its body');
+    { What a program may do wrong }
+    App.Manual := True;
+    I := Length(App.Requests);
+    Peer.Got := '';
+    Peer.Send(Request('GET /a.php'));
+    Check(WaitRequests(App, I + 1), 'a request');
+    App.Finish(I);
+    Check(WaitFor(Peer, ' 500 '), 'a program that says nothing');
+    Check(WaitClosed(Peer), 'the connection is closed');
+    Peer.Free;
+    Peer := TEnd.Connect(Server.Port);
+    Inc(I);
+    Peer.Send(Request('GET /a.php'));
+    Check(WaitRequests(App, I + 1), 'a request');
+    App.Close(I);
+    Check(WaitFor(Peer, ' 500 '), 'the program ends before it answers');
+    Check(WaitClosed(Peer), 'the connection is closed');
+    Peer.Free;
+    Peer := TEnd.Connect(Server.Port);
+    CheckEquals(I + 1, Length(App.Requests), 'it is not asked again');
+    Inc(I);
+    Peer.Send(Request('GET /a.php'));
+    Check(WaitRequests(App, I + 1), 'a request');
+    App.Say(I, FcgiText + 'the start');
+    Check(WaitFor(Peer, 'the start'), 'the start of an answer');
+    App.Close(I);
+    Check(WaitClosed(Peer), 'the program ends amid its answer');
+    CheckEquals(0, Pos(Chunked_End, Peer.Got), 'this is not the end of it');
+    FreeAndNil(Peer);
+    { A record of a request that has ended, and others that nobody knows }
+    Peer := TEnd.Connect(Server.Port);
+    Inc(I);
+    Peer.Send(Request('GET /a.php'));
+    Check(WaitRequests(App, I + 1), 'a request');
+    App.SendRecord(App.Requests[I].Socket, FCGI_STDOUT, 77, 'nobody');
+    App.SendRecord(App.Requests[I].Socket, 99, App.Requests[I].Id, 'nothing');
+    App.Say(I, FcgiText + 'hello');
+    App.Finish(I);
+    App.Finish(I);
+    Check(WaitFor(Peer, Chunked_End), 'an answer after other records');
+    CheckEquals('hello', Unchunk(Peer.Got), 'its text');
+    App.Manual := False;
+    CheckEquals('', App.Errors, 'what the program complains about');
+  finally
+    Peer.Free;
+    Other.Free;
+    Server.Free;
+    Done;
+  end;
+end;
+
+{ A connection for more than one request }
+procedure TestFastCGIKept;
+const
+  Chunked_End = CRLF + '0' + CRLF + CRLF;
+var
+  Server: TAppServer;
+  App: TApp;
+  Peers: array[0..3] of TEnd;
+  I, First: Integer;
+  Big: string;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  Fresh;
+  Server := TAppServer.Create;
+  App := Server.App;
+  FillChar(Peers, SizeOf(Peers), 0);
+  try
+    Server.Fcgi.Pool.MaxRequestsConn := 1000;
+    App.Values := Pair('FCGI_MPXS_CONNS', '1') + Pair('FCGI_MAX_REQS', '3') + Pair('FCGI_MAX_CONNS', '1') +
+      Pair('FCGI_ELSE', 'x');
+    for I := 0 to 3 do
+      Peers[I] := TEnd.Connect(Server.Port);
+    for I := 1 to 3 do
+    begin
+      Peers[0].Got := '';
+      Peers[0].Send(Request('GET /a.php?300'));
+      Check(WaitFor(Peers[0], Chunked_End), 'a request');
+      CheckEquals(LongText(300), Unchunk(Peers[0].Got), 'its body');
+    end;
+    CheckEquals(1, App.Accepts, 'one connection');
+    { Three at once, and one too many }
+    App.Manual := True;
+    First := Length(App.Requests);
+    Big := LongText(200000);
+    for I := 0 to 3 do
+    begin
+      Peers[I].Got := '';
+      if I < 3 then
+      begin
+        Peers[I].Send(Request(Format('POST /a.php?%d', [I]), 'Content-Length: 200000' + CRLF) + Big);
+        Check(WaitRequests(App, First + I + 1), 'one of three requests');
+      end
+      else
+        Peers[I].Send(Request('GET /a.php'));
+    end;
+    Check(WaitFor(Peers[3], ' 500 '), 'there is no place for the fourth one');
+    CheckEquals(1, App.Accepts, 'one connection for three');
+    for I := 0 to 2 do
+      CheckSame(Big, App.Requests[First + I].Input, 'its input');
+    { The first one has much output that its visitor does not read. The second one does not get it. }
+    App.Say(First + 1, FcgiText + 'second');
+    Check(WaitFor(Peers[1], 'second'), 'the start of the second one');
+    Peers[0].Pause(True);
+    App.Say(First, FcgiText + LongText(8000000));
+    Settle(50);
+    App.Say(First + 1, ' end');
+    App.Finish(First + 1);
+    App.Say(First + 2, FcgiText + 'third');
+    App.Finish(First + 2);
+    Settle(50);
+    Check(Idle < 20, 'the server waits');
+    Peers[0].Pause(False);
+    App.Finish(First);
+    for I := 0 to 2 do
+      Check(WaitFor(Peers[I], Chunked_End), 'its end');
+    CheckSame(LongText(8000000), Unchunk(Peers[0].Got), 'the first one');
+    CheckEquals('second end', Unchunk(Peers[1].Got), 'the second one');
+    CheckEquals('third', Unchunk(Peers[2].Got), 'the third one');
+    { A visitor goes, and the others go on. }
+    First := Length(App.Requests);
+    for I := 0 to 1 do
+    begin
+      Peers[I].Got := '';
+      Peers[I].Send(Request('GET /a.php'));
+      Check(WaitRequests(App, First + I + 1), 'one of two requests');
+    end;
+    Peers[1].Pause(True);
+    App.Say(First + 1, FcgiText + LongText(8000000));
+    Settle(50);
+    App.Say(First, FcgiText + 'still here');
+    FreeAndNil(Peers[1]);
+    Check(WaitFor(Peers[0], 'still here'), 'the one behind it');
+    Settle(20);
+    Check(App.Requests[First + 1].Aborted, 'the program knows that the other one has gone');
+    App.Finish(First + 1);
+    App.Finish(First);
+    Check(WaitFor(Peers[0], Chunked_End), 'the end of the one that stays');
+    { The program does not want all of the input. }
+    First := Length(App.Requests);
+    Peers[0].Got := '';
+    Peers[0].Send(Request('POST /a.php', 'Content-Length: 8000000' + CRLF) + 'x');
+    I := 0;
+    while (Length(App.Requests) <= First) and (I < 1000) do
+    begin
+      Idle(5);
+      Inc(I);
+    end;
+    App.Requests[First].Socket.IgnoreRead := True;
+    Peers[0].Send(Copy(LongText(8000000), 2, MaxInt));
+    Settle(50);
+    App.Say(First, FcgiText + 'enough');
+    App.Finish(First);
+    Settle(50);
+    App.Requests[First].Socket.IgnoreRead := False;
+    Check(WaitFor(Peers[0], Chunked_End), 'an answer before the end of the input');
+    Peers[0].Got := '';
+    Peers[0].Send(Request('GET /a.php?300'));
+    Check(WaitRequests(App, First + 2), 'the one after it');
+    App.Say(First + 1, FcgiText + 'next');
+    App.Finish(First + 1);
+    Check(WaitFor(Peers[0], Chunked_End), 'its answer');
+    CheckEquals('next', Unchunk(Peers[0].Got), 'the text of it');
+    CheckEquals(1, App.Accepts, 'still one connection');
+    { The program ends the connection when nobody needs it. }
+    App.Close(First + 1);
+    Settle(20);
+    App.Manual := False;
+    Peers[0].Got := '';
+    Peers[0].Send(Request('GET /a.php?300'));
+    Check(WaitFor(Peers[0], Chunked_End), 'a request with a new connection');
+    CheckEquals(2, App.Accepts, 'there are two now');
+    { It ends the connection when the next request is on the way. This one is sent again. }
+    App.Close(High(App.Requests));
+    Peers[0].Got := '';
+    Peers[0].Send(Request('GET /a.php?300'));
+    Check(WaitFor(Peers[0], Chunked_End), 'a request while the connection ends');
+    CheckEquals(LongText(300), Unchunk(Peers[0].Got), 'its body');
+    CheckEquals('', App.Errors, 'what the program complains about');
+  finally
+    for I := 0 to 3 do
+      Peers[I].Free;
+    Server.Free;
+    Done;
+  end;
+end;
+
+{ PHP ends the connection after it has answered what it can do. }
+procedure TestFastCGIPhp;
+const
+  Chunked_End = CRLF + '0' + CRLF + CRLF;
+  Sizes: array[1..4] of Integer = (0, 10, 50000, 2000000);
+var
+  Server: TAppServer;
+  Peer: TEnd;
+  I: Integer;
+  Big: string;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  Big := LongText(2000000);
+  for I := 1 to 4 do
+  begin
+    Fresh;
+    Server := TAppServer.Create;
+    Server.App.Likes := 'php';
+    Peer := TEnd.Connect(Server.Port);
+    try
+      Peer.Send(Request('POST /a.php?echo', Format('Content-Length: %d' + CRLF, [Sizes[I]])) +
+        Copy(Big, 1, Sizes[I]));
+      Check(WaitFor(Peer, Chunked_End), Format('a first request with %d bytes', [Sizes[I]]));
+      CheckSame(Format('%d %s', [Sizes[I], Copy(Big, 1, Sizes[I])]), Unchunk(Peer.Got), 'its answer');
+      CheckEquals(2, Server.App.Accepts, 'connections');
+      CheckEquals(1, Server.App.Asked, 'questions');
+      CheckEquals('', Server.App.Errors, 'what the program complains about');
+    finally
+      Peer.Free;
+      Server.Free;
+      Done;
+    end;
+  end;
+end;
+
+{ There is no program. }
+procedure TestFastCGINone;
+var
+  Server: TAppServer;
+  Peer: TEnd;
+  I: Integer;
+begin
+  SaveText(Dir + 'root' + PathDelim + 'a.php', 'source');
+  Fresh;
+  Server := TAppServer.Create;
+  Peer := TEnd.Connect(Server.Port);
+  try
+    Server.App.Tcp.Disconnect;
+    for I := 1 to 3 do
+      CheckHas(' 500 ', Server.Ask(Request('POST /a.php', 'Content-Length: 5' + CRLF) + '12345'),
+        'nobody is there');
+    { With much input }
+    Peer.Send(Request('POST /a.php', 'Content-Length: 3000000' + CRLF) + LongText(1000));
+    Check(WaitFor(Peer, ' 500 '), 'nobody is there for much input');
+    Peer.Send(Copy(LongText(3000000), 1001, MaxInt));
+    Check(WaitClosed(Peer), 'the connection is closed');
+  finally
+    Peer.Free;
+    Server.Free;
+    Done;
+  end;
+end;
+
 { The second parameter is the name of the only test to run. }
 procedure Run(const Name: string; Test: TProcedure);
 begin
@@ -1637,7 +2382,9 @@ begin
   KeyFile := ParamStr(1);
   Run('files that cannot be read', TestUnreadable);
   Run('lengths', TestLengths);
+  {$ifdef UNIX}
   Run('a file that changes', TestChangingFile);
+  {$endif}
   Run('requests', TestRequests);
   Run('add', TestAdd);
   Run('forms', TestForms);
@@ -1650,6 +2397,12 @@ begin
   {$ifdef UNIX}
   Run('scripts', TestCGI);
   {$endif}
+  Run('FastCGI', TestFastCGI);
+  Run('FastCGI with one connection', TestFastCGIKept);
+  Run('FastCGI like PHP', TestFastCGIPhp);
+  Run('FastCGI without a program', TestFastCGINone);
+  DeleteFile(Dir + 'root' + PathDelim + 'a.php');
+  DeleteFile(Dir + 'root' + PathDelim + 'small.txt');
   RemoveDir(Dir + 'root');
   RemoveDir(Dir + 'cgi');
   RemoveDir(Dir);

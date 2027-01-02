@@ -47,8 +47,14 @@ type
     FHeader: FCGI_Header;
     FHeaderPos: integer;
     FContentLength: integer;
-    FInputBuffer: pchar;
-    FInputSize: integer;
+    FBufferStart: integer; // arti-studio: of this request, as FCGI_GET_VALUES may come before it
+    FInputSize: integer;   // arti-studio: what is missing of the input record that was begun
+    FInputDone: boolean;
+    FQueued: boolean;      // arti-studio: in the list of TLFastCGIClient.FSendRequest
+    FSent: boolean;        // arti-studio: input was sent that is not in the buffer
+    FAnswered: boolean;
+    FRetried: boolean;
+    FFailed: boolean;
     FOutputDone: boolean;
     FStderrDone: boolean;
     FOutputPending: boolean;
@@ -61,11 +67,16 @@ type
 
     procedure HandleReceive;
     procedure HandleReceiveEnd;
-    function  HandleSend: boolean;
+    procedure HandleSend;
+    function  Active: boolean;
+    procedure AddContent(AReqType: integer; AData: pchar; ASize: integer);
+    function  CanResend: boolean;
     procedure DoEndRequest;
     procedure DoOutput;
     procedure DoStderr;
+    procedure DropBuffer;
     procedure EndRequest;
+    procedure FillInput;
     procedure RewindBuffer;
     procedure SetContentLength(NewLength: integer);
     procedure SendEmptyRec(AType: integer);
@@ -86,6 +97,8 @@ type
     procedure DoneParams;
     procedure DoneInput;
 
+    // arti-studio: in OnEndRequest, the connection was lost or there was none
+    property Failed: boolean read FFailed;
     property ID: integer read FID write SetID;
     property StderrDone: boolean read FStderrDone;
     property OutputDone: boolean read FOutputDone;
@@ -119,6 +132,10 @@ type
     FReqType: byte;
     FContentLength: integer;
     FPaddingLength: integer;
+    FConnects: integer; // arti-studio: how often Connect was called
+    FNewRequest: TLFastCGIRequest; // arti-studio: nobody has its events yet
+    FParsing: boolean;
+    FValuesKnown: boolean;
 
     procedure ConnectEvent(ASocket: TLHandle); override;
     procedure DisconnectEvent(ASocket: TLHandle); override;
@@ -127,7 +144,14 @@ type
     procedure HandleGetValuesResult;
     procedure HandleReceive(ASocket: TLSocket);
     procedure HandleSend(ASocket: TLSocket);
+    function  Busy(AExcept: TLFastCGIRequest): boolean;
+    procedure CloseConnection;
+    procedure DoParseBuffer;
+    procedure DropBuffers;
+    procedure FailRequests(AResend: boolean);
+    function  OutputWaits: boolean;
     procedure ParseBuffer;
+    procedure RemoveFromSendQueue(ARequest: TLFastCGIRequest);
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -164,7 +188,7 @@ type
     procedure AddToFreeClients(AClient: TLFastCGIClient);
     function  CreateClient: TLFastCGIClient;
     procedure ConnectClients(Sender: TObject);
-    procedure StartServer;
+    function  StartServer: boolean;
   public
     constructor Create;
     destructor Destroy; override;
@@ -187,6 +211,11 @@ implementation
 uses
   lSpawnFCGI;
 
+const
+  DataBufferSize = 64*1024-1;
+  MaxContent = $fff8; // arti-studio: of a record, and no padding after it
+  PaddingBuffer: array[0..7] of char = (#0, #0, #0, #0, #0, #0, #0, #0);
+
 { TLFastCGIRequest }
 
 constructor TLFastCGIRequest.Create;
@@ -204,13 +233,31 @@ begin
   FreeMem(FBuffer.Memory);
 end;
 
+// arti-studio: false while it waits for its next use
+function TLFastCGIRequest.Active: boolean;
+begin
+  Result := FNextFree = nil;
+end;
+
 procedure TLFastCGIRequest.HandleReceive;
 begin
+  // arti-studio: a program may say that it does not know these questions
+  if FClient.ReqType in [FCGI_GET_VALUES_RESULT, FCGI_UNKNOWN_TYPE] then
+  begin
+    FClient.HandleGetValuesResult;
+    exit;
+  end;
+  // arti-studio: a second FCGI_END_REQUEST gave the request free twice
+  if not Active then
+  begin
+    FClient.Flush;
+    exit;
+  end;
+  FAnswered := true;
   case FClient.ReqType of
     FCGI_STDOUT: DoOutput;
     FCGI_STDERR: DoStderr;
     FCGI_END_REQUEST: EndRequest;
-    FCGI_GET_VALUES_RESULT: FClient.HandleGetValuesResult;
   else
     FClient.Flush;
   end;
@@ -221,26 +268,36 @@ begin
   case FClient.ReqType of
     FCGI_STDOUT: FOutputDone := true;
     FCGI_STDERR: FStderrDone := true;
+    FCGI_GET_VALUES_RESULT:
+    begin
+      FClient.HandleGetValuesResult;
+      exit;
+    end;
   end;
+  FAnswered := true;
 end;
 
-function TLFastCGIRequest.HandleSend: boolean;
+procedure TLFastCGIRequest.HandleSend;
 begin
   if FOnInput <> nil then
     FOnInput(Self);
-  Result := FInputBuffer = nil;
 end;
 
+// arti-studio: nobody took the output when the browser had gone, and the others waited behind it
 procedure TLFastCGIRequest.DoOutput;
 begin
   if FOnOutput <> nil then
-    FOnOutput(Self);
+    FOnOutput(Self)
+  else
+    FClient.Flush;
 end;
 
 procedure TLFastCGIRequest.DoStderr;
 begin
   if FOnStderr <> nil then
-    FOnStderr(Self);
+    FOnStderr(Self)
+  else
+    FClient.Flush;
 end;
 
 procedure TLFastCGIRequest.DoEndRequest;
@@ -253,24 +310,62 @@ procedure TLFastCGIRequest.EndRequest;
 begin
   FOutputDone := false;
   FStderrDone := false;
+  FOutputPending := false;
+  if not FFailed then
+  begin
+    // arti-studio: first, as the connection may end below
+    FClient.Flush;
+    // arti-studio: the program may not have waited for all of the input
+    FillInput;
+  end;
+  if SendPrivateBuffer then
+    DropBuffer;
   FClient.EndRequest(Self);
-  FClient.Flush;
-  RewindBuffer;
   DoEndRequest;
 end;
 
+// arti-studio: the other side waits for the whole record, or takes the next ones for its rest
+procedure TLFastCGIRequest.FillInput;
+var
+  lRest: pchar;
+begin
+  if FInputSize = 0 then exit;
+  lRest := AllocMem(FInputSize);
+  AppendString(FBuffer, lRest, FInputSize);
+  FreeMem(lRest);
+  AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
+  FInputSize := 0;
+end;
+
+procedure TLFastCGIRequest.DropBuffer;
+begin
+  FClient.RemoveFromSendQueue(Self);
+  RewindBuffer;
+  FInputSize := 0;
+end;
+
+// arti-studio: whether the program cannot have begun with this request when the connection ends.
+// PHP closes it after it has answered FCGI_GET_VALUES, and a kept connection may end at any time.
+function TLFastCGIRequest.CanResend: boolean;
+begin
+  Result := not FFailed and not FRetried and not FSent and not FAnswered
+    and ((FBufferSendPos < FBuffer.Pos-FBuffer.Memory) or (FBufferStart > 0)
+      or (FClient.RequestsSent > 1));
+end;
+
+// arti-studio: gives nothing when the output of another request is there
 function TLFastCGIRequest.Get(ABuffer: pchar; ASize: integer): integer;
 begin
-  Result := FClient.GetBuffer(ABuffer, ASize);
+  if (FClient.FRequest = Self) and (FClient.FState = fsData) then
+    Result := FClient.GetBuffer(ABuffer, ASize)
+  else
+    Result := 0;
 end;
 
 procedure TLFastCGIRequest.ParseClientBuffer;
 begin
   FOutputPending := false;
-  if (FClient.Iterator <> nil) and FClient.Iterator.IgnoreRead then
-    FClient.HandleReceive(nil)
-  else
-    FClient.ParseBuffer;
+  FClient.ParseBuffer;
 end;
 
 procedure TLFastCGIRequest.SetID(const NewID: integer);
@@ -288,8 +383,6 @@ begin
   FHeader.PaddingLength := byte(7-((NewLength+7) and 7));
 end;
 
-const
-  PaddingBuffer: array[0..7] of char = (#0, #0, #0, #0, #0, #0, #0, #0);
 type
   TLFastCGIStringSize = record
     Size: integer;
@@ -301,7 +394,7 @@ begin
   ASize := ABufferPos[0];
   if ASize >= 128 then
   begin
-    ASize := ((ABufferPos[0] shl 24) and $7f) or (ABufferPos[1] shl 16)
+    ASize := ((ABufferPos[0] and $7f) shl 24) or (ABufferPos[1] shl 16)
       or (ABufferPos[2] shl 8) or ABufferPos[3];
     Result := 4;
   end else
@@ -330,42 +423,61 @@ procedure TLFastCGIRequest.SendBeginRequest(AType: integer);
 var
   lBody: FCGI_BeginRequestBody;
 begin
+  FillChar(lBody, sizeof(lBody), 0); // arti-studio: sent what was on the stack in the reserved bytes
   lBody.roleB1 := byte((AType shr 8) and $ff);
   lBody.roleB0 := byte(AType and $ff);
   lBody.flags := FCGI_KEEP_CONN;
+  FBufferStart := FBuffer.Pos-FBuffer.Memory;
   FHeader.ReqType := FCGI_BEGIN_REQUEST;
   SetContentLength(sizeof(lBody));
   AppendString(FBuffer, @FHeader, sizeof(FHeader));
   AppendString(FBuffer, @lBody, sizeof(lBody));
 end;
 
+// arti-studio: longer parameters, which a long address is enough for, gave a wrong length, and the
+// program took a part of them for other records
+procedure TLFastCGIRequest.AddContent(AReqType: integer; AData: pchar; ASize: integer);
+var
+  lSize: integer;
+begin
+  while ASize > 0 do
+  begin
+    lSize := ASize;
+    if (FHeader.ReqType = AReqType) and (FBufferSendPos = 0) and (FContentLength < MaxContent)
+      and (0 <= FHeaderPos) and (FHeaderPos < FBuffer.Pos - FBuffer.Memory) then
+    begin
+      if lSize > MaxContent-FContentLength then
+        lSize := MaxContent-FContentLength;
+      { undo padding }
+      Dec(FBuffer.Pos, FHeader.PaddingLength);
+      SetContentLength(FContentLength+lSize);
+      Move(FHeader, FBuffer.Memory[FHeaderPos], sizeof(FHeader));
+    end else begin
+      if lSize > MaxContent then
+        lSize := MaxContent;
+      FHeader.ReqType := AReqType;
+      SetContentLength(lSize);
+      FHeaderPos := FBuffer.Pos - FBuffer.Memory;
+      AppendString(FBuffer, @FHeader, sizeof(FHeader));
+    end;
+    AppendString(FBuffer, AData, lSize);
+    AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
+    Inc(AData, lSize);
+    Dec(ASize, lSize);
+  end;
+end;
+
 procedure TLFastCGIRequest.SendParam(const AName, AValue: string; AReqType: integer = FCGI_PARAMS);
 var
   lNameLen: TLFastCGIStringSize;
   lValueLen: TLFastCGIStringSize;
-  lTotalLen: integer;
 begin
   FillFastCGIStringSize(AName, lNameLen);
   FillFastCGIStringSize(AValue, lValueLen);
-  lTotalLen := lNameLen.Size+lValueLen.Size+Length(AName)+Length(AValue);
-  if (FHeader.ReqType = AReqType) and (FBufferSendPos = 0)
-    and (0 <= FHeaderPos) and (FHeaderPos < FBuffer.Pos - FBuffer.Memory) then
-  begin
-    { undo padding }
-    Dec(FBuffer.Pos, FHeader.PaddingLength);
-    SetContentLength(FContentLength+lTotalLen);
-    Move(FHeader, FBuffer.Memory[FHeaderPos], sizeof(FHeader));
-  end else begin
-    FHeader.ReqType := AReqType;
-    SetContentLength(lTotalLen);
-    FHeaderPos := FBuffer.Pos - FBuffer.Memory;
-    AppendString(FBuffer, @FHeader, sizeof(FHeader));
-  end;
-  AppendString(FBuffer, @lNameLen.SizeBuf[0], lNameLen.Size);
-  AppendString(FBuffer, @lValueLen.SizeBuf[0], lValueLen.Size);
-  AppendString(FBuffer, AName);
-  AppendString(FBuffer, AValue);
-  AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
+  AddContent(AReqType, @lNameLen.SizeBuf[0], lNameLen.Size);
+  AddContent(AReqType, @lValueLen.SizeBuf[0], lValueLen.Size);
+  AddContent(AReqType, pchar(AName), Length(AName));
+  AddContent(AReqType, pchar(AValue), Length(AValue));
 end;
 
 procedure TLFastCGIRequest.SendGetValues;
@@ -376,35 +488,84 @@ begin
   lRequestID := ID;
   ID := 0;
   SendParam('FCGI_MAX_REQS', '', FCGI_GET_VALUES);
+  // arti-studio: FCGI_MAX_REQS is for all connections together
+  SendParam('FCGI_MPXS_CONNS', '', FCGI_GET_VALUES);
   { if we're the first connection, ask max. # connections }
   if FClient.FPool.FClientsAvail = 1 then
     SendParam('FCGI_MAX_CONNS', '', FCGI_GET_VALUES);
   ID := lRequestID;
 end;
 
+// arti-studio: ABuffer begins with what was not taken the last time, but may be somewhere else now.
+// The rest was sent from the old place.
 function  TLFastCGIRequest.SendInput(const ABuffer: pchar; ASize: integer): integer;
+var
+  lSize, lWritten: integer;
 begin
-  { first send current buffer if any }
-  if FInputBuffer <> nil then
+  { nobody wants it }
+  if FFailed then exit(ASize);
+  Result := 0;
+  while Result < ASize do
   begin
-    Result := SendBuffer;
-    if FInputBuffer <> nil then exit;
-  end else Result := 0;
-  if Result >= ASize then exit;
-  if FInputBuffer = nil then
-  begin
-    FInputBuffer := ABuffer+Result;
-    FInputSize := ASize-Result;
-    FHeader.ReqType := FCGI_STDIN;
-    SetContentLength(FInputSize);
-    AppendString(FBuffer, @FHeader, sizeof(FHeader));
+    if FInputSize = 0 then
+    begin
+      lSize := ASize-Result;
+      if lSize > MaxContent then
+        lSize := MaxContent;
+      if (FBufferStart > 0) and not FRetried and not FAnswered then
+      begin
+        // arti-studio: see CanResend. Small input can be sent again, and more of it waits.
+        if FBuffer.Pos-FBuffer.Memory+lSize <= DataBufferSize then
+        begin
+          FHeader.ReqType := FCGI_STDIN;
+          SetContentLength(lSize);
+          AppendString(FBuffer, @FHeader, sizeof(FHeader));
+          AppendString(FBuffer, ABuffer+Result, lSize);
+          AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
+          Inc(Result, lSize);
+          continue;
+        end;
+        if not FClient.FValuesKnown then
+        begin
+          if SendPrivateBuffer then
+            FClient.AddToSendQueue(Self);
+          exit;
+        end;
+      end;
+      FInputSize := lSize;
+      FHeader.ReqType := FCGI_STDIN;
+      SetContentLength(FInputSize);
+      AppendString(FBuffer, @FHeader, sizeof(FHeader));
+    end;
+    if not SendPrivateBuffer then
+      exit;
+    lSize := ASize-Result;
+    if lSize > FInputSize then
+      lSize := FInputSize;
+    lWritten := FClient.Send(ABuffer[Result], lSize);
+    if lWritten <= 0 then
+    begin
+      FClient.AddToSendQueue(Self);
+      exit;
+    end;
+    FSent := true;
+    RewindBuffer;
+    Inc(Result, lWritten);
+    Dec(FInputSize, lWritten);
+    if FInputSize = 0 then
+    begin
+      AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
+      { the others get their turn }
+      FClient.RemoveFromSendQueue(Self);
+    end;
   end;
-  Inc(Result, SendBuffer);
+  SendPrivateBuffer;
 end;
 
 procedure TLFastCGIRequest.RewindBuffer;
 begin
   FBufferSendPos := 0;
+  FBufferStart := 0;
   FHeaderPos := -1;
   { rewind stringbuffer }
   FBuffer.Pos := FBuffer.Memory;
@@ -415,48 +576,34 @@ var
   lWritten: integer;
 begin
   { nothing to send ? }
-  if FBuffer.Pos-FBuffer.Memory = FBufferSendPos then
+  if (FBuffer.Pos-FBuffer.Memory = FBufferSendPos) or FFailed then
     exit(true);
+  Result := false;
   { already a queue and we are not first in line ? no use in trying to send then }
-  if (FClient.FSendRequest = nil) or (FClient.FSendRequest = Self) then
-  begin
+  // arti-studio: was sent before there was a connection, which ended it
+  if ((FClient.FSendRequest = nil) or (FClient.FSendRequest = Self)) and FClient.Connected then
+  repeat
     lWritten := FClient.Send(FBuffer.Memory[FBufferSendPos],
       FBuffer.Pos-FBuffer.Memory-FBufferSendPos);
+    // arti-studio: one time was not enough, as OnCanSend comes after one that has sent nothing
+    if lWritten <= 0 then
+      break;
     Inc(FBufferSendPos, lWritten);
     Result := FBufferSendPos = FBuffer.Pos-FBuffer.Memory;
-    { do not rewind buffer, unless remote side has had chance to disconnect }
-    if Result then
-      RewindBuffer;
-  end else
-    Result := false;
+  until Result;
+  // arti-studio: the buffer stays as it is, see CanResend
   if not Result then
-    FClient.AddToSendQueue(Self);
+    FClient.AddToSendQueue(Self)
+  else
+  if FInputSize = 0 then
+    FClient.RemoveFromSendQueue(Self);
 end;
 
+// arti-studio: gives how much input it has sent, which SendInput does alone now
 function TLFastCGIRequest.SendBuffer: integer;
-var
-  lWritten: integer;
 begin
-  { already a queue and we are not first in line ? no use in trying to send then }
-  if (FClient.FSendRequest <> nil) and (FClient.FSendRequest <> Self) then
-    exit(0);
-
-  { header to be sent? }
-  if not SendPrivateBuffer then exit(0);
-  { first write request header, then wait for possible disconnect }
-  if FBufferSendPos > 0 then exit(0);
-  if FInputBuffer = nil then exit(0);
-
-  lWritten := FClient.Send(FInputBuffer^, FInputSize);
-  Inc(FInputBuffer, lWritten);
-  Dec(FInputSize, lWritten);
-  if FInputSize = 0 then
-  begin
-    FInputBuffer := nil;
-    AppendString(FBuffer, @PaddingBuffer[0], FHeader.PaddingLength);
-  end else
-    FClient.AddToSendQueue(Self);
-  Result := lWritten;
+  SendPrivateBuffer;
+  Result := 0;
 end;
 
 procedure TLFastCGIRequest.SendEmptyRec(AType: integer);
@@ -474,22 +621,47 @@ end;
 
 procedure TLFastCGIRequest.DoneInput;
 begin
+  FInputDone := true;
+  // arti-studio: the connection failed in BeginRequest, when there was nobody to tell it to
+  if FFailed then
+  begin
+    EndRequest;
+    exit;
+  end;
   SendEmptyRec(FCGI_STDIN);
   SendPrivateBuffer;
 end;
 
 procedure TLFastCGIRequest.AbortRequest;
 begin
-  FHeader.ReqType := FCGI_ABORT_REQUEST;
-  SetContentLength(0);
-  AppendString(FBuffer, @FHeader, sizeof(FHeader));
+  // arti-studio: the program is through with it, or as good as that, and does not expect
+  // FCGI_ABORT_REQUEST anymore
+  if FOutputDone and FInputDone and not FFailed then exit;
+  if not FFailed and not FClient.Busy(Self) then
+  begin
+    // arti-studio: it may have much to say until it looks for FCGI_ABORT_REQUEST, if it does at
+    // all. The end of the connection says the same when it has no other request.
+    FClient.CloseConnection;
+    FFailed := true;
+  end;
+  if FFailed then
+  begin
+    EndRequest;
+    exit;
+  end;
+  FillInput;
+  if FOutputDone then
+    SendEmptyRec(FCGI_STDIN)
+  else
+    SendEmptyRec(FCGI_ABORT_REQUEST);
+  FInputDone := true;
   SendPrivateBuffer;
+  // arti-studio: nobody takes the rest of the output now, and the others wait behind it
+  if FOutputPending then
+    ParseClientBuffer;
 end;
 
 { TLFastCGIClient }
-
-const
-  DataBufferSize = 64*1024-1;
 
 constructor TLFastCGIClient.Create(AOwner: TComponent);
 begin
@@ -509,6 +681,7 @@ destructor TLFastCGIClient.Destroy;
 var
   I: integer;
 begin
+  FState := fsIdle; { no events for the requests }
   for I := 0 to FNextRequestID-1 do
     FRequests[I].Free;
   FreeMem(FRequests);
@@ -536,108 +709,178 @@ end;
 
 procedure TLFastCGIClient.ConnectEvent(ASocket: TLHandle);
 begin
-  if FState = fsStartingServer then
+  // arti-studio: Connect has changed fsStartingServer already
+  if FPool.FSpawnState = ssSpawning then
     FPool.FSpawnState := ssSpawned;
   FState := fsHeader;
   if FPool <> nil then
     FPool.AddToFreeClients(Self);
 
   inherited;
+  // arti-studio: the requests have waited for this
+  HandleSend(nil);
 end;
 
-procedure TLFastCGIClient.DisconnectEvent(ASocket: TLHandle);
+function TLFastCGIClient.Busy(AExcept: TLFastCGIRequest): boolean;
+var
+  I: integer;
+begin
+  for I := 0 to FNextRequestID-1 do
+    if FRequests[I].Active and (FRequests[I] <> AExcept) then
+      exit(true);
+  Result := false;
+end;
+
+procedure TLFastCGIClient.CloseConnection;
+begin
+  if FState in [fsIdle, fsStartingServer] then exit;
+  Disconnect;
+  FState := fsIdle;
+  DropBuffers;
+end;
+
+procedure TLFastCGIClient.DropBuffers;
+var
+  I: integer;
+begin
+  for I := 0 to FNextRequestID-1 do
+    if not FRequests[I].Active or FRequests[I].FFailed then
+      FRequests[I].DropBuffer;
+end;
+
+// arti-studio: there is no connection anymore. All requests that wait for something are told, or
+// sent again.
+procedure TLFastCGIClient.FailRequests(AResend: boolean);
 var
   I: integer;
   needReconnect: boolean;
 begin
-  inherited;
-  FRequestsSent := 0;
+  FState := fsIdle;
   needReconnect := false;
+  { all of them first, as the events may begin with other requests }
   for I := 0 to FNextRequestID-1 do
-    if FRequests[I].FNextFree = nil then
+    if FRequests[I].Active then
     begin
-      { see if buffer contains request, then assume we can resend that }
-      if FRequests[I].FBufferSendPos > 0 then
+      FRequests[I].FOutputPending := false;
+      if AResend and FRequests[I].CanResend then
       begin
         needReconnect := true;
-        FRequests[I].FBufferSendPos := 0;
-        FRequests[I].SendPrivateBuffer;
+        FRequests[I].FRetried := true;
+        FRequests[I].FBufferSendPos := FRequests[I].FBufferStart;
+        AddToSendQueue(FRequests[I]);
       end else
-      if FRequests[I].FBuffer.Memory = FRequests[I].FBuffer.Pos then
-        needReconnect := true
-      else
-        FRequests[I].EndRequest;
+        FRequests[I].FFailed := true;
     end;
-  if needReconnect then
+  DropBuffers;
+  for I := 0 to FNextRequestID-1 do
+    if FRequests[I].Active and FRequests[I].FFailed and (FRequests[I] <> FNewRequest) then
+      FRequests[I].EndRequest;
+  if needReconnect and (FState = fsIdle) then
     Connect;
+end;
+
+procedure TLFastCGIClient.DisconnectEvent(ASocket: TLHandle);
+begin
+  inherited;
+  // arti-studio: there may be another connection already. The requests whose buffer was sent
+  // were waited for, and the others, which could be sent again, were ended.
+  if (FState in [fsHeader, fsData, fsFlush]) and not Connected then
+    FailRequests(true);
 end;
 
 procedure TLFastCGIClient.ErrorEvent(ASocket: TLHandle; const msg: string);
 begin
-  if (FState = fsConnectingAgain)
-    or ((FState = fsConnecting) and (FPool.FSpawnState = ssSpawned)) then
-  begin
-    FRequest.DoEndRequest;
-    EndRequest(FRequest);
-    FState := fsIdle;
-  end else
-  if FState = fsConnecting then
-  begin
-    FPool.StartServer;
-    FState := fsStartingServer;
-  end;
+  if (FState = fsConnecting) and (FPool.FSpawnState <> ssSpawned) and FPool.StartServer then
+    FState := fsStartingServer
+  else
+  // arti-studio: only the first request was ended, and before the next one could begin. Without
+  // a program to start, it waited for ever.
+  if FState in [fsConnecting, fsConnectingAgain] then
+    FailRequests(false);
 end;
 
+// arti-studio: the lengths that the program told were believed
 procedure TLFastCGIClient.HandleGetValuesResult;
 var
-  lNameLen, lValueLen, lIntVal, lCode: integer;
-  lBufferPtr: pchar;
-  lPrevChar: char;
-
-  procedure GetIntVal;
-  begin
-    lPrevChar := lBufferPtr[lNameLen+lValueLen];
-    lBufferPtr[lNameLen+lValueLen] := #0;
-    Val(lBufferPtr+lNameLen, lIntVal, lCode);
-    lBufferPtr[lNameLen+lValueLen] := lPrevChar;
-  end;
-
+  lNameLen, lValueLen, lIntVal, lCode, lMaxReqs: integer;
+  lBufferPtr, lEnd: pchar;
+  lName, lValue: string;
 begin
-  lCode := 0;
-  lIntVal := 0;
-  repeat
-    lBufferPtr := FBufferPos;
+  { wait for all of it }
+  if FBufferEnd-FBufferPos < FContentLength then exit;
+  lMaxReqs := 0;
+  lBufferPtr := FBufferPos;
+  lEnd := FBufferPos+FContentLength;
+  while lEnd-lBufferPtr >= 8 do
+  begin
     Inc(lBufferPtr, GetFastCGIStringSize(PByte(lBufferPtr), lNameLen));
     Inc(lBufferPtr, GetFastCGIStringSize(PByte(lBufferPtr), lValueLen));
-    if lBufferPtr + lNameLen + lValueLen > FBufferEnd then exit;
-    if StrLComp(lBufferPtr, 'FCGI_MAX_REQS', lNameLen) = 0 then
-    begin
-      GetIntVal;
-      if (lCode = 0) and (FRequestsCount <> lIntVal) then
-      begin
-        FRequestsCount := lIntVal;
-        ReallocMem(FRequests, sizeof(TLFastCGIRequest)*lIntVal);
-      end;
-    end else
-    if StrLComp(lBufferPtr, 'FCGI_MAX_CONNS', lNameLen) = 0 then
-    begin
-      GetIntVal;
-      if lCode = 0 then
-        FPool.ClientsMax := lIntVal;
-    end;
+    if (lNameLen > lEnd-lBufferPtr) or (lValueLen > lEnd-lBufferPtr-lNameLen) then
+      break;
+    SetString(lName, lBufferPtr, lNameLen);
+    SetString(lValue, lBufferPtr+lNameLen, lValueLen);
     Inc(lBufferPtr, lNameLen+lValueLen);
-    Dec(FContentLength, lBufferPtr-FBufferPos);
-    FBufferPos := lBufferPtr;
-  until FContentLength = 0;
+    Val(lValue, lIntVal, lCode);
+    if (lCode <> 0) or (lIntVal < 0) then
+      continue;
+    if (lName = 'FCGI_MAX_REQS') and (lMaxReqs = 0) then
+      lMaxReqs := lIntVal
+    else if (lName = 'FCGI_MPXS_CONNS') and (lIntVal = 0) then
+      lMaxReqs := 1
+    else if (lName = 'FCGI_MAX_CONNS') and (lIntVal > 0) then
+      FPool.ClientsMax := lIntVal;
+  end;
+  Inc(FBufferPos, FContentLength);
+  FContentLength := 0;
+  FValuesKnown := true;
+
+  { an id has two bytes }
+  if lMaxReqs > $ffff then
+    lMaxReqs := $ffff;
+  if (lMaxReqs > 0) and (lMaxReqs < FNextRequestID) then
+    lMaxReqs := FNextRequestID;
+  if (lMaxReqs > 0) and (lMaxReqs <> FRequestsCount) then
+  begin
+    ReallocMem(FRequests, sizeof(TLFastCGIRequest)*lMaxReqs);
+    // arti-studio: whatever was there was taken for requests
+    if lMaxReqs > FRequestsCount then
+      FillChar(FRequests[FRequestsCount], sizeof(TLFastCGIRequest)*(lMaxReqs-FRequestsCount), 0);
+    FRequestsCount := lMaxReqs;
+  end;
+  { input may wait for this }
+  if (FSendRequest <> nil) and (Iterator <> nil) then
+    Iterator.IgnoreWrite := false;
+end;
+
+// arti-studio: it stays in the buffer until the request wants it
+function TLFastCGIClient.OutputWaits: boolean;
+begin
+  Result := (FState = fsData) and (FBufferPos < FBufferEnd)
+    and not (FReqType in [FCGI_GET_VALUES_RESULT, FCGI_UNKNOWN_TYPE]);
 end;
 
 procedure TLFastCGIClient.HandleReceive(ASocket: TLSocket);
 var
-  lRead: integer;
+  lRead, lSize: integer;
 begin
-  lRead := Get(FBufferEnd^, DataBufferSize-PtrUInt(FBufferEnd-FBuffer));
+  // arti-studio: the end of the buffer was never used again while the output went on, and a read
+  // of nothing raises an exception
+  if FBufferPos > FBuffer then
+  begin
+    lSize := FBufferEnd-FBufferPos;
+    Move(FBufferPos^, FBuffer^, lSize);
+    FBufferPos := FBuffer;
+    FBufferEnd := FBuffer+lSize;
+  end;
+  lSize := DataBufferSize-(FBufferEnd-FBuffer);
+  if (lSize = 0) or OutputWaits then
+  begin
+    if Iterator <> nil then
+      Iterator.IgnoreRead := true;
+    exit;
+  end;
+  lRead := Get(FBufferEnd^, lSize);
   if lRead = 0 then exit;
-  { remote side has had chance to disconnect, clear buffer }
   Inc(FBufferEnd, lRead);
   ParseBuffer;
 end;
@@ -646,41 +889,80 @@ procedure TLFastCGIClient.HandleSend(ASocket: TLSocket);
 var
   lRequest: TLFastCGIRequest;
 begin
-  if FSendRequest = nil then exit;
-  lRequest := FSendRequest.FNextSend;
-  repeat
-    if not lRequest.SendPrivateBuffer or not lRequest.HandleSend then
-      exit;
-
-    lRequest.FNextSend := nil;
-    { only this one left in list ? }
-    if FSendRequest = lRequest then
-    begin
-      FSendRequest := nil;
-      exit;
-    end else begin
-      lRequest := lRequest.FNextSend;
-      FSendRequest.FNextSend := lRequest;
-    end;
-  until false;
+  while FSendRequest <> nil do
+  begin
+    lRequest := FSendRequest;
+    if not lRequest.SendPrivateBuffer then exit;
+    if lRequest.FInputSize = 0 then
+      RemoveFromSendQueue(lRequest);
+    lRequest.HandleSend;
+    { it has come back, or is amid a record }
+    if FSendRequest = lRequest then exit;
+  end;
 end;
 
+// arti-studio: the first one in this list is the one that sends. It was the last one, so that the
+// requests were mixed up.
 procedure TLFastCGIClient.AddToSendQueue(ARequest: TLFastCGIRequest);
+var
+  lRequest: TLFastCGIRequest;
 begin
-  if ARequest.FNextSend <> nil then exit;
+  if ARequest.FQueued then exit;
 
+  ARequest.FQueued := true;
+  ARequest.FNextSend := nil;
   if FSendRequest = nil then
     FSendRequest := ARequest
-  else
-    ARequest.FNextSend := FSendRequest.FNextSend;
-  FSendRequest.FNextSend := ARequest;
+  else begin
+    lRequest := FSendRequest;
+    while lRequest.FNextSend <> nil do
+      lRequest := lRequest.FNextSend;
+    lRequest.FNextSend := ARequest;
+  end;
+end;
+
+procedure TLFastCGIClient.RemoveFromSendQueue(ARequest: TLFastCGIRequest);
+var
+  lRequest: TLFastCGIRequest;
+begin
+  if not ARequest.FQueued then exit;
+
+  if FSendRequest = ARequest then
+    FSendRequest := ARequest.FNextSend
+  else begin
+    lRequest := FSendRequest;
+    while lRequest.FNextSend <> ARequest do
+      lRequest := lRequest.FNextSend;
+    lRequest.FNextSend := ARequest.FNextSend;
+  end;
+  ARequest.FNextSend := nil;
+  ARequest.FQueued := false;
+  { the next one has waited for this }
+  if (FSendRequest <> nil) and Connected then
+    Iterator.IgnoreWrite := false;
 end;
 
 procedure TLFastCGIClient.ParseBuffer;
+begin
+  { the events of the requests come back here }
+  if FParsing then exit;
+  FParsing := true;
+  try
+    DoParseBuffer;
+  finally
+    FParsing := false;
+  end;
+  // arti-studio: the event would come again and again while nobody takes the output
+  if Connected then
+    Iterator.IgnoreRead := OutputWaits;
+end;
+
+procedure TLFastCGIClient.DoParseBuffer;
 var
   lHeader: PFCGI_Header;
-  lReqIndex: integer;
+  lReqIndex, lConnects, lLeft: integer;
 begin
+  lConnects := FConnects;
   repeat
     case FState of
       fsHeader:
@@ -709,15 +991,31 @@ begin
       end;
       fsData:
       begin
+        lLeft := FContentLength;
         FRequest.HandleReceive;
+        // arti-studio: the connection may be another one now
+        if FConnects <> lConnects then exit;
+        if FState <> fsData then continue;
         if FContentLength = 0 then
           Flush
-        else begin
-          FRequest.FOutputPending := true;
-          exit;
+        else
+        if not OutputWaits then
+          exit
+        else
+        // arti-studio: it may want the rest at once. Nobody would ask for it again.
+        if FContentLength = lLeft then
+        begin
+          if (FReqType = FCGI_STDOUT) and (FRequest.FOnOutput <> nil) then
+          begin
+            FRequest.FOutputPending := true;
+            exit;
+          end;
+          Flush;
         end;
       end;
       fsFlush: Flush;
+    else
+      exit;
     end;
   until FBufferPos = FBufferEnd;
 end;
@@ -763,18 +1061,32 @@ end;
 
 function TLFastCGIClient.Connect: Boolean;
 begin
-  Result := inherited Connect(FPool.Host, FPool.Port);
-  FRequest := FRequests[0];
-  if FRequest.FBuffer.Pos = FRequest.FBuffer.Memory then
-    FRequest.SendGetValues;
+  // arti-studio: first, as an error may come before the other Connect is back
   if FState <> fsStartingServer then
     FState := fsConnecting
   else
     FState := fsConnectingAgain;
+  Inc(FConnects);
+  FRequestsSent := 0;
+  // arti-studio: the rest of the last connection was taken for the beginning of this one
+  FBufferPos := FBuffer;
+  FBufferEnd := FBuffer;
+  FContentLength := 0;
+  FPaddingLength := 0;
+  FRequest := FRequests[0];
+  if not FValuesKnown and FRequest.Active and (FRequest.FBuffer.Pos = FRequest.FBuffer.Memory) then
+    FRequest.SendGetValues;
+  Result := inherited Connect(FPool.Host, FPool.Port);
+  if not Result and (FState in [fsConnecting, fsConnectingAgain]) then
+    ErrorEvent(nil, '');
 end;
 
 function TLFastCGIClient.BeginRequest(AType: integer): TLFastCGIRequest;
 begin
+  // arti-studio: it was lost while something was sent, and DisconnectEvent has not come yet
+  if (FState in [fsHeader, fsData, fsFlush]) and not Connected then
+    FailRequests(true);
+
   if FFreeRequest <> nil then
   begin
     Result := FFreeRequest.FNextFree;
@@ -784,14 +1096,27 @@ begin
       FFreeRequest.FNextFree := FFreeRequest.FNextFree.FNextFree;
     Result.FNextFree := nil;
   end else
-  if FNextRequestID = FRequestsCount then
+  if FNextRequestID >= FRequestsCount then
     exit(nil)
   else begin
     Result := CreateRequester;
   end;
 
-  if not Connected then
+  Result.FInputDone := false;
+  Result.FOutputDone := false;
+  Result.FStderrDone := false;
+  Result.FSent := false;
+  Result.FAnswered := false;
+  Result.FRetried := false;
+  Result.FFailed := false;
+
+  // arti-studio: began again while it was connecting
+  if FState = fsIdle then
+  begin
+    FNewRequest := Result;
     Connect;
+    FNewRequest := nil;
+  end;
 
   Result.SendBeginRequest(AType);
   Inc(FRequestsSent);
@@ -869,9 +1194,9 @@ end;
 
 procedure TLFastCGIPool.EndRequest(AClient: TLFastCGIClient);
 begin
-  { TODO: wait for other requests to be completed }
-  if AClient.RequestsSent = FMaxRequestsConn then
-    AClient.Disconnect;
+  // arti-studio: other requests ended with it, and only the first connection was closed
+  if (AClient.RequestsSent >= FMaxRequestsConn) and not AClient.Busy(nil) then
+    AClient.CloseConnection;
   AddToFreeClients(AClient);
 end;
 
@@ -890,23 +1215,27 @@ procedure TLFastCGIPool.ConnectClients(Sender: TObject);
 var
   I: integer;
 begin
+  // arti-studio: instead of OneShot, which also ends what was asked for in here
+  FTimer.Enabled := false;
   for I := 0 to FClientsAvail-1 do
     if FClients[I].FState = fsStartingServer then
       FClients[I].Connect;
 end;
 
-procedure TLFastCGIPool.StartServer;
+// arti-studio: false when there is nothing to wait for
+function TLFastCGIPool.StartServer: boolean;
 begin
+  Result := false;
   if FSpawnState = ssNone then
   begin
+    if (FAppName = '') or (SpawnFCGIProcess(FAppName, FAppEnv, FPort) <> 0) then exit;
     FSpawnState := ssSpawning;
-    SpawnFCGIProcess(FAppName, FAppEnv, FPort);
     if FTimer = nil then
       FTimer := TLTimer.Create;
-    FTimer.OneShot := true;
     FTimer.OnTimer := @ConnectClients;
   end;
   FTimer.Interval := 2000;
+  Result := true;
 end;
 
 end.

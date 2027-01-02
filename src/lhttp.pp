@@ -202,6 +202,7 @@ type
     function  HandleInput(ABuffer: pchar; ASize: integer): integer; virtual;
     function  WriteBlock: TWriteBlockStatus; virtual;
     procedure ContinueInput;
+    procedure EnterEvent;
     procedure EventDone;
   public
     constructor Create(ASocket: TLHTTPSocket);
@@ -322,12 +323,14 @@ type
     FParseBuffer: TParseBufferMethod;
     FParameters: TLHTTPParameterArray;
     FDelayFreeItems: TOutputItem;
+    FEventDepth: integer; // arti-studio: one event may come amid another one
 
     function  CalcAvailableBufferSpace: integer;
     procedure ContinueInput;
     procedure DelayFree(AOutputItem: TOutputItem);
     function  DoGet(out aData; const aSize: integer): integer; override;
     procedure DoneInput; virtual;
+    procedure EnterEvent;
     procedure EventDone;
     procedure FreeDelayFreeItems;
     function  HandleInput(ABuffer: pchar; ASize: integer): integer; virtual;
@@ -703,11 +706,21 @@ var
 begin
   lSocket := FSocket;
   FInputPaused := false;
-  lSocket.ContinueInput;
-  lSocket.EventDone;
+  lSocket.EnterEvent;
+  try
+    lSocket.ContinueInput;
+  finally
+    lSocket.EventDone;
+  end;
 end;
 
-// arti-studio: at the end of such an event, as the one of the connection does it otherwise
+// arti-studio: these two are around such an event, as they are around the ones of the connection.
+// This item may be freed by the second one.
+procedure TOutputItem.EnterEvent;
+begin
+  FSocket.EnterEvent;
+end;
+
 procedure TOutputItem.EventDone;
 begin
   FSocket.EventDone;
@@ -1154,14 +1167,31 @@ begin
   end;
 end;
 
+procedure TLHTTPSocket.EnterEvent;
+begin
+  Inc(FEventDepth);
+end;
+
+// arti-studio: frees the items that are done, when none of them is at work anymore
 procedure TLHTTPSocket.EventDone;
 begin
-  FreeDelayFreeItems;
-  if not FInputLost then exit;
-  // arti-studio: throws the rest of the input away, which the next request comes after
-  FInputLost := false;
-  ContinueInput;
-  FreeDelayFreeItems;
+  if FEventDepth > 1 then
+  begin
+    Dec(FEventDepth);
+    exit;
+  end;
+  try
+    FreeDelayFreeItems;
+    if FInputLost then
+    begin
+      // arti-studio: throws the rest of the input away, which the next request comes after
+      FInputLost := false;
+      ContinueInput;
+      FreeDelayFreeItems;
+    end;
+  finally
+    FEventDepth := 0;
+  end;
 end;
 
 procedure TLHTTPSocket.DelayFree(AOutputItem: TOutputItem);
@@ -2243,14 +2273,22 @@ end;
 
 procedure TLHTTPConnection.ReceiveEvent(aSocket: TLHandle);
 begin
-  TLHTTPSocket(aSocket).HandleReceive;
-  TLHTTPSocket(aSocket).EventDone;
+  TLHTTPSocket(aSocket).EnterEvent;
+  try
+    TLHTTPSocket(aSocket).HandleReceive;
+  finally
+    TLHTTPSocket(aSocket).EventDone;
+  end;
 end;
 
 procedure TLHTTPConnection.CanSendEvent(aSocket: TLHandle);
 begin
-  TLHTTPSocket(aSocket).WriteBlock;
-  TLHTTPSocket(aSocket).EventDone;
+  TLHTTPSocket(aSocket).EnterEvent;
+  try
+    TLHTTPSocket(aSocket).WriteBlock;
+  finally
+    TLHTTPSocket(aSocket).EventDone;
+  end;
 end;
 
 { TLHTTPServer }
