@@ -91,6 +91,12 @@ type
     destructor Destroy; override;
   end;
 
+  { Takes its time to go away }
+  TSlowHandle = class(TLHandle)
+  public
+    destructor Destroy; override;
+  end;
+
   TPollItem = record
     {$ifdef UNIX}
     fd: cint;
@@ -118,6 +124,7 @@ var
   Talker: TLUdp;
   Only: string;
   Threads: Boolean;
+  Going, MayGo: LongInt; // for TSlowHandle
 
 {$ifdef WINDOWS}
 function WSAPoll(Items: Pointer; Count: DWord; Timeout: LongInt): LongInt; stdcall;
@@ -249,6 +256,14 @@ destructor TBadHandle.Destroy;
 begin
   inherited Destroy;
   raise Exception.Create('bad handle');
+end;
+
+destructor TSlowHandle.Destroy;
+begin
+  InterlockedExchange(Going, 1);
+  while InterlockedExchangeAdd(MayGo, 0) = 0 do
+    Sleep(1);
+  inherited Destroy;
 end;
 
 { TEvents }
@@ -2696,6 +2711,168 @@ begin
   Listener.Free;
 end;
 
+type
+  { A server for many, whose visitors come to several threads }
+  TCrowd = class
+  public
+    Received, Gone, Errors: LongInt;
+    Error: string;
+    Tcp: TLTcp;
+    Threaded: TLThreadedEventer;
+    Port: Word;
+    constructor Create;
+    procedure Receive(Socket: TLSocket);
+    procedure Disconnect(Socket: TLSocket);
+    procedure ErrorCame(const Msg: string; Sender: TLEventer);
+  end;
+
+constructor TCrowd.Create;
+begin
+  Threaded := TLThreadedEventer.Create(3);
+  Threaded.OnError := ErrorCame;
+  Tcp := TLTcp.Create(nil);
+  Tcp.Eventer := Threaded;
+  Threaded.DeleteRef;
+  Tcp.ListenBacklog := 100;
+  Tcp.OnReceive := Receive;
+  Tcp.OnDisconnect := Disconnect;
+  Check(Tcp.Listen(0, '127.0.0.1'), 'listens');
+  Port := PortOf(Tcp.Iterator.Handle);
+end;
+
+procedure TCrowd.Receive(Socket: TLSocket);
+var
+  Text: string;
+begin
+  if Socket.GetMessage(Text) > 0 then
+    Socket.SendMessage('answer');
+  InterlockedIncrement(Received);
+end;
+
+procedure TCrowd.Disconnect(Socket: TLSocket);
+begin
+  InterlockedIncrement(Gone);
+end;
+
+{ The exceptions of the threads }
+procedure TCrowd.ErrorCame(const Msg: string; Sender: TLEventer);
+begin
+  Error := Msg;
+  InterlockedIncrement(Errors);
+end;
+
+function FreeSlowly(Data: Pointer): PtrInt;
+begin
+  TSlowHandle.Create.Free;
+  InterlockedExchange(Going, 0);
+  Result := 0;
+end;
+
+{ While one thread frees a socket, which then leaves the list of the server, no other one adds a visitor. }
+procedure TestThreadList;
+var
+  Crowd: TCrowd;
+  Raw: THandle;
+  Id: TThreadID;
+  Start: QWord;
+begin
+  if not Threads then Exit;
+  Crowd := TCrowd.Create;
+  Going := 0;
+  MayGo := 0;
+  BeginThread(@FreeSlowly, nil, Id);
+  while InterlockedExchangeAdd(Going, 0) = 0 do
+    Sleep(1);
+  Raw := RawClient(Crowd.Port);
+  Start := GetTickCount64;
+  while (Crowd.Tcp.Count = 1) and (GetTickCount64 - Start < 200) do
+    Sleep(1);
+  CheckEquals(1, Crowd.Tcp.Count, 'the visitor waits');
+  InterlockedExchange(MayGo, 1);
+  Start := GetTickCount64;
+  while ((Crowd.Tcp.Count = 1) or (InterlockedExchangeAdd(Going, 0) = 1)) and
+    (GetTickCount64 - Start < 5000) do
+    Sleep(1);
+  CheckEquals(2, Crowd.Tcp.Count, 'now it is there');
+  Crowd.Tcp.Free;
+  Crowd.Free;
+  FreeSocket(Raw);
+end;
+
+{ One thread accepts visitors while the others let go of theirs. }
+procedure TestThreadCrowd;
+const
+  Count = 3000;
+var
+  Crowd: TCrowd;
+  Raw: array[0..9] of THandle;
+  I: Integer;
+  Start: QWord;
+
+  { No more than that may be there, as others could not connect then. }
+  procedure WaitUntilGone(Limit: Integer);
+  begin
+    Start := GetTickCount64;
+    while (I - InterlockedExchangeAdd(Crowd.Gone, 0) > Limit) and (Crowd.Errors = 0) and
+      (GetTickCount64 - Start < 5000) do
+      Sleep(1);
+  end;
+
+begin
+  if not Threads then Exit;
+  Crowd := TCrowd.Create;
+  for I := 0 to Count + High(Raw) do
+  begin
+    if I > High(Raw) then
+      FreeSocket(Raw[I mod 10]);
+    if I >= Count then Continue;
+    Raw[I mod 10] := RawClient(Crowd.Port);
+    fpSend(Raw[I mod 10], PChar('abc'), 3, 0);
+    WaitUntilGone(70);
+    if Crowd.Errors > 0 then Break;
+  end;
+  I := Count;
+  WaitUntilGone(0);
+  CheckEquals(0, Crowd.Errors, 'no exceptions: ' + Crowd.Error);
+  CheckEquals(Count, Crowd.Gone, 'all have gone');
+  Start := GetTickCount64;
+  while (Crowd.Threaded.Count > 1) and (GetTickCount64 - Start < 5000) do
+    Sleep(1);
+  CheckEquals(1, Crowd.Threaded.Count, 'the threads have only the server');
+  CheckEquals(1, Crowd.Tcp.Count, 'and the server has only itself');
+  Crowd.Tcp.Free;
+  Crowd.Free;
+end;
+
+{ The server goes away while the threads work with its visitors. }
+procedure TestThreadFree;
+const
+  Count = 10;
+var
+  Crowd: TCrowd;
+  Raw: array[0..Count - 1] of THandle;
+  I, Round: Integer;
+  Start: QWord;
+begin
+  if not Threads then Exit;
+  for Round := 1 to 20 do
+  begin
+    Crowd := TCrowd.Create;
+    for I := 0 to Count - 1 do
+      Raw[I] := RawClient(Crowd.Port);
+    Start := GetTickCount64;
+    while (InterlockedExchangeAdd(Crowd.Received, 0) < 3 * Count) and (Crowd.Errors = 0) and
+      (GetTickCount64 - Start < 5000) do
+      for I := 0 to Count - 1 do
+        fpSend(Raw[I], PChar('abc'), 3, 0);
+    Crowd.Tcp.Free;
+    CheckEquals(0, Crowd.Errors, 'no exceptions: ' + Crowd.Error);
+    Crowd.Free;
+    for I := 0 to Count - 1 do
+      FreeSocket(Raw[I]);
+  end;
+end;
+
 {$ifdef UNIX}
 { A program that SpawnFCGIProcess has started has the socket as its standard input. }
 procedure ActAsChild;
@@ -2828,6 +3005,9 @@ begin
   RunOne('threads, error', TestThreadError);
   {$endif}
   RunOne('threads, server', TestThreadServer);
+  RunOne('threads, list', TestThreadList);
+  RunOne('threads, crowd', TestThreadCrowd);
+  RunOne('threads, free', TestThreadFree);
   Kind := BestEventerClass;
   RunOne('inherited', TestInherited);
   {$ifdef UNIX}

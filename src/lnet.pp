@@ -297,6 +297,7 @@ type
    public
     constructor Create(aOwner: TComponent); override;
     destructor Destroy; override;
+    procedure BeforeDestruction; override;
 
     function Connect(const Address: string; const APort: Word; const AIntf: string = LADDR_ANY): Boolean; virtual; overload;
     function Connect: Boolean; virtual; overload;
@@ -1173,6 +1174,14 @@ begin
   inherited Destroy;
 end;
 
+// arti-studio: before the first destructor, as the events of the other threads need all that is here
+procedure TLConnection.BeforeDestruction;
+begin
+  if Assigned(FEventer) then
+    FEventer.StopThreads;
+  inherited BeforeDestruction;
+end;
+
 function TLConnection.Connect(const Address: string; const APort: Word; const AIntf: string): Boolean;
 begin
   FHost := Address;
@@ -2007,8 +2016,10 @@ begin
     
   Dec(FCount);
 
-  // arti-studio: now there is a descriptor for the next visitor
-  if FAcceptFailed and Assigned(FRootSock) and Assigned(FRootSock.Eventer) then
+  // arti-studio: now there is a descriptor for the next visitor. The eventer of another thread is not to be touched,
+  // and ends the pause itself.
+  if FAcceptFailed and Assigned(FRootSock) and Assigned(FRootSock.Eventer)
+  and (FRootSock.Eventer = aSocket.Eventer) then
     FRootSock.Eventer.EndPause;
 end;
 
@@ -2083,6 +2094,7 @@ begin
   
   if Tmp.TryAccept(FRootSock.FHandle, Error) then begin
     FAcceptFailed := False;
+    LockHandles; // arti-studio: SocketDisconnect may come in another thread, and has the lock of TLHandle.Free
     if Assigned(FRootSock.FNextSock) then begin
       Tmp.FNextSock := FRootSock.FNextSock;
       FRootSock.FNextSock.FPrevSock := Tmp;
@@ -2096,6 +2108,7 @@ begin
       FIterator := Tmp;  // assign it as iterator (don't assign later acceptees)
       
     Inc(FCount);
+    UnlockHandles;
     Tmp.FConnectionStatus := scConnected;
     Tmp.IgnoreWrite := True;
     FEventer.AddHandle(Tmp);

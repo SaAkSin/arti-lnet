@@ -196,6 +196,9 @@ type
     procedure Clear;
     procedure AddRef;
     procedure DeleteRef;
+    // arti-studio: no event comes from another thread anymore. Only an eventer that has threads does something here,
+    // and only when nobody else uses it.
+    procedure StopThreads; virtual;
     property Timeout: Integer read GetTimeout write SetTimeout;
     property OnError: TLEventerErrorEvent read FOnError write FOnError;
     property Count: Integer read GetCount;
@@ -226,6 +229,10 @@ type
 {$i sys/lafdeventerh.inc}
 
   function BestEventerClass: TLEventerClass;
+
+  // arti-studio: the lock that TLHandle.Free has. Nothing that calls an event may be done with it.
+  procedure LockHandles;
+  procedure UnlockHandles;
   
 implementation
 
@@ -235,6 +242,16 @@ uses
   
 var
   CS: TCriticalSection;
+
+procedure LockHandles;
+begin
+  CS.Enter;
+end;
+
+procedure UnlockHandles;
+begin
+  CS.Leave;
+end;
   
 { TLHandle }
 
@@ -703,6 +720,11 @@ begin
   // arti-studio: FreeHandles does it after the events
   if (FReferences = 0) and not FInLoop then
     Free;
+end;
+
+procedure TLEventer.StopThreads;
+begin
+
 end;
 
 { TLSelectEventer }
