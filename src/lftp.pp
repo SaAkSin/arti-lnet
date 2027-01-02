@@ -678,16 +678,20 @@ end;
 procedure TLFTPClient.ParsePWD(const s: string);
 var
   i: Integer;
-  IsIn: Boolean = False;
 begin
   FPWD := '';
-  for i := 1 to Length(s) do begin
-    if s[i] = '"' then begin
-      IsIn := not IsIn;
-      Continue;
+  i := Pos('"', s);
+  if i = 0 then
+    Exit;
+
+  while i < Length(s) do begin
+    Inc(i);
+    if s[i] = '"' then begin // arti-studio: two are one of the name, and the text after it can have some as well
+      if (i = Length(s)) or (s[i + 1] <> '"') then
+        Exit;
+      Inc(i);
     end;
-    if IsIn then
-      FPWD := FPWD + s[i];
+    FPWD := FPWD + s[i];
   end;
 end;
 

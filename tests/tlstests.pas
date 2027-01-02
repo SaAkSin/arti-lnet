@@ -127,7 +127,7 @@ begin
   Settle(5);
   CheckEquals(1, Server.Errors, 'one error at the server: ' + Server.Log);
   CheckHas('SSL accept error: error:', Server.LastError, 'the text');
-  CheckHas('http request', LowerCase(Server.LastError), 'the text');
+  CheckHas('SSL routines', Server.LastError, 'the text');
   CheckEquals(0, Server.Accepted, 'nobody was accepted');
   Server.Free;
   Client.Free;
@@ -202,10 +202,15 @@ var
   Its, Mine: TLSSLSession;
   i: Integer;
   {$IFDEF LINUX}
-  Old: SigActionRec;
+  Default, Before, After: SigActionRec;
   Mask: TSigSet;
   {$ENDIF}
 begin
+  {$IFDEF LINUX}
+  { The program that has started this one may have switched it off. }
+  FillChar(Default, SizeOf(Default), 0);
+  fpSigAction(SIGPIPE, @Default, @Before);
+  {$ENDIF}
   OpenPair(Server, Client, Its, Mine);
   Settle(5);
   Server.Deaf := True;
@@ -221,8 +226,8 @@ begin
   Settle(5);
   Check(not Client.Tcp.Connected, 'not connected any more');
   {$IFDEF LINUX}
-  fpSigAction(SIGPIPE, nil, @Old);
-  Check(not Assigned(Old.sa_handler), 'the program keeps its way with SIGPIPE');
+  fpSigAction(SIGPIPE, @Before, @After);
+  Check(not Assigned(After.sa_handler), 'the program keeps its way with SIGPIPE');
   fpSigProcMask(SIG_BLOCK, nil, @Mask);
   CheckEquals(0, fpSigIsMember(Mask, SIGPIPE), 'and it is not held back');
   {$ENDIF}

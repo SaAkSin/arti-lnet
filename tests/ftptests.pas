@@ -61,6 +61,7 @@ procedure TestFtp;
 implementation
 
 const
+  PWD_ANSWER = '257 "/home/""me""" is "here"';
   NAMES: array[TLFTPStatus] of string = ('none', 'con', 'user', 'pass', 'pasv', 'port', 'list', 'retr', 'stor', 'type',
     'cwd', 'mkd', 'rmd', 'del', 'rnfr', 'rnto', 'sys', 'feat', 'pwd', 'help', 'quit', 'last');
 
@@ -202,7 +203,7 @@ begin
   else if Command = 'FEAT' then
     Say('211-Features:' + CRLF + ' SIZE' + CRLF + ' MDTM' + CRLF + '211 End' + CRLF)
   else if Command = 'PWD ' then
-    Say('257 "/home/me" is here' + CRLF)
+    Say(PWD_ANSWER + CRLF)
   else if (Command = 'CWD ') or (Command = 'DELE') then
     Say('250 good' + CRLF)
   else if Command = 'QUIT' then
@@ -342,7 +343,7 @@ begin
   CheckEquals('USER me|PASS secret|SYST|PWD|FEAT|PASV|NLST *.txt|PASV|LIST there|CWD sub|QUIT', Server.AllLines,
     'the commands');
   CheckEquals('con pass sys pwd feat list list cwd quit ', Loader.Log, 'the events');
-  CheckEquals('/home/me', Loader.Ftp.PresentWorkingDirectoryString, 'the directory');
+  CheckEquals('/home/"me"', Loader.Ftp.PresentWorkingDirectoryString, 'the directory');
   CheckEquals(2, Loader.Ftp.FeatureList.Count, 'the features');
   Check(Loader.Got = FileOf('*.txt') + FileOf('there'), 'both lists');
   CheckHas('215 UNIX', Loader.Text, 'the text of the answers');
@@ -371,7 +372,7 @@ begin
   CheckEquals('con pass feat pwd ', Loader.Log, 'the events');
   CheckEquals(2, Loader.Ftp.FeatureList.Count, 'the features');
   CheckEquals(StringReplace(Server.Banner + '331 and the password?' + CRLF + '230 welcome' + CRLF + '211-Features:' +
-    CRLF + ' SIZE' + CRLF + ' MDTM' + CRLF + '211 End' + CRLF + '257 "/home/me" is here' + CRLF, CRLF, #10,
+    CRLF + ' SIZE' + CRLF + ' MDTM' + CRLF + '211 End' + CRLF + PWD_ANSWER + CRLF, CRLF, #10,
     [rfReplaceAll]), StringReplace(Loader.Text, CRLF, #10, [rfReplaceAll]), 'the text');
   Loader.Free;
   Server.Free;
