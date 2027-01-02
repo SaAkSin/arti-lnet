@@ -8,8 +8,8 @@ program HttpTests;
 
 uses
   {$ifdef UNIX} BaseUnix, {$endif}
-  SysUtils, Classes, Math, Types, Sockets, Testing, lEvents, lNet, lNetSSL, lHTTP, lHTTPUtil, lWebServer, lProcess,
-  lFastCGI, FastCGI_Base, lStrBuffer, lSpawnFCGI;
+  SysUtils, Classes, Math, Types, lCommon, Sockets, Testing, lEvents, lNet, lNetSSL, lHTTP, lHTTPUtil, lWebServer,
+  lProcess, lFastCGI, FastCGI_Base, lStrBuffer, lSpawnFCGI;
 
 const
   CRLF = #13#10;
@@ -1698,6 +1698,13 @@ begin
     while fpWaitPid(-1, @Code, WNOHANG) > 0 do
       Inc(I);
     Check(I <= 2, Format('%d processes that nobody has asked', [I]));
+    { The server closes a connection when the script has ended, and not in an event of the connection.
+      lNet has forgotten to free these until the unit lNet was repaired, as lCommon shows here. }
+    {$if declared(SetCloseOnExec)}
+    FreeAndNil(Other);
+    Settle;
+    CheckEquals(1, Server.Http.Count, 'connections are left, with the one that listens');
+    {$endif}
   finally
     Peer.Free;
     Other.Free;
